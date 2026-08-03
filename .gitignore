@@ -1,0 +1,16 @@
+config.yaml
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+dist/
+build/
+.idea/
+.vscode/
+.mewcode/
+.claude/
+CLAUDE.md
+
+# 工具分析产物（可再生，不入库）
+.ua/
+.codemap/
