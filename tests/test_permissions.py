@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator
 import pytest
 import yaml
 
+from mewcode.permissions.dangerous import is_safe_command
 from mewcode.agent import (
     Agent,
     ErrorEvent,
@@ -103,6 +104,60 @@ class TestDangerousCommandDetector:
     def test_safe_ls(self) -> None:
         hit, _ = self.detector.detect("ls -la")
         assert not hit
+
+class TestSafeCommandClassification:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "npx some-untrusted-package",
+            "git branch -D main",
+            "git branch feature/new-branch",
+            "git tag -d v1",
+            "git remote add origin https://example.com/repo.git",
+            "sed -i s/a/b/ file.txt",
+            "find . -exec rm {} +",
+            "xargs rm",
+            "go env -w GOPROXY=https://example.com",
+        ],
+    )
+    def test_mutating_or_executable_commands_are_not_auto_allowed(
+        self, command: str
+    ) -> None:
+        assert is_safe_command(command) is False
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "ls -la",
+            "grep -n TODO README.md",
+            "git status --short",
+            "git branch",
+            "git branch --list feature/*",
+            "git tag --list v*",
+            "git remote -v",
+            "git stash list",
+            "go env GOPATH",
+            "python --version",
+            "pip list --outdated",
+        ],
+    )
+    def test_precisely_read_only_commands_remain_auto_allowed(
+        self, command: str
+    ) -> None:
+        assert is_safe_command(command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status\ngit branch -D main",
+            "git status || git branch -D main",
+            "git status & git branch -D main",
+            "git status < commands.txt",
+        ],
+    )
+    def test_shell_control_syntax_is_not_auto_allowed(self, command: str) -> None:
+        assert is_safe_command(command) is False
+
 
 # ===========================================================================
 # 第二层：PathSandbox（路径沙箱）
@@ -326,6 +381,26 @@ class TestPermissionChecker:
         tool = Bash()
         d = self.checker.check(tool, {"command": "npm test"})
         assert d.effect == "ask"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "npx some-untrusted-package",
+            "git branch -D main",
+            "git tag -d v1",
+            "sed -i s/a/b/ file.txt",
+            "find . -exec rm {} +",
+            "xargs rm",
+        ],
+    )
+    def test_unsafe_whitelist_prefixes_require_confirmation(
+        self, command: str
+    ) -> None:
+        from mewcode.tools.bash import Bash
+
+        decision = self.checker.check(Bash(), {"command": command})
+
+        assert decision.effect == "ask"
 
     def test_plan_mode_denies_write(self) -> None:
         from mewcode.tools.write_file import WriteFile
