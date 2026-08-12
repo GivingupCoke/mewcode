@@ -130,7 +130,7 @@ class TestSafeCommandClassification:
         [
             "ls -la",
             "grep -n TODO README.md",
-            "git status --short",
+            "git --no-optional-locks status --short",
             "git branch",
             "git branch --list feature/*",
             "git tag --list v*",
@@ -202,10 +202,10 @@ class TestPathSandbox:
         ok, _ = self.sandbox.check(str(new_file))
         assert ok
 
-    def test_temp_dir_allowed(self) -> None:
-        tmp = Path(tempfile.gettempdir()) / "mewcode_test.txt"
+    def test_unrelated_temp_dir_denied(self) -> None:
+        tmp = Path(tempfile.gettempdir()) / "another-app" / "secret.txt"
         ok, _ = self.sandbox.check(str(tmp))
-        assert ok
+        assert not ok
 
     def test_relative_path_resolution(self) -> None:
         sub = self.tmpdir / "sub"
