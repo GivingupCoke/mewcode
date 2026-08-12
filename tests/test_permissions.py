@@ -568,6 +568,54 @@ async def test_e2e_default_mode_write_triggers_ask():
     assert not c["tool_result"][0].is_error
 
 @pytest.mark.asyncio
+async def test_parallel_reads_respect_path_sandbox(tmp_path: Path):
+    """并发路径必须像串行路径一样拒绝沙箱外的文件读取。"""
+    allowed_file = tmp_path / "allowed.txt"
+    allowed_file.write_text("allowed", encoding="utf-8")
+    outside_file = Path(__file__).resolve()
+
+    client = MockLLMClient([
+        [
+            ToolCallComplete("outside", "ReadFile", {"file_path": str(outside_file)}),
+            ToolCallComplete("inside", "ReadFile", {"file_path": str(allowed_file)}),
+            StreamEnd("end_turn", input_tokens=10, output_tokens=20),
+        ],
+        [
+            TextDelta("Done."),
+            StreamEnd("end_turn", input_tokens=30, output_tokens=10),
+        ],
+    ])
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(),
+        mode=PermissionMode.DEFAULT,
+    )
+    agent = Agent(
+        client,
+        create_default_registry(),
+        "anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    conv = ConversationManager()
+    conv.add_user_message("Read both files")
+
+    events = []
+    async for event in agent.run(conv):
+        events.append(event)
+
+    results = {
+        event.tool_id: event
+        for event in events
+        if isinstance(event, ToolResultEvent)
+    }
+    assert results["outside"].is_error is True
+    assert "路径沙箱拦截" in results["outside"].output
+    assert results["inside"].is_error is False
+
+
+@pytest.mark.asyncio
 async def test_e2e_bypass_mode_allows_all():
     """Bypass 模式无需询问，放行一切操作。"""
     tmpdir = Path(tempfile.mkdtemp())

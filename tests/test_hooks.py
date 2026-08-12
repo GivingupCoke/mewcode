@@ -562,3 +562,61 @@ class TestAgentHookIntegration:
         rejected = tool_results[0]
         assert rejected.is_error is True
         assert "Hook rejected" in rejected.output
+
+    @pytest.mark.asyncio
+    async def test_parallel_tool_calls_run_pre_and_post_hooks(self, tmp_path):
+        """并发工具调用与串行调用遵守相同的 Hook 生命周期。"""
+        from mewcode.agent import Agent, HookEvent
+        from mewcode.client import LLMClient
+        from mewcode.conversation import ConversationManager
+        from mewcode.tools import create_default_registry
+        from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
+
+        first = tmp_path / "first.txt"
+        second = tmp_path / "second.txt"
+        first.write_text("first", encoding="utf-8")
+        second.write_text("second", encoding="utf-8")
+
+        class MockClient(LLMClient):
+            def __init__(self):
+                self._call = 0
+
+            async def stream(self, conversation, system="", tools=None):
+                self._call += 1
+                if self._call == 1:
+                    yield ToolCallComplete("t1", "ReadFile", {"file_path": str(first)})
+                    yield ToolCallComplete("t2", "ReadFile", {"file_path": str(second)})
+                    yield StreamEnd("tool_use", input_tokens=10, output_tokens=5)
+                else:
+                    yield TextDelta("Done.")
+                    yield StreamEnd("end_turn", input_tokens=10, output_tokens=5)
+
+        engine = HookEngine([
+            Hook(
+                id="before-read",
+                event="pre_tool_use",
+                action=Action(type="prompt", message="before $FILE_PATH"),
+            ),
+            Hook(
+                id="after-read",
+                event="post_tool_use",
+                action=Action(type="prompt", message="after $FILE_PATH"),
+            ),
+        ])
+        agent = Agent(
+            client=MockClient(),
+            registry=create_default_registry(),
+            protocol="anthropic",
+            work_dir=str(tmp_path),
+            hook_engine=engine,
+        )
+        conv = ConversationManager()
+        conv.add_user_message("Read both files")
+
+        events = []
+        async for event in agent.run(conv):
+            events.append(event)
+
+        hook_events = [event for event in events if isinstance(event, HookEvent)]
+        assert [event.event for event in hook_events].count("pre_tool_use") == 2
+        assert [event.event for event in hook_events].count("post_tool_use") == 2
