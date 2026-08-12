@@ -1,0 +1,184 @@
+"""Shell 方言、AST 解析和只读命令判定的安全回归测试。"""
+from __future__ import annotations
+
+import shutil
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from mewcode.config import ConfigError, load_config
+from mewcode.permissions import (
+    DangerousCommandDetector,
+    PathSandbox,
+    PermissionChecker,
+    PermissionMode,
+    RuleEngine,
+)
+from mewcode.shell_analysis import (
+    ShellDialect,
+    ShellRisk,
+    analyze_shell_command,
+    default_shell_dialect,
+)
+from mewcode.tools.bash import Bash, Params
+
+
+class TestBashAstAnalysis:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status | grep clean",
+            "git status && git diff --stat",
+            "echo 'a | b'",
+        ],
+    )
+    def test_all_ast_command_nodes_are_read_only(self, command: str) -> None:
+        result = analyze_shell_command(command, ShellDialect.BASH)
+
+        assert result.risk is ShellRisk.READ_ONLY
+        assert result.ast is not None
+        assert result.ast.dialect is ShellDialect.BASH
+        assert result.ast.commands
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status && git branch -D main",
+            "git status > status.txt",
+            "echo $(git branch -D main)",
+            "PATH=./bin git status",
+        ],
+    )
+    def test_any_mutating_or_dynamic_ast_node_requires_confirmation(
+        self, command: str
+    ) -> None:
+        result = analyze_shell_command(command, ShellDialect.BASH)
+
+        assert result.risk is ShellRisk.NEEDS_CONFIRMATION
+        assert result.reasons
+
+    def test_parse_error_fails_closed(self) -> None:
+        result = analyze_shell_command("git status && (", ShellDialect.BASH)
+
+        assert result.risk is ShellRisk.UNKNOWN
+        assert result.ast is None
+        assert "parse" in result.reasons[0].lower()
+
+
+class TestPowerShellAstAnalysis:
+    @pytest.fixture(autouse=True)
+    def require_powershell(self) -> None:
+        if not (shutil.which("pwsh") or shutil.which("powershell")):
+            pytest.skip("PowerShell parser is not installed")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status | Select-String clean",
+            "git status; git diff --stat",
+            "Write-Output 'a | b'",
+        ],
+    )
+    def test_native_ast_allows_read_only_pipelines(self, command: str) -> None:
+        result = analyze_shell_command(command, ShellDialect.POWERSHELL)
+
+        assert result.risk is ShellRisk.READ_ONLY
+        assert result.ast is not None
+        assert result.ast.dialect is ShellDialect.POWERSHELL
+        assert result.ast.commands
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status; git branch -D main",
+            "git status | Set-Content status.txt",
+            "Write-Output $(git branch -D main)",
+            "& $command",
+            "$env:PATH = '.\\bin'; git status",
+        ],
+    )
+    def test_native_ast_finds_nested_or_dynamic_risk(self, command: str) -> None:
+        result = analyze_shell_command(command, ShellDialect.POWERSHELL)
+
+        assert result.risk is ShellRisk.NEEDS_CONFIRMATION
+        assert result.reasons
+
+
+class TestShellDialectConfiguration:
+    def _write_config(self, tmp_path: Path, dialect: str | None) -> Path:
+        shell_line = "" if dialect is None else f"shell_dialect: {dialect}\n"
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            textwrap.dedent(
+                f"""\
+                providers:
+                  - name: test
+                    protocol: openai
+                    base_url: http://localhost
+                    model: gpt-4o
+                {shell_line}"""
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    @pytest.mark.parametrize("dialect", ["bash", "powershell"])
+    def test_explicit_dialect_is_loaded(self, tmp_path: Path, dialect: str) -> None:
+        config = load_config(self._write_config(tmp_path, dialect))
+
+        assert config.shell_dialect is ShellDialect(dialect)
+
+    def test_default_is_resolved_to_a_concrete_dialect(self, tmp_path: Path) -> None:
+        config = load_config(self._write_config(tmp_path, None))
+
+        assert config.shell_dialect is default_shell_dialect()
+
+    def test_unknown_dialect_is_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="shell_dialect"):
+            load_config(self._write_config(tmp_path, "cmd"))
+
+
+class TestDialectIntegration:
+    def test_permission_checker_uses_its_configured_dialect(self, tmp_path: Path) -> None:
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        safe = checker.check(Bash(ShellDialect.BASH), {"command": "git status | grep clean"})
+        unsafe = checker.check(
+            Bash(ShellDialect.BASH),
+            {"command": "git status | xargs rm"},
+        )
+
+        assert safe.effect == "allow"
+        assert unsafe.effect == "ask"
+
+    @pytest.mark.asyncio
+    async def test_bash_tool_executes_with_the_selected_interpreter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return b"ok", b""
+
+        async def fake_create_subprocess_exec(*argv: str, **_: object) -> FakeProcess:
+            calls.append(argv)
+            return FakeProcess()
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+        monkeypatch.setattr("shutil.which", lambda name: f"/shells/{name}")
+
+        result = await Bash(ShellDialect.BASH).execute(Params(command="git status"))
+
+        assert result.is_error is False
+        assert calls == [("/shells/bash", "-c", "git status")]
+
