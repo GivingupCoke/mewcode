@@ -1,6 +1,7 @@
 """将静态命令参数转换为可授权的资源访问。"""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -24,6 +25,13 @@ class ResourceAccess:
 @dataclass(frozen=True)
 class CommandResourceAnalysis:
     accesses: tuple[ResourceAccess, ...] = ()
+    complete: bool = True
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class _ScriptOperandAnalysis:
+    paths: tuple[str, ...] = ()
     complete: bool = True
     reason: str = ""
 
@@ -95,6 +103,155 @@ def _bash_file_result(paths: list[str], argv: list[str]) -> CommandResourceAnaly
             reason="文件路径包含变量、通配符或 Shell 展开",
         )
     return CommandResourceAnalysis(accesses)
+
+
+def _program_basename(value: str) -> str:
+    normalized = value.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return normalized.removesuffix(".exe")
+
+
+def _shell_script_operands(args: list[str]) -> _ScriptOperandAnalysis:
+    startup_files: list[str] = []
+    index = 0
+    while index < len(args):
+        raw = args[index]
+        option = raw.strip("'\"")
+        if option == "--":
+            return _ScriptOperandAnalysis(tuple(startup_files + args[index + 1:index + 2]))
+        if option in {"-c", "-s"} or (
+            option.startswith("-")
+            and not option.startswith("--")
+            and any(flag in option[1:] for flag in "cs")
+        ):
+            return _ScriptOperandAnalysis(tuple(startup_files))
+        if option in {"-O", "-o"}:
+            if index + 1 >= len(args):
+                return _ScriptOperandAnalysis(
+                    tuple(startup_files), False, "Shell 解释器选项参数不完整"
+                )
+            index += 2
+            continue
+        if option in {"--init-file", "--rcfile"}:
+            if index + 1 >= len(args):
+                return _ScriptOperandAnalysis(
+                    tuple(startup_files), False, "Shell 启动脚本路径缺失"
+                )
+            startup_files.append(args[index + 1])
+            index += 2
+            continue
+        if option.startswith(("--init-file=", "--rcfile=")):
+            startup_files.append(raw.partition("=")[2])
+            index += 1
+            continue
+        if option.startswith("-"):
+            index += 1
+            continue
+        return _ScriptOperandAnalysis(tuple(startup_files + [raw]))
+    return _ScriptOperandAnalysis(tuple(startup_files))
+
+
+_PYTHON_PROGRAM = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
+_PYTHON_FLAGS = frozenset({
+    "-b", "-B", "-d", "-E", "-h", "--help", "-i", "-I", "-O", "-OO",
+    "-P", "-q", "-R", "-s", "-S", "-u", "-v", "-V", "--version", "-x",
+})
+
+
+def _python_script_operands(program: str, args: list[str]) -> _ScriptOperandAnalysis:
+    index = 0
+    while index < len(args):
+        raw = args[index]
+        option = raw.strip("'\"")
+        if option == "--":
+            return _ScriptOperandAnalysis(tuple(args[index + 1:index + 2]))
+        if option == "-" or option in {"-c", "-m"} or option.startswith(("-c", "-m")):
+            return _ScriptOperandAnalysis()
+        if option in {"-W", "-X", "--check-hash-based-pycs"}:
+            if index + 1 >= len(args):
+                return _ScriptOperandAnalysis(
+                    complete=False, reason="Python 解释器选项参数不完整"
+                )
+            index += 2
+            continue
+        if option.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            index += 1
+            continue
+        if program == "py" and re.fullmatch(r"-\d+(?:\.\d+)?(?:-\d+)?", option):
+            index += 1
+            continue
+        if option in _PYTHON_FLAGS:
+            index += 1
+            continue
+        if option.startswith("-"):
+            return _ScriptOperandAnalysis(
+                complete=False, reason=f"无法静态识别 Python 解释器选项: {option}"
+            )
+        return _ScriptOperandAnalysis((raw,))
+    return _ScriptOperandAnalysis()
+
+
+def _node_script_operands(args: list[str]) -> _ScriptOperandAnalysis:
+    index = 0
+    while index < len(args):
+        raw = args[index]
+        option = raw.strip("'\"")
+        if option == "--":
+            return _ScriptOperandAnalysis(tuple(args[index + 1:index + 2]))
+        if option == "-" or option in {"-e", "--eval", "-p", "--print"}:
+            return _ScriptOperandAnalysis()
+        if option.startswith(("--eval=", "--print=")):
+            return _ScriptOperandAnalysis()
+        if option in {"-v", "--version", "-h", "--help", "-c", "--check", "--watch"}:
+            index += 1
+            continue
+        if option.startswith("-"):
+            return _ScriptOperandAnalysis(
+                complete=False, reason=f"无法静态识别 Node.js 解释器选项: {option}"
+            )
+        return _ScriptOperandAnalysis((raw,))
+    return _ScriptOperandAnalysis()
+
+
+def _script_interpreter_operands(argv: list[str]) -> _ScriptOperandAnalysis | None:
+    program = _program_basename(argv[0])
+    args = argv[1:]
+    if program in {"bash", "sh", "dash", "ksh", "zsh"}:
+        return _shell_script_operands(args)
+    if program == "py" or _PYTHON_PROGRAM.fullmatch(program):
+        return _python_script_operands(program, args)
+    if program == "node":
+        return _node_script_operands(args)
+    return None
+
+
+def _script_resource_analysis(
+    argv: list[str], *, powershell_literals: bool = False
+) -> CommandResourceAnalysis | None:
+    operands = _script_interpreter_operands(argv)
+    if operands is None:
+        return None
+
+    paths: list[str] = []
+    for raw_path in operands.paths:
+        if powershell_literals:
+            path = _literal_powershell(raw_path)
+            if path is None:
+                return CommandResourceAnalysis(
+                    complete=False,
+                    reason="PowerShell 中的脚本路径不是静态字面量",
+                )
+            paths.append(path)
+        else:
+            paths.append(raw_path)
+
+    result = _bash_file_result(paths, argv)
+    if not operands.complete:
+        return CommandResourceAnalysis(
+            result.accesses,
+            complete=False,
+            reason=operands.reason,
+        )
+    return result
 
 
 def _bash_file_operands(argv: list[str], *, skip_value_options: set[str] | None = None) -> list[str] | None:
@@ -183,6 +340,10 @@ def _grep_file_operands(argv: list[str]) -> list[str] | None:
 def _analyze_bash(argv: list[str]) -> CommandResourceAnalysis:
     program = argv[0].lower()
 
+    script_analysis = _script_resource_analysis(argv)
+    if script_analysis is not None:
+        return script_analysis
+
     if program == "printenv":
         if len(argv) < 2 or any(arg.startswith("-") for arg in argv[1:]):
             return CommandResourceAnalysis(complete=False, reason="动态或批量环境变量读取")
@@ -237,6 +398,10 @@ def _analyze_bash(argv: list[str]) -> CommandResourceAnalysis:
 
 def _analyze_powershell(argv: list[str]) -> CommandResourceAnalysis:
     program = argv[0].strip("'\"").lower()
+
+    script_analysis = _script_resource_analysis(argv, powershell_literals=True)
+    if script_analysis is not None:
+        return script_analysis
     aliases = {
         "cat": "get-content",
         "gc": "get-content",
