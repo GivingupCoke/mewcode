@@ -107,6 +107,53 @@ class TestDedicatedToolPaths:
 
 
 class TestShellResourceAuthorization:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash ../outside/task.sh",
+            "sh ../outside/task.sh",
+            "python ../outside/task.py",
+            "python3 ../outside/task.py",
+            "node ../outside/task.js",
+        ],
+    )
+    def test_script_interpreters_cannot_execute_outside_project(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+
+        decision = make_checker(project).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    def test_script_path_is_reported_as_a_file_read(self) -> None:
+        analysis = analyze_shell_command("bash scripts/check.sh", ShellDialect.BASH)
+
+        assert [(access.kind.value, access.target) for access in analysis.accesses] == [
+            ("file_read", "scripts/check.sh")
+        ]
+
+    def test_dynamic_bash_command_still_requires_confirmation(
+        self, tmp_path: Path
+    ) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
+        )
+
+        assert decision.effect == "ask"
+
+    def test_dynamic_script_path_fails_closed(self, tmp_path: Path) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": 'bash "$SCRIPT"'}
+        )
+
+        assert decision.effect == "deny"
+        assert "静态确定" in decision.reason
+
     def test_bash_can_read_static_project_file(self, tmp_path: Path) -> None:
         (tmp_path / "README.md").write_text("hello", encoding="utf-8")
 
