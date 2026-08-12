@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import re
-import shlex
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mewcode.shell_analysis import ShellDialect
 
 _DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"rm\s+-[a-z]*r[a-z]*f[a-z]*\s+/\s*$"), "递归强制删除根目录"),
@@ -20,16 +23,19 @@ _DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
-_SHELL_CONTROL_SYNTAX = ("\n", "\r", "|", ";", "&", ">", "<", "$(", "`")
-
 # These programs do not execute another program or expose a known write option.
-# Shell redirects and control operators are rejected before this set is checked.
 _SAFE_READ_ONLY_PROGRAMS = frozenset({
     "ls", "dir", "pwd", "echo", "cat", "head", "tail", "wc",
     "which", "whereis", "whoami", "uname", "cal", "uptime", "df", "du",
     "free", "printenv", "file", "stat", "readlink", "realpath", "basename",
     "dirname", "uniq", "tr", "cut", "grep", "egrep", "fgrep", "comm",
     "true", "false", "test",
+})
+
+_POWERSHELL_READ_ONLY_PROGRAMS = frozenset({
+    "get-content", "get-item", "get-childitem", "get-location", "resolve-path",
+    "test-path", "select-string", "measure-object", "sort-object", "format-list",
+    "format-table", "out-string", "convertto-json", "write-output", "write-host",
 })
 
 _SAFE_EXACT_COMMANDS = frozenset({
@@ -118,25 +124,21 @@ def _is_safe_go(args: list[str]) -> bool:
     return not any(arg in {"-w", "-u"} or "=" in arg for arg in rest)
 
 
-def is_safe_command(command: str) -> bool:
-    trimmed = command.strip()
-    if not trimmed:
-        return False
-    if any(token in trimmed for token in _SHELL_CONTROL_SYNTAX):
-        return False
-
-    try:
-        tokens = shlex.split(trimmed, posix=True)
-    except ValueError:
-        return False
+def is_safe_argv(tokens: list[str], dialect: ShellDialect | None = None) -> bool:
     if not tokens:
         return False
 
-    program = tokens[0].lower()
+    program = tokens[0].strip("'\"").lower()
     args = tokens[1:]
-    normalized = tuple([program, *args])
+    normalized = (program, *args)
 
     if program in _SAFE_READ_ONLY_PROGRAMS:
+        return True
+    selected_dialect = getattr(dialect, "value", dialect)
+    if (
+        selected_dialect == "powershell"
+        and program in _POWERSHELL_READ_ONLY_PROGRAMS
+    ):
         return True
     if normalized in _SAFE_EXACT_COMMANDS:
         return True
@@ -147,6 +149,13 @@ def is_safe_command(command: str) -> bool:
     if program == "pip":
         return bool(args) and args[0] == "list"
     return False
+
+
+def is_safe_command(command: str, dialect: ShellDialect | str | None = None) -> bool:
+    """兼容入口：通过选定方言的 AST 判断整个 Shell 表达式。"""
+    from mewcode.shell_analysis import ShellRisk, analyze_shell_command
+
+    return analyze_shell_command(command, dialect).risk is ShellRisk.READ_ONLY
 
 
 class DangerousCommandDetector:

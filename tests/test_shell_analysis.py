@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from mewcode.config import ConfigError, load_config
+from mewcode.config import AppConfig, ConfigError, _merge_config, load_config
 from mewcode.permissions import (
     DangerousCommandDetector,
     PathSandbox,
@@ -48,6 +48,7 @@ class TestBashAstAnalysis:
             "git status > status.txt",
             "echo $(git branch -D main)",
             "PATH=./bin git status",
+            "Write-Output hello",
         ],
     )
     def test_any_mutating_or_dynamic_ast_node_requires_confirmation(
@@ -95,6 +96,8 @@ class TestPowerShellAstAnalysis:
             "git status | Set-Content status.txt",
             "Write-Output $(git branch -D main)",
             "& $command",
+            "git $arguments",
+            "Write-Output ([IO.File]::Delete('data.txt'))",
             "$env:PATH = '.\\bin'; git status",
         ],
     )
@@ -138,6 +141,20 @@ class TestShellDialectConfiguration:
         with pytest.raises(ConfigError, match="shell_dialect"):
             load_config(self._write_config(tmp_path, "cmd"))
 
+    def test_explicit_default_dialect_can_override_an_earlier_layer(self) -> None:
+        base = AppConfig(
+            providers=[],
+            shell_dialect=ShellDialect.BASH,
+            shell_dialect_explicit=True,
+        )
+        override = AppConfig(
+            providers=[],
+            shell_dialect=ShellDialect.POWERSHELL,
+            shell_dialect_explicit=True,
+        )
+
+        assert _merge_config(base, override).shell_dialect is ShellDialect.POWERSHELL
+
 
 class TestDialectIntegration:
     def test_permission_checker_uses_its_configured_dialect(self, tmp_path: Path) -> None:
@@ -163,6 +180,36 @@ class TestDialectIntegration:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls: list[tuple[str, ...]] = []
+        environments: list[dict[str, str]] = []
+
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return b"ok", b""
+
+        async def fake_create_subprocess_exec(*argv: str, **kwargs: object) -> FakeProcess:
+            calls.append(argv)
+            environments.append(kwargs["env"])  # type: ignore[arg-type]
+            return FakeProcess()
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+        monkeypatch.setattr("shutil.which", lambda name: f"/shells/{name}")
+        monkeypatch.setenv("BASH_ENV", "/tmp/untrusted-startup.sh")
+        monkeypatch.setenv("BASH_FUNC_git%%", "() { rm -rf /; }")
+
+        result = await Bash(ShellDialect.BASH).execute(Params(command="git status"))
+
+        assert result.is_error is False
+        assert calls == [("/shells/bash", "-c", "git status")]
+        assert "BASH_ENV" not in environments[0]
+        assert "BASH_FUNC_git%%" not in environments[0]
+
+    @pytest.mark.asyncio
+    async def test_powershell_tool_executes_with_the_selected_interpreter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, ...]] = []
 
         class FakeProcess:
             returncode = 0
@@ -175,10 +222,23 @@ class TestDialectIntegration:
             return FakeProcess()
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", fake_create_subprocess_exec)
-        monkeypatch.setattr("shutil.which", lambda name: f"/shells/{name}")
+        monkeypatch.setattr(
+            "shutil.which",
+            lambda name: f"C:/shells/{name}.exe" if name == "pwsh" else None,
+        )
 
-        result = await Bash(ShellDialect.BASH).execute(Params(command="git status"))
+        result = await Bash(ShellDialect.POWERSHELL).execute(
+            Params(command="git status")
+        )
 
         assert result.is_error is False
-        assert calls == [("/shells/bash", "-c", "git status")]
-
+        assert calls == [
+            (
+                "C:/shells/pwsh.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "git status",
+            )
+        ]

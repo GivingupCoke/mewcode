@@ -69,6 +69,7 @@ from mewcode.permissions import (
     PermissionChecker,
     PermissionMode,
     RuleEngine,
+    ShellDialect,
 )
 from mewcode.agents.loader import AgentLoader
 from mewcode.agents.task_manager import TaskManager
@@ -580,10 +581,12 @@ class MewCodeApp(App):
         teammate_mode: str = "",
         enable_coordinator_mode: bool = False,
         driver_class: type | None = None,
+        shell_dialect: ShellDialect | str | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
         self._initial_permission_mode = permission_mode
+        self._shell_dialect = shell_dialect
         self._mcp_server_configs = mcp_servers or []
         self.hook_engine = hook_engine
         self._enable_fork = enable_fork
@@ -594,7 +597,10 @@ class MewCodeApp(App):
         self.file_cache = FileCache()
         self.client: LLMClient | None = None
         self.conversation = ConversationManager()
-        self.registry: ToolRegistry = create_default_registry(file_cache=self.file_cache)
+        self.registry: ToolRegistry = create_default_registry(
+            file_cache=self.file_cache,
+            shell_dialect=self._shell_dialect,
+        )
         self.agent: Agent | None = None
         self.mcp_manager: MCPManager | None = None
         self._mcp_init_task: asyncio.Task[None] | None = None
@@ -694,6 +700,7 @@ class MewCodeApp(App):
                 local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
             ),
             mode=self._initial_permission_mode,
+            shell_dialect=self._shell_dialect,
         )
 
         self._instructions_content = load_instructions(work_dir)

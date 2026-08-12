@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+
 VALID_PROTOCOLS = {"anthropic", "openai", "openai-compat"}
 
 VALID_PERMISSION_MODES = {
@@ -119,6 +121,15 @@ def validate_permission_mode(mode: str) -> str:
     return mode
 
 
+def validate_shell_dialect(dialect: object) -> str:
+    """Shell AST 解析器和执行器必须使用同一个明确方言。"""
+    if dialect not in {"bash", "powershell"}:
+        raise ConfigError(
+            f"Invalid shell_dialect '{dialect}', must be one of: bash, powershell"
+        )
+    return str(dialect)
+
+
 def validate_mcp_servers(raw_mcp: list | None) -> list[dict]:
     """校验 mcp_servers 配置段，返回清洗后的 server 配置字典列表。"""
     if raw_mcp is None:
@@ -221,7 +232,7 @@ def validate_config_structure(raw: object) -> dict:
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
     返回的字典包含以下键：
-        providers、permission_mode、mcp_servers、hooks、
+        providers、permission_mode、shell_dialect、mcp_servers、hooks、
         enable_fork、enable_verification_agent、worktree、
         teammate_mode、enable_coordinator_mode
     """
@@ -231,6 +242,9 @@ def validate_config_structure(raw: object) -> dict:
     return {
         "providers": validate_providers(raw["providers"]),
         "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
+        "shell_dialect": validate_shell_dialect(
+            raw.get("shell_dialect", "powershell" if os.name == "nt" else "bash")
+        ),
         "mcp_servers": validate_mcp_servers(raw.get("mcp_servers")),
         "hooks": validate_hooks(raw.get("hooks")),
         "enable_fork": validate_bool_field(raw.get("enable_fork", False), "enable_fork"),

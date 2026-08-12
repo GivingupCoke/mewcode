@@ -69,6 +69,7 @@ def main() -> None:
     app = MewCodeApp(
         providers=config.providers,
         permission_mode=permission_mode,
+        shell_dialect=config.shell_dialect,
         mcp_servers=config.mcp_servers,
         hook_engine=hook_engine,
         enable_fork=config.enable_fork,
@@ -122,10 +123,11 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str) -> None
             local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
         ),
         mode=permission_mode,
+        shell_dialect=config.shell_dialect,
     )
 
     instructions = load_instructions(work_dir)
-    registry = create_default_registry()
+    registry = create_default_registry(shell_dialect=config.shell_dialect)
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
 
     agent = Agent(
@@ -216,4 +218,3 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str) -> None
 
 if __name__ == "__main__":
     main()
-

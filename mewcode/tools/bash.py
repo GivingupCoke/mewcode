@@ -9,6 +9,12 @@ import asyncio
 
 from pydantic import BaseModel, Field
 
+from mewcode.shell_analysis import (
+    ShellDialect,
+    default_shell_dialect,
+    shell_argv,
+    shell_environment,
+)
 from mewcode.tools.base import Tool, ToolResult
 
 MAX_TIMEOUT = 600
@@ -25,15 +31,19 @@ class Bash(Tool):
     params_model = Params
     category = "command"
 
+    def __init__(self, dialect: ShellDialect | str | None = None) -> None:
+        self.dialect = ShellDialect(dialect or default_shell_dialect())
 
     async def execute(self, params: Params) -> ToolResult:
         timeout = min(params.timeout, MAX_TIMEOUT)
 
         try:
-            proc = await asyncio.create_subprocess_shell(
-                params.command,
+            argv = shell_argv(self.dialect, params.command)
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=shell_environment(self.dialect),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -53,4 +63,3 @@ class Bash(Tool):
 
         output = "\n".join(parts)
         return ToolResult(output=output, is_error=proc.returncode != 0)
-

@@ -12,6 +12,7 @@ from mewcode.permissions.dangerous import DangerousCommandDetector, is_safe_comm
 from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
 from mewcode.permissions.rules import RuleEngine, extract_content
 from mewcode.permissions.sandbox import PathSandbox
+from mewcode.shell_analysis import ShellDialect, default_shell_dialect
 from mewcode.tools.base import Tool
 
 _PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion", "ExitPlanMode"})
@@ -32,11 +33,13 @@ class PermissionChecker:
         sandbox: PathSandbox,
         rule_engine: RuleEngine,
         mode: PermissionMode = PermissionMode.DEFAULT,
+        shell_dialect: ShellDialect | str | None = None,
     ) -> None:
         self.detector = detector
         self.sandbox = sandbox
         self.rule_engine = rule_engine
         self.mode = mode
+        self.shell_dialect = ShellDialect(shell_dialect or default_shell_dialect())
         self.plan_file_path: str = ""
 
 
@@ -52,10 +55,12 @@ class PermissionChecker:
                     return Decision(effect="allow", reason="Plan mode: plan file write")
 
         # Layer 1: 安全的只读命令（自动放行）
-        if tool.category == "command" and is_safe_command(content or ""):
+        if tool.category == "command" and is_safe_command(
+            content or "", self.shell_dialect
+        ):
             return Decision(effect="allow", reason="Safe read-only command")
 
-        # Layer 1b: 危险命令黑名单（仅 Bash）
+        # Layer 1b: 对 AST 未自动放行的命令做高危字符串兜底
         if tool.category == "command":
             hit, reason = self.detector.detect(content)
             if hit:

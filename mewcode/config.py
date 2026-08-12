@@ -11,6 +11,8 @@ from pathlib import Path
 
 import yaml
 
+from mewcode.shell_analysis import ShellDialect, default_shell_dialect
+
 from .validator import (
     ConfigError,
     DEFAULT_CONTEXT_WINDOW,
@@ -132,6 +134,8 @@ class WorktreeConfig:
 class AppConfig:
     providers: list[ProviderConfig]
     permission_mode: str = "default"
+    shell_dialect: ShellDialect = field(default_factory=default_shell_dialect)
+    shell_dialect_explicit: bool = field(default=False, repr=False)
     mcp_servers: list[MCPServerConfig] = field(default_factory=list)
     raw_hooks: list[dict] = field(default_factory=list)
     enable_fork: bool = False
@@ -185,6 +189,8 @@ def _load_single_file(path: Path) -> AppConfig:
     return AppConfig(
         providers=providers,
         permission_mode=validated["permission_mode"],
+        shell_dialect=ShellDialect(validated["shell_dialect"]),
+        shell_dialect_explicit="shell_dialect" in raw,
         mcp_servers=mcp_servers,
         raw_hooks=validated["hooks"],
         enable_fork=validated["enable_fork"],
@@ -200,6 +206,9 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
         base.providers = override.providers
     if override.permission_mode != "default":
         base.permission_mode = override.permission_mode
+    if override.shell_dialect_explicit:
+        base.shell_dialect = override.shell_dialect
+        base.shell_dialect_explicit = True
 
     if override.mcp_servers:
         by_name = {s.name: i for i, s in enumerate(base.mcp_servers)}

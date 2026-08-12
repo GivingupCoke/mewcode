@@ -59,6 +59,7 @@ providers:
     model: gpt-4.1
 
 permission_mode: default
+shell_dialect: powershell  # Windows；macOS/Linux 通常填写 bash
 ```
 
 通过环境变量提供密钥：
@@ -130,6 +131,7 @@ providers:
     # max_output_tokens: 16384   # 可选
 
 permission_mode: default
+shell_dialect: powershell  # bash | powershell；AST 解析与命令执行共用此方言
 
 # 是否允许从当前对话派生子 Agent，以及是否加载 Verification 内置 Agent
 enable_fork: false
@@ -146,6 +148,12 @@ worktree:
 ```
 
 ### 权限模式
+
+`shell_dialect` 会同时决定 Bash 工具使用的解释器和权限层使用的 AST
+解析器。配置为 `bash` 时通过 Bash 解释器和 Bash AST 处理；配置为
+`powershell` 时通过 PowerShell 解释器和原生 PowerShell AST 处理。未设置时，
+Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失败、解释器缺失、
+动态命令、赋值、重定向或任一非只读子命令都不会被自动放行。
 
 | 模式 | 读取 | 写入 | 命令 |
 | --- | --- | --- | --- |
