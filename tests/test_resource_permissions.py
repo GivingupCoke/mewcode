@@ -89,6 +89,22 @@ class TestDedicatedToolPaths:
         assert decision.effect == "ask"
         assert "敏感" in decision.reason
 
+    def test_allow_rule_does_not_silently_expose_sensitive_file(
+        self, tmp_path: Path
+    ) -> None:
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("TOKEN=secret", encoding="utf-8")
+        rules = tmp_path / "rules.yaml"
+        rules.write_text(
+            '- rule: "ReadFile(*)"\n  effect: allow\n', encoding="utf-8"
+        )
+
+        decision = make_checker(
+            tmp_path, rule_engine=RuleEngine(project_rules_path=rules)
+        ).check(ReadFile(), {"file_path": str(sensitive)})
+
+        assert decision.effect == "ask"
+
 
 class TestShellResourceAuthorization:
     def test_bash_can_read_static_project_file(self, tmp_path: Path) -> None:
@@ -166,12 +182,86 @@ class TestShellResourceAuthorization:
         assert decision.effect == "deny"
         assert "沙箱" in decision.reason
 
+    @pytest.mark.skipif(
+        not (__import__("shutil").which("pwsh") or __import__("shutil").which("powershell")),
+        reason="PowerShell parser is not installed",
+    )
+    @pytest.mark.parametrize("command", ["cat '../outside/secret.txt'", "ls '../outside'"])
+    def test_powershell_file_aliases_use_same_sandbox(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+
+        decision = make_checker(project, dialect=ShellDialect.POWERSHELL).check(
+            Bash(ShellDialect.POWERSHELL), {"command": command}
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cat "$HOME/.ssh/id_rsa"',
+            "cat ../outside/*.txt",
+        ],
+    )
+    def test_unresolved_bash_file_paths_fail_closed(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "deny"
+        assert "静态确定" in decision.reason or "沙箱" in decision.reason
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "grep -e secret ../outside/data.txt",
+            "grep -f ../outside/patterns.txt README.md",
+        ],
+    )
+    def test_grep_option_files_use_same_sandbox(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+
+        decision = make_checker(project).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
     def test_analysis_reports_file_access(self) -> None:
         analysis = analyze_shell_command("cat README.md", ShellDialect.BASH)
 
         assert [(access.kind.value, access.target) for access in analysis.accesses] == [
             ("file_read", "README.md")
         ]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "comm ../outside/a.txt ../outside/b.txt",
+            "uniq ../outside/data.txt",
+            "cut -f 1 ../outside/data.txt",
+            "test -e ../outside/secret.txt",
+            "du --exclude-from=../outside/patterns.txt .",
+        ],
+    )
+    def test_unmodelled_file_readers_are_not_auto_allowed(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "ask"
 
 
 class TestEnvironmentAuthorization:
@@ -242,6 +332,18 @@ class TestPermissionModeUpperBounds:
 
         assert decision.effect == "deny"
 
+    def test_allow_rule_cannot_override_plan_mode(self, tmp_path: Path) -> None:
+        rules = tmp_path / "rules.yaml"
+        rules.write_text('- rule: "Bash(*)"\n  effect: allow\n', encoding="utf-8")
+
+        decision = make_checker(
+            tmp_path,
+            mode=PermissionMode.PLAN,
+            rule_engine=RuleEngine(project_rules_path=rules),
+        ).check(Bash(ShellDialect.BASH), {"command": "pwd"})
+
+        assert decision.effect == "deny"
+
 
 class TestHardenedGitReadOnlyPolicy:
     @pytest.mark.parametrize(
@@ -277,4 +379,3 @@ class TestHardenedGitReadOnlyPolicy:
         )
 
         assert decision.effect == "allow"
-

@@ -25,6 +25,14 @@ _CONTENT_FIELDS: dict[str, str] = {
     "Grep": "pattern",
 }
 
+_PATH_FIELDS: dict[str, tuple[str, ...]] = {
+    "ReadFile": ("file_path",),
+    "WriteFile": ("file_path",),
+    "EditFile": ("file_path",),
+    "Glob": ("path",),
+    "Grep": ("path",),
+}
+
 
 @dataclass(frozen=True)
 class Rule:
@@ -51,6 +59,14 @@ def extract_content(tool_name: str, arguments: dict[str, Any]) -> str:
     if field is None:
         return ""
     return str(arguments.get(field, ""))
+
+
+def extract_path_targets(tool_name: str, arguments: dict[str, Any]) -> list[str]:
+    return [
+        str(arguments[field])
+        for field in _PATH_FIELDS.get(tool_name, ())
+        if arguments.get(field) not in (None, "")
+    ]
 
 
 def _load_rules_file(path: Path) -> list[Rule]:

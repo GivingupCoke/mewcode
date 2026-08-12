@@ -26,10 +26,9 @@ _DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 # These programs do not execute another program or expose a known write option.
 _SAFE_READ_ONLY_PROGRAMS = frozenset({
     "ls", "dir", "pwd", "echo", "cat", "head", "tail", "wc",
-    "which", "whereis", "whoami", "uname", "cal", "uptime", "df", "du",
-    "free", "printenv", "file", "stat", "readlink", "realpath", "basename",
-    "dirname", "uniq", "tr", "cut", "grep", "egrep", "fgrep", "comm",
-    "true", "false", "test",
+    "which", "whereis", "whoami", "uname", "cal", "uptime", "free",
+    "printenv", "stat", "readlink", "realpath", "basename", "dirname", "tr",
+    "grep", "egrep", "fgrep", "true", "false",
 })
 
 _POWERSHELL_READ_ONLY_PROGRAMS = frozenset({
@@ -50,11 +49,12 @@ _SAFE_EXACT_COMMANDS = frozenset({
     ("java", "--version"),
 })
 
-_GIT_READ_ONLY_SUBCOMMANDS = frozenset({
-    "status", "log", "diff", "show", "rev-parse", "ls-files", "blame",
-})
 _GIT_UNSAFE_READ_OPTIONS = frozenset({"--ext-diff", "--textconv"})
 _GIT_UNSAFE_READ_PREFIXES = ("--output=",)
+
+
+def _contains_all(args: list[str], required: frozenset[str]) -> bool:
+    return required.issubset(args)
 
 
 def _has_unsafe_git_read_option(args: list[str]) -> bool:
@@ -101,9 +101,24 @@ def _is_safe_git(args: list[str]) -> bool:
     if not args:
         return False
 
+    no_optional_locks = False
+    if args[0] == "--no-optional-locks":
+        no_optional_locks = True
+        args = args[1:]
+    if not args:
+        return False
+
     subcommand, *rest = args
-    if subcommand in _GIT_READ_ONLY_SUBCOMMANDS:
-        return not _has_unsafe_git_read_option(rest)
+    if _has_unsafe_git_read_option(rest):
+        return False
+    if subcommand == "status":
+        # status 可以刷新 index；显式禁用 optional locks 才可自动放行。
+        return no_optional_locks
+    if subcommand in {"diff", "log", "show", "blame"}:
+        # 同时禁止外部 diff 驱动和 textconv 过滤器执行任意程序。
+        return _contains_all(rest, frozenset({"--no-ext-diff", "--no-textconv"}))
+    if subcommand in {"rev-parse", "ls-files"}:
+        return True
     if subcommand in {"branch", "tag"}:
         return _is_safe_git_list_command(subcommand, rest)
     if subcommand == "remote":

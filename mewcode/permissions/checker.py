@@ -5,14 +5,20 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from mewcode.permissions.dangerous import DangerousCommandDetector, is_safe_command
+from mewcode.permissions.dangerous import DangerousCommandDetector
 from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
-from mewcode.permissions.rules import RuleEngine, extract_content
+from mewcode.permissions.resources import AccessKind, is_sensitive_environment
+from mewcode.permissions.rules import RuleEngine, extract_content, extract_path_targets
 from mewcode.permissions.sandbox import PathSandbox
-from mewcode.shell_analysis import ShellDialect, default_shell_dialect
+from mewcode.shell_analysis import (
+    ShellDialect,
+    ShellRisk,
+    analyze_shell_command,
+    default_shell_dialect,
+)
 from mewcode.tools.base import Tool
 
 _PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion", "ExitPlanMode"})
@@ -45,48 +51,96 @@ class PermissionChecker:
 
     def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
         content = extract_content(tool.name, arguments)
+        plan_exception = False
 
-        # Layer 0: Plan 模式例外放行
+        # Layer 0: 识别 Plan 模式的极少数例外，安全边界仍需继续检查。
         if self.mode == PermissionMode.PLAN:
             if tool.name in _PLAN_MODE_ALLOWED_TOOLS:
-                return Decision(effect="allow", reason="Plan mode: allowed tool")
+                plan_exception = True
             if tool.name in ("WriteFile", "EditFile") and content:
                 if self._is_plan_file(content):
-                    return Decision(effect="allow", reason="Plan mode: plan file write")
+                    plan_exception = True
 
-        # Layer 1: 安全的只读命令（自动放行）
-        if tool.category == "command" and is_safe_command(
-            content or "", self.shell_dialect
-        ):
-            return Decision(effect="allow", reason="Safe read-only command")
-
-        # Layer 1b: 对 AST 未自动放行的命令做高危字符串兜底
-        if tool.category == "command":
+        # Layer 1: 高危字符串是所有模式都不能绕过的底线。
+        if tool.name == "Bash":
             hit, reason = self.detector.detect(content)
             if hit:
                 return Decision(effect="deny", reason=f"危险命令拦截: {reason}")
 
-        # Layer 2: 路径沙箱（仅文件类工具）
-        if tool.category in ("read", "write") and content:
-            ok, reason = self.sandbox.check(content)
+        # Layer 2: 专用工具和 Shell 的文件/环境资源统一授权。
+        sensitive_resource = False
+        for target in extract_path_targets(tool.name, arguments):
+            ok, reason = self.sandbox.check(target)
             if not ok:
                 return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}")
+            sensitive_resource = sensitive_resource or self.sandbox.is_sensitive(target)
+
+        shell_analysis = None
+        if tool.name == "Bash":
+            shell_analysis = analyze_shell_command(content or "", self.shell_dialect)
+            for access in shell_analysis.accesses:
+                if access.kind is AccessKind.FILE_READ:
+                    ok, reason = self.sandbox.check(
+                        access.target, self.shell_dialect.value
+                    )
+                    if not ok:
+                        return Decision(
+                            effect="deny", reason=f"路径沙箱拦截: {reason}"
+                        )
+                    sensitive_resource = sensitive_resource or self.sandbox.is_sensitive(
+                        access.target, self.shell_dialect.value
+                    )
+                elif (
+                    access.kind is AccessKind.ENV_READ
+                    and is_sensitive_environment(access.target)
+                ):
+                    return Decision(
+                        effect="deny",
+                        reason=f"敏感环境变量读取被拒绝: {access.target}",
+                    )
+            if not shell_analysis.resources_complete:
+                return Decision(
+                    effect="deny",
+                    reason="Shell 资源路径无法静态确定，为保证沙箱边界已拒绝",
+                )
 
         # Layer 3: 规则引擎匹配
         rule_result = self.rule_engine.evaluate(tool.name, content)
-        if rule_result == "allow":
-            return Decision(effect="allow", reason="权限规则放行")
         if rule_result == "deny":
             return Decision(effect="deny", reason="权限规则拒绝")
 
-        # Layer 4: 权限模式兜底判定
+        # Plan 和敏感资源是模式/规则的上限，不能被“安全命令”快速路径绕过。
+        if self.mode == PermissionMode.PLAN:
+            if plan_exception:
+                return Decision(effect="allow", reason="Plan mode: allowed exception")
+            if tool.category in ("write", "command"):
+                return Decision(effect="deny", reason="权限模式 plan 拒绝")
+
+        if sensitive_resource and self.mode not in {
+            PermissionMode.BYPASS,
+            PermissionMode.DONT_ASK,
+        }:
+            return Decision(effect="ask", reason="访问敏感文件需要用户确认")
+
+        if rule_result == "allow":
+            return Decision(effect="allow", reason="权限规则放行")
+
+        # Layer 4: AST 证明整个表达式只读后才能快速放行。
+        if (
+            shell_analysis is not None
+            and shell_analysis.risk is ShellRisk.READ_ONLY
+            and self.mode is not PermissionMode.CUSTOM
+        ):
+            return Decision(effect="allow", reason="Safe read-only command")
+
+        # Layer 5: 权限模式兜底判定
         effect = mode_decide(self.mode, tool.category)
         if effect == "allow":
             return Decision(effect="allow", reason=f"权限模式 {self.mode.value} 放行")
         if effect == "deny":
             return Decision(effect="deny", reason=f"权限模式 {self.mode.value} 拒绝")
 
-        # Layer 5: 触发人工确认（HITL）
+        # Layer 6: 触发人工确认（HITL）
         return Decision(effect="ask", reason="需要用户确认")
 
 

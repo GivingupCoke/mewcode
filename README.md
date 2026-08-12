@@ -159,7 +159,7 @@ Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失�
 | --- | --- | --- | --- |
 | `default` | 允许 | 询问 | 询问 |
 | `acceptEdits` | 允许 | 允许 | 询问 |
-| `plan` | 仅规划所需工具 | 仅可写入计划文件 | 仅安全的只读命令 |
+| `plan` | 仅规划所需工具 | 仅可写入计划文件 | 拒绝 |
 | `bypassPermissions` | 允许 | 允许 | 允许 |
 | `dontAsk` | 允许 | 允许 | 允许 |
 | `custom` | 询问 | 询问 | 询问 |
