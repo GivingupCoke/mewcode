@@ -53,6 +53,7 @@ from mewcode.tools.base import (
     ToolCallComplete,
     ToolCallDelta,
     ToolCallStart,
+    Tool,
     ToolResult,
 )
 
@@ -261,6 +262,13 @@ class _ToolExecResult:
     result: ToolResult
     elapsed: float
     is_unknown: bool
+
+
+@dataclass
+class _PreparedToolCall:
+    call: ToolCallComplete
+    tool: Tool | None = None
+    terminal_result: _ToolExecResult | None = None
 
 
 class StreamingExecutor:
@@ -649,114 +657,71 @@ class Agent:
             batches = partition_tool_calls(response.tool_calls, self.registry)
 
             for batch in batches:
-                if batch.concurrent and len(batch.calls) > 1:
-                    batch_results = await self._execute_batch_parallel(batch.calls)
-                    for br in batch_results:
-                        if br.is_unknown:
-                            consecutive_unknown += 1
+                prepared_calls: list[_PreparedToolCall] = []
+                for tc in batch.calls:
+                    async for item in self._prepare_tool_call(tc):
+                        if isinstance(item, _PreparedToolCall):
+                            prepared_calls.append(item)
                         else:
-                            consecutive_unknown = 0
-                        content = self._maybe_persist_or_truncate(
-                            br.tool_id, br.result.output
-                        )
-                        tool_results.append(
-                            ToolResultBlock(
-                                tool_use_id=br.tool_id,
-                                content=content,
-                                is_error=br.result.is_error,
-                            )
-                        )
-                        yield ToolResultEvent(
-                            tool_id=br.tool_id,
-                            tool_name=br.tool_name,
-                            output=br.result.output,
-                            is_error=br.result.is_error,
-                            elapsed=br.elapsed,
-                        )
+                            yield item
+
+                ready_calls = [
+                    prepared
+                    for prepared in prepared_calls
+                    if prepared.terminal_result is None
+                ]
+                if batch.concurrent and len(ready_calls) > 1:
+                    executed_results = list(await asyncio.gather(*[
+                        self._execute_authorized_tool(prepared)
+                        for prepared in ready_calls
+                    ]))
                 else:
-                    for tc in batch.calls:
-                        result: ToolResult | None = None
-                        elapsed = 0.0
-                        is_unknown = False
+                    executed_results = [
+                        await self._execute_authorized_tool(prepared)
+                        for prepared in ready_calls
+                    ]
 
-                        if self.hook_engine:
-                            file_path = self._infer_file_path(tc.arguments)
-                            hook_ctx = self._build_hook_context(
-                                "pre_tool_use",
-                                tool_name=tc.tool_name,
-                                tool_args=tc.arguments,
-                                file_path=file_path,
-                            )
-                            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
-                            for he in self._drain_hook_events():
-                                yield he
-                            if rejection is not None:
-                                result = ToolResult(
-                                    output=f"Hook rejected: {rejection.reason}",
-                                    is_error=True,
-                                )
-                                content = self._maybe_persist_or_truncate(
-                                    tc.tool_id, result.output
-                                )
-                                tool_results.append(
-                                    ToolResultBlock(
-                                        tool_use_id=tc.tool_id,
-                                        content=content,
-                                        is_error=True,
-                                    )
-                                )
-                                yield ToolResultEvent(
-                                    tool_id=tc.tool_id,
-                                    tool_name=tc.tool_name,
-                                    output=result.output,
-                                    is_error=True,
-                                    elapsed=0.0,
-                                )
-                                continue
+                executed_iter = iter(executed_results)
+                for prepared in prepared_calls:
+                    executed = prepared.terminal_result is None
+                    br = next(executed_iter) if executed else prepared.terminal_result
+                    assert br is not None
 
-                        async for item in self._execute_tool(tc):
-                            if isinstance(item, PermissionRequest):
-                                yield item
-                            else:
-                                result, elapsed, is_unknown = item
-
-                        if result is None:
-                            result = ToolResult(output="Error: no result from tool", is_error=True)
-
-                        if is_unknown:
-                            consecutive_unknown += 1
-                        else:
-                            consecutive_unknown = 0
-
-                        if self.hook_engine:
-                            file_path = self._infer_file_path(tc.arguments)
-                            hook_ctx = self._build_hook_context(
-                                "post_tool_use",
-                                tool_name=tc.tool_name,
-                                tool_args=tc.arguments,
-                                file_path=file_path,
-                            )
-                            await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
-                            for he in self._drain_hook_events():
-                                yield he
-
-                        content = self._maybe_persist_or_truncate(
-                            tc.tool_id, result.output
-                        )
-                        tool_results.append(
-                            ToolResultBlock(
-                                tool_use_id=tc.tool_id,
-                                content=content,
-                                is_error=result.is_error,
-                            )
-                        )
-                        yield ToolResultEvent(
-                            tool_id=tc.tool_id,
+                    if executed and self.hook_engine:
+                        tc = prepared.call
+                        file_path = self._infer_file_path(tc.arguments)
+                        hook_ctx = self._build_hook_context(
+                            "post_tool_use",
                             tool_name=tc.tool_name,
-                            output=result.output,
-                            is_error=result.is_error,
-                            elapsed=elapsed,
+                            tool_args=tc.arguments,
+                            file_path=file_path,
                         )
+                        await self.hook_engine.run_hooks("post_tool_use", hook_ctx)
+                        for he in self._drain_hook_events():
+                            yield he
+
+                    if br.is_unknown:
+                        consecutive_unknown += 1
+                    else:
+                        consecutive_unknown = 0
+
+                    content = self._maybe_persist_or_truncate(
+                        br.tool_id, br.result.output
+                    )
+                    tool_results.append(
+                        ToolResultBlock(
+                            tool_use_id=br.tool_id,
+                            content=content,
+                            is_error=br.result.is_error,
+                        )
+                    )
+                    yield ToolResultEvent(
+                        tool_id=br.tool_id,
+                        tool_name=br.tool_name,
+                        output=br.result.output,
+                        is_error=br.result.is_error,
+                        elapsed=br.elapsed,
+                    )
 
             if consecutive_unknown >= 3:
                 yield ErrorEvent(
@@ -805,91 +770,88 @@ class Agent:
             return tc.arguments.get("file_path", tc.tool_name)
         return str(tc.arguments)
 
-    async def _execute_single_tool_direct(
+    async def _prepare_tool_call(
         self, tc: ToolCallComplete
-    ) -> _ToolExecResult:
-        tool = self.registry.get(tc.tool_name)
+    ) -> AsyncIterator[PermissionRequest | HookEvent | _PreparedToolCall]:
         start = time.monotonic()
+        tool = self.registry.get(tc.tool_name)
 
         if tool is None:
-            return _ToolExecResult(
-                tool_id=tc.tool_id,
-                tool_name=tc.tool_name,
-                result=ToolResult(output=f"Error: unknown tool '{tc.tool_name}'", is_error=True),
-                elapsed=time.monotonic() - start,
-                is_unknown=True,
+            yield _PreparedToolCall(
+                call=tc,
+                terminal_result=_ToolExecResult(
+                    tool_id=tc.tool_id,
+                    tool_name=tc.tool_name,
+                    result=ToolResult(
+                        output=f"Error: unknown tool '{tc.tool_name}'",
+                        is_error=True,
+                    ),
+                    elapsed=time.monotonic() - start,
+                    is_unknown=True,
+                ),
             )
-
-        if not self.registry.is_enabled(tc.tool_name):
-            return _ToolExecResult(
-                tool_id=tc.tool_id,
-                tool_name=tc.tool_name,
-                result=ToolResult(output=f"Error: tool '{tc.tool_name}' is disabled", is_error=True),
-                elapsed=time.monotonic() - start,
-                is_unknown=False,
-            )
-
-        try:
-            params = tool.params_model.model_validate(tc.arguments)
-            result = await tool.execute(params)
-        except ValidationError as e:
-            result = ToolResult(output=f"Parameter validation error: {e}", is_error=True)
-        except Exception as e:
-            result = ToolResult(output=f"Tool execution error: {e}", is_error=True)
-
-        self._snapshot_for_recovery(tc, result)
-
-        return _ToolExecResult(
-            tool_id=tc.tool_id,
-            tool_name=tc.tool_name,
-            result=result,
-            elapsed=time.monotonic() - start,
-            is_unknown=False,
-        )
-
-
-    async def _execute_batch_parallel(
-        self, calls: list[ToolCallComplete]
-    ) -> list[_ToolExecResult]:
-        tasks = [self._execute_single_tool_direct(tc) for tc in calls]
-        return list(await asyncio.gather(*tasks))
-
-    async def _execute_tool(
-        self, tc: ToolCallComplete
-    ) -> AsyncIterator[tuple[ToolResult, float, bool]]:
-        tool = self.registry.get(tc.tool_name)
-        start = time.monotonic()
-        is_unknown = False
-
-        if tool is None:
-            result = ToolResult(
-                output=f"Error: unknown tool '{tc.tool_name}'", is_error=True
-            )
-            is_unknown = True
-            elapsed = time.monotonic() - start
-            yield result, elapsed, is_unknown
             return
 
         if not self.registry.is_enabled(tc.tool_name):
-            result = ToolResult(
-                output=f"Error: tool '{tc.tool_name}' is disabled in current mode",
-                is_error=True,
+            yield _PreparedToolCall(
+                call=tc,
+                terminal_result=_ToolExecResult(
+                    tool_id=tc.tool_id,
+                    tool_name=tc.tool_name,
+                    result=ToolResult(
+                        output=f"Error: tool '{tc.tool_name}' is disabled",
+                        is_error=True,
+                    ),
+                    elapsed=time.monotonic() - start,
+                    is_unknown=False,
+                ),
             )
-            elapsed = time.monotonic() - start
-            yield result, elapsed, is_unknown
             return
 
-        # 权限检查
+        if self.hook_engine:
+            file_path = self._infer_file_path(tc.arguments)
+            hook_ctx = self._build_hook_context(
+                "pre_tool_use",
+                tool_name=tc.tool_name,
+                tool_args=tc.arguments,
+                file_path=file_path,
+            )
+            rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
+            for he in self._drain_hook_events():
+                yield he
+            if rejection is not None:
+                yield _PreparedToolCall(
+                    call=tc,
+                    terminal_result=_ToolExecResult(
+                        tool_id=tc.tool_id,
+                        tool_name=tc.tool_name,
+                        result=ToolResult(
+                            output=f"Hook rejected: {rejection.reason}",
+                            is_error=True,
+                        ),
+                        elapsed=time.monotonic() - start,
+                        is_unknown=False,
+                    ),
+                )
+                return
+
         if self.permission_checker:
             decision = self.permission_checker.check(tool, tc.arguments)
 
             if decision.effect == "deny":
-                result = ToolResult(
-                    output=f"Permission denied: {decision.reason}",
-                    is_error=True,
+                yield _PreparedToolCall(
+                    call=tc,
+                    terminal_result=_ToolExecResult(
+                        tool_id=tc.tool_id,
+                        tool_name=tc.tool_name,
+                        result=ToolResult(
+                            output=f"Permission denied: {decision.reason}",
+                            is_error=True,
+                        ),
+                        elapsed=time.monotonic() - start,
+                        is_unknown=False,
+                    ),
                 )
-                elapsed = time.monotonic() - start
-                yield result, elapsed, is_unknown
                 return
 
             if decision.effect == "ask":
@@ -905,12 +867,19 @@ class Agent:
                 response = await future
 
                 if response == PermissionResponse.DENY:
-                    result = ToolResult(
-                        output="Permission denied: 用户拒绝了此操作",
-                        is_error=True,
+                    yield _PreparedToolCall(
+                        call=tc,
+                        terminal_result=_ToolExecResult(
+                            tool_id=tc.tool_id,
+                            tool_name=tc.tool_name,
+                            result=ToolResult(
+                                output="Permission denied: 用户拒绝了此操作",
+                                is_error=True,
+                            ),
+                            elapsed=time.monotonic() - start,
+                            is_unknown=False,
+                        ),
                     )
-                    elapsed = time.monotonic() - start
-                    yield result, elapsed, is_unknown
                     return
 
                 if response == PermissionResponse.ALLOW_ALWAYS:
@@ -919,6 +888,18 @@ class Agent:
                     pattern = f"{content[:60]}*" if len(content) > 60 else f"{content}*"
                     rule = Rule(tool_name=tc.tool_name, pattern=pattern, effect="allow")
                     self.permission_checker.rule_engine.append_local_rule(rule)
+
+        yield _PreparedToolCall(call=tc, tool=tool)
+
+    async def _execute_authorized_tool(
+        self, prepared: _PreparedToolCall
+    ) -> _ToolExecResult:
+        tc = prepared.call
+        tool = prepared.tool
+        if tool is None:
+            raise RuntimeError("Tool call was not authorized before execution")
+
+        start = time.monotonic()
 
         try:
             params = tool.params_model.model_validate(tc.arguments)
@@ -934,8 +915,13 @@ class Agent:
 
         self._snapshot_for_recovery(tc, result)
 
-        elapsed = time.monotonic() - start
-        yield result, elapsed, is_unknown
+        return _ToolExecResult(
+            tool_id=tc.tool_id,
+            tool_name=tc.tool_name,
+            result=result,
+            elapsed=time.monotonic() - start,
+            is_unknown=False,
+        )
 
     def _snapshot_for_recovery(
         self, tc: ToolCallComplete, result: ToolResult
