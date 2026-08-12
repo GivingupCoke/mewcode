@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 
 _DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"rm\s+-[a-z]*r[a-z]*f[a-z]*\s+/\s*$"), "递归强制删除根目录"),
@@ -19,31 +20,132 @@ _DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
-_SAFE_COMMANDS = frozenset({
+_SHELL_CONTROL_SYNTAX = ("\n", "\r", "|", ";", "&", ">", "<", "$(", "`")
+
+# These programs do not execute another program or expose a known write option.
+# Shell redirects and control operators are rejected before this set is checked.
+_SAFE_READ_ONLY_PROGRAMS = frozenset({
     "ls", "dir", "pwd", "echo", "cat", "head", "tail", "wc",
-    "find", "which", "whereis", "whoami", "hostname", "uname",
-    "date", "cal", "uptime", "df", "du", "free", "env", "printenv",
-    "file", "stat", "readlink", "realpath", "basename", "dirname",
-    "sort", "uniq", "tr", "cut", "awk", "sed", "grep", "egrep", "fgrep",
-    "diff", "comm", "tee", "xargs", "true", "false", "test",
-    "git status", "git log", "git diff", "git show", "git branch",
-    "git tag", "git remote", "git rev-parse", "git ls-files",
-    "git blame", "git stash list", "go version", "go env",
-    "node -v", "npm -v", "npx", "python --version", "pip list",
-    "cargo --version", "rustc --version", "java -version", "java --version",
+    "which", "whereis", "whoami", "uname", "cal", "uptime", "df", "du",
+    "free", "printenv", "file", "stat", "readlink", "realpath", "basename",
+    "dirname", "uniq", "tr", "cut", "grep", "egrep", "fgrep", "comm",
+    "true", "false", "test",
 })
+
+_SAFE_EXACT_COMMANDS = frozenset({
+    ("hostname",),
+    ("date",),
+    ("node", "-v"),
+    ("npm", "-v"),
+    ("python", "--version"),
+    ("cargo", "--version"),
+    ("rustc", "--version"),
+    ("java", "-version"),
+    ("java", "--version"),
+})
+
+_GIT_READ_ONLY_SUBCOMMANDS = frozenset({
+    "status", "log", "diff", "show", "rev-parse", "ls-files", "blame",
+})
+_GIT_UNSAFE_READ_OPTIONS = frozenset({"--ext-diff", "--textconv"})
+_GIT_UNSAFE_READ_PREFIXES = ("--output=",)
+
+
+def _has_unsafe_git_read_option(args: list[str]) -> bool:
+    return any(
+        arg in _GIT_UNSAFE_READ_OPTIONS
+        or arg == "--output"
+        or arg.startswith(_GIT_UNSAFE_READ_PREFIXES)
+        for arg in args
+    )
+
+
+def _is_safe_git_list_command(kind: str, args: list[str]) -> bool:
+    if not args:
+        return True
+
+    if kind == "branch" and args == ["--show-current"]:
+        return True
+
+    list_flags = {"--list"}
+    if kind == "tag":
+        list_flags.add("-l")
+    if not any(flag in args for flag in list_flags):
+        return False
+
+    allowed_flags = {
+        "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv",
+        "--ignore-case", "--omit-empty", "--no-color",
+    }
+    allowed_prefixes = (
+        "--color=", "--format=", "--sort=", "--contains=",
+        "--no-contains=", "--merged=", "--no-merged=", "--points-at=",
+        "--column=", "--no-column",
+    )
+    for arg in args:
+        if not arg.startswith("-"):
+            continue  # Pattern used with --list/-l.
+        if arg in allowed_flags or arg.startswith(allowed_prefixes):
+            continue
+        return False
+    return True
+
+
+def _is_safe_git(args: list[str]) -> bool:
+    if not args:
+        return False
+
+    subcommand, *rest = args
+    if subcommand in _GIT_READ_ONLY_SUBCOMMANDS:
+        return not _has_unsafe_git_read_option(rest)
+    if subcommand in {"branch", "tag"}:
+        return _is_safe_git_list_command(subcommand, rest)
+    if subcommand == "remote":
+        return rest in ([], ["-v"], ["--verbose"])
+    if subcommand == "stash":
+        return rest == ["list"]
+    return False
+
+
+def _is_safe_go(args: list[str]) -> bool:
+    if not args:
+        return False
+    subcommand, *rest = args
+    if subcommand == "version":
+        return True
+    if subcommand != "env":
+        return False
+    return not any(arg in {"-w", "-u"} or "=" in arg for arg in rest)
 
 
 def is_safe_command(command: str) -> bool:
     trimmed = command.strip()
     if not trimmed:
         return False
-    for ch in ("|", ";", "&&", ">", "$(", "`"):
-        if ch in trimmed:
-            return False
-    for safe in _SAFE_COMMANDS:
-        if trimmed == safe or trimmed.startswith(safe + " "):
-            return True
+    if any(token in trimmed for token in _SHELL_CONTROL_SYNTAX):
+        return False
+
+    try:
+        tokens = shlex.split(trimmed, posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    program = tokens[0].lower()
+    args = tokens[1:]
+    normalized = tuple([program, *args])
+
+    if program in _SAFE_READ_ONLY_PROGRAMS:
+        return True
+    if normalized in _SAFE_EXACT_COMMANDS:
+        return True
+    if program == "git":
+        return _is_safe_git(args)
+    if program == "go":
+        return _is_safe_go(args)
+    if program == "pip":
+        return bool(args) and args[0] == "list"
     return False
 
 
