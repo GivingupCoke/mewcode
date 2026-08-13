@@ -146,6 +146,66 @@ class TestShellResourceAuthorization:
 
         assert decision.effect == "ask"
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'SCRIPT=scripts/check.sh; bash "$SCRIPT"',
+            'SCRIPT=scripts/check.sh; bash "${SCRIPT}"',
+            "SCRIPT='scripts/check script.sh'; bash \"$SCRIPT\"",
+        ],
+    )
+    def test_static_assignment_resolves_dynamic_project_script_path(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "ask"
+
+    def test_static_assignment_reports_resolved_script_resource(self) -> None:
+        analysis = analyze_shell_command(
+            'SCRIPT=scripts/check.sh; bash "$SCRIPT"', ShellDialect.BASH
+        )
+
+        assert ("file_read", "scripts/check.sh") in [
+            (access.kind.value, access.target) for access in analysis.accesses
+        ]
+        assert analysis.resources_complete is True
+
+    def test_static_assignment_cannot_resolve_outside_script_path(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+
+        decision = make_checker(project).check(
+            Bash(ShellDialect.BASH),
+            {"command": 'SCRIPT=../outside/task.sh; bash "$SCRIPT"'},
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'SCRIPT=scripts/check.sh && bash "$SCRIPT"',
+            'SCRIPT=scripts/check.sh; bash $SCRIPT',
+            'SCRIPT=$(printf scripts/check.sh); bash "$SCRIPT"',
+            'SCRIPT=scripts/check.sh; true; bash "$SCRIPT"',
+            'SCRIPT=scripts/check.sh bash "$SCRIPT"',
+        ],
+    )
+    def test_ambiguous_script_variable_expansion_fails_closed(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "deny"
+
     def test_dynamic_script_path_fails_closed(self, tmp_path: Path) -> None:
         decision = make_checker(tmp_path).check(
             Bash(ShellDialect.BASH), {"command": 'bash "$SCRIPT"'}
