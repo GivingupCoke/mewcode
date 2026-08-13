@@ -196,6 +196,7 @@ class TestShellResourceAuthorization:
             'SCRIPT=$(printf scripts/check.sh); bash "$SCRIPT"',
             'SCRIPT=scripts/check.sh; true; bash "$SCRIPT"',
             'SCRIPT=scripts/check.sh bash "$SCRIPT"',
+            'SCRIPT=scripts/check.sh >assignment.log; bash "$SCRIPT"',
         ],
     )
     def test_ambiguous_script_variable_expansion_fails_closed(
