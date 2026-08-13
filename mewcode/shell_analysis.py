@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ class ShellCommandNode:
     text: str
     argv: tuple[str, ...]
     dynamic: bool = False
+    resource_argv: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -118,8 +120,135 @@ def _walk_bash(node: Any):
             yield from _walk_bash(child)
 
 
+_BASH_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_QUOTED_SIMPLE_PARAMETER = re.compile(
+    r'^"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})"$'
+)
+_SCRIPT_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
+_SHELL_SCRIPT_INTERPRETERS = frozenset({"bash", "sh", "dash", "ksh", "zsh"})
+
+
+def _bash_program_basename(value: str) -> str:
+    normalized = value.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return normalized.removesuffix(".exe")
+
+
+def _is_script_interpreter(value: str) -> bool:
+    program = _bash_program_basename(value)
+    return (
+        program in _SHELL_SCRIPT_INTERPRETERS
+        or program in {"py", "node"}
+        or _SCRIPT_INTERPRETER.fullmatch(program) is not None
+    )
+
+
+def _static_assignment_command(node: Any) -> tuple[bool, dict[str, str] | None]:
+    """返回纯赋值命令及其可静态证明的字面量值。"""
+    parts = list(getattr(node, "parts", ()) or ())
+    if not parts or any(getattr(part, "kind", "") != "assignment" for part in parts):
+        return False, None
+
+    values: dict[str, str] = {}
+    for assignment in parts:
+        if getattr(assignment, "parts", ()):
+            return True, None
+        word = str(getattr(assignment, "word", ""))
+        name, separator, value = word.partition("=")
+        if not separator or _BASH_VARIABLE_NAME.fullmatch(name) is None:
+            return True, None
+        values[name] = value
+    return True, values
+
+
+def _quoted_simple_parameter(source: str, word: Any) -> tuple[str, int] | None:
+    parts = list(getattr(word, "parts", ()) or ())
+    if len(parts) != 1 or getattr(parts[0], "kind", "") != "parameter":
+        return None
+    match = _QUOTED_SIMPLE_PARAMETER.fullmatch(_node_text(source, word))
+    if match is None:
+        return None
+    name = match.group(1) or match.group(2)
+    if str(getattr(parts[0], "value", "")) != name:
+        return None
+    return name, id(parts[0])
+
+
+def _resolved_script_resource_argv(
+    source: str,
+    command: Any,
+    variables: dict[str, str],
+) -> tuple[tuple[str, ...] | None, set[int]]:
+    words = [part for part in command.parts if part.kind == "word"]
+    if not words or getattr(words[0], "parts", ()) or not _is_script_interpreter(words[0].word):
+        return None, set()
+
+    argv: list[str] = []
+    resolved_parameters: set[int] = set()
+    changed = False
+    for word in words:
+        parameter = _quoted_simple_parameter(source, word)
+        if parameter is None:
+            argv.append(word.word)
+            continue
+        name, parameter_id = parameter
+        value = variables.get(name)
+        if not value:
+            argv.append(word.word)
+            continue
+        argv.append(value)
+        resolved_parameters.add(parameter_id)
+        changed = True
+    return (tuple(argv) if changed else None), resolved_parameters
+
+
+def _resolve_bash_script_variables(
+    source: str, roots: list[Any]
+) -> tuple[dict[int, tuple[str, ...]], set[int]]:
+    """仅跨分号传播连续的纯静态赋值，解析带双引号的简单变量。"""
+    resolved_argv: dict[int, tuple[str, ...]] = {}
+    resolved_parameters: set[int] = set()
+
+    for root in roots:
+        variables: dict[str, str] = {}
+        parts = list(root.parts) if root.kind == "list" else [root]
+        previous_operator: str | None = None
+        for part in parts:
+            kind = getattr(part, "kind", "")
+            if kind == "operator":
+                previous_operator = str(getattr(part, "op", ""))
+                if previous_operator != ";":
+                    variables.clear()
+                continue
+
+            unconditional = previous_operator in {None, ";"}
+            previous_operator = None
+            if kind != "command" or not unconditional:
+                variables.clear()
+                continue
+
+            assignment_only, assignments = _static_assignment_command(part)
+            if assignment_only:
+                if assignments is None:
+                    variables.clear()
+                else:
+                    variables.update(assignments)
+                continue
+
+            argv, parameter_ids = _resolved_script_resource_argv(
+                source, part, variables
+            )
+            if argv is not None:
+                resolved_argv[id(part)] = argv
+                resolved_parameters.update(parameter_ids)
+            # 任意实际命令都可能改变 Shell 变量；不跨过它继续传播。
+            variables.clear()
+
+    return resolved_argv, resolved_parameters
+
+
 def _parse_bash(source: str) -> ShellAst:
     roots = bashlex.parse(source)
+    resource_argv, resolved_parameters = _resolve_bash_script_variables(source, roots)
     commands: list[ShellCommandNode] = []
     redirections: list[str] = []
     constructs: list[str] = []
@@ -136,6 +265,8 @@ def _parse_bash(source: str) -> ShellAst:
             if kind == "redirect":
                 redirections.append(_node_text(source, node))
             elif kind == "parameter":
+                if identity in resolved_parameters:
+                    continue
                 name = str(getattr(node, "value", "")).strip()
                 if name:
                     environment_reads.append(name)
@@ -145,6 +276,9 @@ def _parse_bash(source: str) -> ShellAst:
                 constructs.append("background")
             elif kind == "command":
                 words = [part for part in node.parts if part.kind == "word"]
+                assignment_only, _ = _static_assignment_command(node)
+                if assignment_only:
+                    continue
                 dynamic = any(getattr(word, "parts", ()) for word in words)
                 argv = tuple(word.word for word in words)
                 commands.append(
@@ -152,6 +286,7 @@ def _parse_bash(source: str) -> ShellAst:
                         text=_node_text(source, node),
                         argv=argv,
                         dynamic=dynamic or not argv,
+                        resource_argv=resource_argv.get(identity),
                     )
                 )
 
@@ -308,7 +443,12 @@ def analyze_shell_command(
             reasons.append(f"Dynamic shell expression: {node.text}")
         elif not is_safe_argv(list(node.argv), selected):
             reasons.append(f"Command is not in the read-only policy: {node.text}")
-        resource_analysis = analyze_command_resources(list(node.argv), selected)
+        resource_arguments = (
+            node.resource_argv if node.resource_argv is not None else node.argv
+        )
+        resource_analysis = analyze_command_resources(
+            list(resource_arguments), selected
+        )
         accesses.extend(resource_analysis.accesses)
         if not resource_analysis.complete:
             resources_complete = False
