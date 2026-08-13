@@ -152,6 +152,7 @@ class TestShellResourceAuthorization:
             'SCRIPT=scripts/check.sh; bash "$SCRIPT"',
             'SCRIPT=scripts/check.sh; bash "${SCRIPT}"',
             "SCRIPT='scripts/check script.sh'; bash \"$SCRIPT\"",
+            'TOKEN=scripts/check.sh; bash "$TOKEN"',
         ],
     )
     def test_static_assignment_resolves_dynamic_project_script_path(
