@@ -18,8 +18,9 @@ from mewcode.shell_analysis import (
     ShellRisk,
     analyze_shell_command,
     default_shell_dialect,
+    shell_environment,
 )
-from mewcode.tools.base import Tool
+from mewcode.tools.base import Tool, ToolExecutionContext
 
 _PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion", "ExitPlanMode"})
 
@@ -28,6 +29,7 @@ _PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion", 
 class Decision:
     effect: DecisionEffect
     reason: str
+    execution_context: ToolExecutionContext | None = None
 
 
 class PermissionChecker:
@@ -52,6 +54,7 @@ class PermissionChecker:
     def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
         content = extract_content(tool.name, arguments)
         plan_exception = False
+        execution_context = None
 
         # Layer 0: 识别 Plan 模式的极少数例外，安全边界仍需继续检查。
         if self.mode == PermissionMode.PLAN:
@@ -77,7 +80,25 @@ class PermissionChecker:
 
         shell_analysis = None
         if tool.name == "Bash":
-            shell_analysis = analyze_shell_command(content or "", self.shell_dialect)
+            preliminary_analysis = analyze_shell_command(
+                content or "", self.shell_dialect
+            )
+            requested_environment = (
+                preliminary_analysis.ast.environment_reads
+                if preliminary_analysis.ast is not None
+                else ()
+            )
+            authorized_environment = shell_environment(
+                self.shell_dialect, requested_environment
+            )
+            execution_context = ToolExecutionContext.from_environment(
+                authorized_environment
+            )
+            shell_analysis = analyze_shell_command(
+                content or "",
+                self.shell_dialect,
+                environment=authorized_environment,
+            )
             for access in shell_analysis.accesses:
                 if access.kind is AccessKind.FILE_READ:
                     ok, reason = self.sandbox.check(
@@ -120,10 +141,18 @@ class PermissionChecker:
             PermissionMode.BYPASS,
             PermissionMode.DONT_ASK,
         }:
-            return Decision(effect="ask", reason="访问敏感文件需要用户确认")
+            return Decision(
+                effect="ask",
+                reason="访问敏感文件需要用户确认",
+                execution_context=execution_context,
+            )
 
         if rule_result == "allow":
-            return Decision(effect="allow", reason="权限规则放行")
+            return Decision(
+                effect="allow",
+                reason="权限规则放行",
+                execution_context=execution_context,
+            )
 
         # Layer 4: AST 证明整个表达式只读后才能快速放行。
         if (
@@ -131,17 +160,29 @@ class PermissionChecker:
             and shell_analysis.risk is ShellRisk.READ_ONLY
             and self.mode is not PermissionMode.CUSTOM
         ):
-            return Decision(effect="allow", reason="Safe read-only command")
+            return Decision(
+                effect="allow",
+                reason="Safe read-only command",
+                execution_context=execution_context,
+            )
 
         # Layer 5: 权限模式兜底判定
         effect = mode_decide(self.mode, tool.category)
         if effect == "allow":
-            return Decision(effect="allow", reason=f"权限模式 {self.mode.value} 放行")
+            return Decision(
+                effect="allow",
+                reason=f"权限模式 {self.mode.value} 放行",
+                execution_context=execution_context,
+            )
         if effect == "deny":
             return Decision(effect="deny", reason=f"权限模式 {self.mode.value} 拒绝")
 
         # Layer 6: 触发人工确认（HITL）
-        return Decision(effect="ask", reason="需要用户确认")
+        return Decision(
+            effect="ask",
+            reason="需要用户确认",
+            execution_context=execution_context,
+        )
 
 
     def _is_plan_file(self, target_path: str) -> bool:

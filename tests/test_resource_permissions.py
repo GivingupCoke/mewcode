@@ -229,6 +229,19 @@ class TestShellResourceAuthorization:
 
         assert decision.effect == "ask"
 
+    def test_host_dynamic_bash_command_is_snapshotted_but_still_asks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("COMMAND", "printf safe")
+
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
+        )
+
+        assert decision.effect == "ask"
+        assert decision.execution_context is not None
+        assert decision.execution_context.environment_dict()["COMMAND"] == "printf safe"
+
     @pytest.mark.parametrize(
         "command",
         [

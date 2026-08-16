@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
@@ -89,19 +90,49 @@ def shell_argv(dialect: ShellDialect, command: str) -> tuple[str, ...]:
     return executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command
 
 
-def shell_environment(dialect: ShellDialect) -> dict[str, str]:
-    """只继承 Shell 启动所需的非敏感环境，避免密钥泄露给子进程。"""
+_BASE_SHELL_ENVIRONMENT = frozenset({
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "TEMP", "TMP", "LANG", "LC_ALL", "TERM",
+})
+_SHELL_CONTROL_ENVIRONMENT = frozenset({
+    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE",
+    "IFS", "PROMPT_COMMAND", "PS4", "NODE_OPTIONS", "NODE_PATH",
+    "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONINSPECT",
+    "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "PSMODULEPATH",
+})
+_SHELL_CONTROL_ENVIRONMENT_PREFIXES = ("BASH_FUNC_", "DYLD_", "LD_")
+
+
+def _can_inherit_requested_environment(name: str) -> bool:
+    from mewcode.permissions.resources import is_sensitive_environment
+
+    normalized = name.strip().upper()
+    return bool(normalized) and not (
+        normalized in _SHELL_CONTROL_ENVIRONMENT
+        or normalized.startswith(_SHELL_CONTROL_ENVIRONMENT_PREFIXES)
+        or is_sensitive_environment(normalized)
+    )
+
+
+def shell_environment(
+    dialect: ShellDialect,
+    requested_names: Iterable[str] = (),
+) -> dict[str, str]:
+    """构造权限分析和执行共用的最小、非敏感环境快照。"""
     del dialect  # Bash 和 PowerShell 使用同一条最小环境继承策略。
-    allowed_names = {
-        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
-        "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-        "TEMP", "TMP", "LANG", "LC_ALL", "TERM",
-    }
-    return {
+    environment = {
         key: value
         for key, value in os.environ.items()
-        if key.upper() in allowed_names
+        if key.upper() in _BASE_SHELL_ENVIRONMENT
     }
+    for name in dict.fromkeys(requested_names):
+        if not _can_inherit_requested_environment(name):
+            continue
+        value = os.environ.get(name)
+        if value is not None:
+            environment[name] = value
+    return environment
 
 
 def _node_text(source: str, node: Any) -> str:
@@ -126,6 +157,10 @@ _QUOTED_SIMPLE_PARAMETER = re.compile(
 )
 _SCRIPT_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
 _SHELL_SCRIPT_INTERPRETERS = frozenset({"bash", "sh", "dash", "ksh", "zsh"})
+_POWERSHELL_ENV_PARAMETER = re.compile(
+    r'^(?:\$env:([A-Za-z_][A-Za-z0-9_]*)|"\$env:([A-Za-z_][A-Za-z0-9_]*)")$',
+    re.IGNORECASE,
+)
 
 
 def _bash_program_basename(value: str) -> str:
@@ -177,6 +212,7 @@ def _resolved_script_resource_argv(
     source: str,
     command: Any,
     variables: dict[str, str],
+    local_variables: set[str],
 ) -> tuple[tuple[str, ...] | None, set[int]]:
     words = [part for part in command.parts if part.kind == "word"]
     if not words or getattr(words[0], "parts", ()) or not _is_script_interpreter(words[0].word):
@@ -196,20 +232,24 @@ def _resolved_script_resource_argv(
             argv.append(word.word)
             continue
         argv.append(value)
-        resolved_parameters.add(parameter_id)
+        if name in local_variables:
+            resolved_parameters.add(parameter_id)
         changed = True
     return (tuple(argv) if changed else None), resolved_parameters
 
 
 def _resolve_bash_script_variables(
-    source: str, roots: list[Any]
+    source: str,
+    roots: list[Any],
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[dict[int, tuple[str, ...]], set[int]]:
     """仅跨分号传播连续的纯静态赋值，解析带双引号的简单变量。"""
     resolved_argv: dict[int, tuple[str, ...]] = {}
     resolved_parameters: set[int] = set()
 
     for root in roots:
-        variables: dict[str, str] = {}
+        variables = dict(environment or {})
+        local_variables: set[str] = set()
         parts = list(root.parts) if root.kind == "list" else [root]
         previous_operator: str | None = None
         for part in parts:
@@ -218,37 +258,47 @@ def _resolve_bash_script_variables(
                 previous_operator = str(getattr(part, "op", ""))
                 if previous_operator != ";":
                     variables.clear()
+                    local_variables.clear()
                 continue
 
             unconditional = previous_operator in {None, ";"}
             previous_operator = None
             if kind != "command" or not unconditional:
                 variables.clear()
+                local_variables.clear()
                 continue
 
             assignment_only, assignments = _static_assignment_command(part)
             if assignment_only:
                 if assignments is None:
                     variables.clear()
+                    local_variables.clear()
                 else:
                     variables.update(assignments)
+                    local_variables.update(assignments)
                 continue
 
             argv, parameter_ids = _resolved_script_resource_argv(
-                source, part, variables
+                source, part, variables, local_variables
             )
             if argv is not None:
                 resolved_argv[id(part)] = argv
                 resolved_parameters.update(parameter_ids)
             # 任意实际命令都可能改变 Shell 变量；不跨过它继续传播。
             variables.clear()
+            local_variables.clear()
 
     return resolved_argv, resolved_parameters
 
 
-def _parse_bash(source: str) -> ShellAst:
+def _parse_bash(
+    source: str,
+    environment: Mapping[str, str] | None = None,
+) -> ShellAst:
     roots = bashlex.parse(source)
-    resource_argv, resolved_parameters = _resolve_bash_script_variables(source, roots)
+    resource_argv, resolved_parameters = _resolve_bash_script_variables(
+        source, roots, environment
+    )
     commands: list[ShellCommandNode] = []
     redirections: list[str] = []
     constructs: list[str] = []
@@ -356,7 +406,47 @@ $environmentReads = @($ast.FindAll({
 """
 
 
-def _parse_powershell(source: str) -> ShellAst:
+def _lookup_environment(
+    environment: Mapping[str, str] | None,
+    name: str,
+) -> str | None:
+    if environment is None:
+        return None
+    if name in environment:
+        return environment[name]
+    normalized = name.upper()
+    for candidate, value in environment.items():
+        if candidate.upper() == normalized:
+            return value
+    return None
+
+
+def _powershell_resource_argv(
+    argv: tuple[str, ...],
+    environment: Mapping[str, str] | None,
+) -> tuple[str, ...] | None:
+    if not argv or not _is_script_interpreter(argv[0]):
+        return None
+
+    resolved = list(argv)
+    changed = False
+    for index, argument in enumerate(argv[1:], start=1):
+        match = _POWERSHELL_ENV_PARAMETER.fullmatch(argument)
+        if match is None:
+            continue
+        name = match.group(1) or match.group(2)
+        value = _lookup_environment(environment, name)
+        if not value:
+            continue
+        resolved[index] = value
+        changed = True
+    return tuple(resolved) if changed else None
+
+
+def _parse_powershell(
+    source: str,
+    environment: Mapping[str, str] | None = None,
+) -> ShellAst:
     executable = resolve_shell_executable(ShellDialect.POWERSHELL)
     if executable is None:
         raise RuntimeError("PowerShell parser is not installed")
@@ -380,11 +470,18 @@ def _parse_powershell(source: str) -> ShellAst:
         raise ValueError("; ".join(str(error) for error in errors))
 
     raw_commands = payload.get("commands") or []
+    constructs = tuple(str(item) for item in (payload.get("constructs") or []))
+    can_resolve_host_environment = "AssignmentStatementAst" not in constructs
     commands = tuple(
         ShellCommandNode(
             text=str(item.get("text", "")),
-            argv=tuple(str(part) for part in (item.get("argv") or [])),
+            argv=(argv := tuple(str(part) for part in (item.get("argv") or []))),
             dynamic=bool(item.get("dynamic", False)),
+            resource_argv=(
+                _powershell_resource_argv(argv, environment)
+                if can_resolve_host_environment
+                else None
+            ),
         )
         for item in raw_commands
     )
@@ -393,17 +490,17 @@ def _parse_powershell(source: str) -> ShellAst:
         source=source,
         commands=commands,
         redirections=tuple(str(item) for item in (payload.get("redirections") or [])),
-        constructs=tuple(str(item) for item in (payload.get("constructs") or [])),
+        constructs=constructs,
         environment_reads=tuple(
             dict.fromkeys(str(item) for item in (payload.get("environment_reads") or []))
         ),
     )
 
 
-@lru_cache(maxsize=512)
-def analyze_shell_command(
+def _analyze_shell_command(
     command: str,
-    dialect: ShellDialect | str | None = None,
+    selected: ShellDialect,
+    environment: Mapping[str, str] | None,
 ) -> ShellAnalysis:
     from mewcode.permissions.dangerous import is_safe_argv
     from mewcode.permissions.resources import (
@@ -412,12 +509,15 @@ def analyze_shell_command(
         analyze_command_resources,
     )
 
-    selected = ShellDialect(dialect or default_shell_dialect())
     source = command.strip()
     if not source:
         return ShellAnalysis(ShellRisk.UNKNOWN, ("Parse failed: empty command",), None)
     try:
-        ast = _parse_bash(source) if selected is ShellDialect.BASH else _parse_powershell(source)
+        ast = (
+            _parse_bash(source, environment)
+            if selected is ShellDialect.BASH
+            else _parse_powershell(source, environment)
+        )
     except Exception as exc:
         return ShellAnalysis(ShellRisk.UNKNOWN, (f"Parse failed: {exc}",), None)
 
@@ -469,3 +569,24 @@ def analyze_shell_command(
     return ShellAnalysis(
         ShellRisk.READ_ONLY, (), ast, unique_accesses, resources_complete
     )
+
+
+@lru_cache(maxsize=512)
+def _analyze_shell_command_cached(
+    command: str,
+    selected: ShellDialect,
+) -> ShellAnalysis:
+    return _analyze_shell_command(command, selected, None)
+
+
+def analyze_shell_command(
+    command: str,
+    dialect: ShellDialect | str | None = None,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> ShellAnalysis:
+    selected = ShellDialect(dialect or default_shell_dialect())
+    if environment is None:
+        return _analyze_shell_command_cached(command, selected)
+    # 环境值属于每次授权的状态，不进入全局缓存，也不保留其中可能包含的数据。
+    return _analyze_shell_command(command, selected, environment)

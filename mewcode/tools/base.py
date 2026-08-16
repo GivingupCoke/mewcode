@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -21,6 +22,20 @@ ToolCategory = Literal["read", "write", "command"]
 class ToolResult:
     output: str
     is_error: bool = False
+
+
+@dataclass(frozen=True)
+class ToolExecutionContext:
+    """权限检查完成后传给工具的不可变执行快照。"""
+
+    environment: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str]) -> ToolExecutionContext:
+        return cls(environment=tuple(environment.items()))
+
+    def environment_dict(self) -> dict[str, str]:
+        return dict(self.environment)
 
 
 class Tool(ABC):
@@ -48,6 +63,14 @@ class Tool(ABC):
 
     @abstractmethod
     async def execute(self, params: BaseModel) -> ToolResult: ...
+
+    async def execute_authorized(
+        self,
+        params: BaseModel,
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
+        del context
+        return await self.execute(params)
 
 
 # --- 流式事件 ---

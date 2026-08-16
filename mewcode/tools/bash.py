@@ -15,7 +15,7 @@ from mewcode.shell_analysis import (
     shell_argv,
     shell_environment,
 )
-from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 MAX_TIMEOUT = 600
 
@@ -35,7 +35,19 @@ class Bash(Tool):
         self.dialect = ShellDialect(dialect or default_shell_dialect())
 
     async def execute(self, params: Params) -> ToolResult:
+        return await self.execute_authorized(params)
+
+    async def execute_authorized(
+        self,
+        params: Params,
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
         timeout = min(params.timeout, MAX_TIMEOUT)
+        environment = (
+            context.environment_dict()
+            if context is not None
+            else shell_environment(self.dialect)
+        )
 
         try:
             argv = shell_argv(self.dialect, params.command)
@@ -43,7 +55,7 @@ class Bash(Tool):
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=shell_environment(self.dialect),
+                env=environment,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:

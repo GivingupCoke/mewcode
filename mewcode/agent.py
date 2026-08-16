@@ -54,6 +54,7 @@ from mewcode.tools.base import (
     ToolCallDelta,
     ToolCallStart,
     Tool,
+    ToolExecutionContext,
     ToolResult,
 )
 
@@ -268,6 +269,7 @@ class _ToolExecResult:
 class _PreparedToolCall:
     call: ToolCallComplete
     tool: Tool | None = None
+    execution_context: ToolExecutionContext | None = None
     terminal_result: _ToolExecResult | None = None
 
 
@@ -835,8 +837,10 @@ class Agent:
                 )
                 return
 
+        execution_context = None
         if self.permission_checker:
             decision = self.permission_checker.check(tool, tc.arguments)
+            execution_context = decision.execution_context
 
             if decision.effect == "deny":
                 yield _PreparedToolCall(
@@ -889,7 +893,11 @@ class Agent:
                     rule = Rule(tool_name=tc.tool_name, pattern=pattern, effect="allow")
                     self.permission_checker.rule_engine.append_local_rule(rule)
 
-        yield _PreparedToolCall(call=tc, tool=tool)
+        yield _PreparedToolCall(
+            call=tc,
+            tool=tool,
+            execution_context=execution_context,
+        )
 
     async def _execute_authorized_tool(
         self, prepared: _PreparedToolCall
@@ -903,7 +911,9 @@ class Agent:
 
         try:
             params = tool.params_model.model_validate(tc.arguments)
-            result = await tool.execute(params)
+            result = await tool.execute_authorized(
+                params, prepared.execution_context
+            )
         except ValidationError as e:
             result = ToolResult(
                 output=f"Parameter validation error: {e}", is_error=True
@@ -1186,8 +1196,10 @@ class Agent:
                     is_error=True,
                 )
 
+        execution_context = None
         if self.permission_checker:
             decision = self.permission_checker.check(tool, tc.arguments)
+            execution_context = decision.execution_context
             if decision.effect == "deny":
                 return ToolResult(
                     output=f"Permission denied: {decision.reason}",
@@ -1204,7 +1216,7 @@ class Agent:
 
         try:
             params = tool.params_model.model_validate(tc.arguments)
-            result = await tool.execute(params)
+            result = await tool.execute_authorized(params, execution_context)
         except ValidationError as e:
             result = ToolResult(
                 output=f"Parameter validation error: {e}", is_error=True
