@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from mewcode.permissions.dangerous import DangerousCommandDetector
@@ -201,14 +202,15 @@ class PermissionChecker:
 
     def _is_plan_file(self, target_path: str) -> bool:
         if not self.plan_file_path or not target_path:
-            return ".mewcode/plans/" in target_path
+            return False
+
+        def canonical(path: str) -> str:
+            candidate = Path(path).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.sandbox.project_root / candidate
+            return os.path.normcase(str(candidate.resolve(strict=False)))
+
         try:
-            abs_target = os.path.abspath(target_path)
-            abs_plan = os.path.abspath(self.plan_file_path)
-            if abs_target == abs_plan:
-                return True
-        except Exception:
-            pass
-        if os.path.basename(target_path) == os.path.basename(self.plan_file_path):
-            return True
-        return ".mewcode/plans/" in target_path
+            return canonical(target_path) == canonical(self.plan_file_path)
+        except (OSError, RuntimeError, ValueError):
+            return False
