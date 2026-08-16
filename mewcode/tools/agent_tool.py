@@ -94,17 +94,6 @@ class AgentTool(Tool):
         self._worktree_manager = worktree_manager
         self._team_manager = team_manager
 
-    def _child_permission_mode(self, requested_mode):
-        from mewcode.permissions import PermissionMode
-
-        if self._parent_agent.permission_mode is PermissionMode.PLAN:
-            return PermissionMode.PLAN
-        return requested_mode
-
-    def _child_shell_dialect(self):
-        checker = getattr(self._parent_agent, "permission_checker", None)
-        return getattr(checker, "shell_dialect", None)
-
     async def execute(self, params: BaseModel) -> ToolResult:
         p: AgentToolParams = params  # type: ignore[assignment]
 
@@ -132,6 +121,7 @@ class AgentTool(Tool):
             PermissionMode,
             RuleEngine,
         )
+        from mewcode.permissions.child_policy import derive_child_permission_settings
 
         definition: AgentDef | None = None
         conversation: ConversationManager
@@ -196,13 +186,17 @@ class AgentTool(Tool):
             PERMISSION_MODE_MAP.get(pm_str, "DEFAULT"),
             PermissionMode.DEFAULT,
         )
-        pm_enum = self._child_permission_mode(pm_enum)
+        child_permissions = derive_child_permission_settings(
+            self._parent_agent.permission_mode,
+            self._parent_agent.permission_checker,
+            pm_enum,
+        )
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
             sandbox=PathSandbox(self._parent_agent.work_dir),
             rule_engine=RuleEngine(),
-            mode=pm_enum,
-            shell_dialect=self._child_shell_dialect(),
+            mode=child_permissions.mode,
+            shell_dialect=child_permissions.shell_dialect,
         )
 
         # 创建子 agent
@@ -296,6 +290,7 @@ class AgentTool(Tool):
             PermissionMode,
             RuleEngine,
         )
+        from mewcode.permissions.child_policy import derive_child_permission_settings
         from mewcode.teams.models import BackendType, TeammateInfo
         from mewcode.teams.registry import AgentNameRegistry
 
@@ -394,13 +389,17 @@ class AgentTool(Tool):
         # 6. 创建子 agent 并附加队友专属指令
         instructions = (definition.system_prompt or "") + TEAMMATE_ADDENDUM
 
-        child_mode = self._child_permission_mode(PermissionMode.DONT_ASK)
+        child_permissions = derive_child_permission_settings(
+            self._parent_agent.permission_mode,
+            self._parent_agent.permission_checker,
+            PermissionMode.DONT_ASK,
+        )
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
             sandbox=PathSandbox(wt.path),
             rule_engine=RuleEngine(),
-            mode=child_mode,
-            shell_dialect=self._child_shell_dialect(),
+            mode=child_permissions.mode,
+            shell_dialect=child_permissions.shell_dialect,
         )
 
         sub_agent = AgentClass(
@@ -548,6 +547,7 @@ class AgentTool(Tool):
             PermissionMode,
             RuleEngine,
         )
+        from mewcode.permissions.child_policy import derive_child_permission_settings
         from mewcode.worktree.integration import (
             build_worktree_notice,
             generate_worktree_name,
@@ -599,13 +599,17 @@ class AgentTool(Tool):
             PERMISSION_MODE_MAP.get(pm_str, "DEFAULT"),
             PermissionMode.DEFAULT,
         )
-        pm_enum = self._child_permission_mode(pm_enum)
+        child_permissions = derive_child_permission_settings(
+            self._parent_agent.permission_mode,
+            self._parent_agent.permission_checker,
+            pm_enum,
+        )
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
             sandbox=PathSandbox(wt.path),
             rule_engine=RuleEngine(),
-            mode=pm_enum,
-            shell_dialect=self._child_shell_dialect(),
+            mode=child_permissions.mode,
+            shell_dialect=child_permissions.shell_dialect,
         )
 
         sub_agent = AgentClass(

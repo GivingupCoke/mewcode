@@ -325,6 +325,34 @@ class TestPermissionMode:
         assert mode_decide(PermissionMode.PLAN, "write") == "deny"
         assert mode_decide(PermissionMode.PLAN, "command") == "deny"
 
+    def test_plan_is_upper_bound_for_child_permissions(self) -> None:
+        from mewcode.permissions.child_policy import derive_child_permission_settings
+
+        parent_checker = type(
+            "ParentChecker", (), {"shell_dialect": ShellDialect.BASH}
+        )()
+
+        settings = derive_child_permission_settings(
+            PermissionMode.PLAN,
+            parent_checker,
+            PermissionMode.DONT_ASK,
+        )
+
+        assert settings.mode is PermissionMode.PLAN
+        assert settings.shell_dialect is ShellDialect.BASH
+
+    def test_non_plan_parent_keeps_requested_child_mode(self) -> None:
+        from mewcode.permissions.child_policy import derive_child_permission_settings
+
+        settings = derive_child_permission_settings(
+            PermissionMode.DEFAULT,
+            None,
+            PermissionMode.DONT_ASK,
+        )
+
+        assert settings.mode is PermissionMode.DONT_ASK
+        assert settings.shell_dialect is None
+
     def test_bypass_mode(self) -> None:
         assert mode_decide(PermissionMode.BYPASS, "read") == "allow"
         assert mode_decide(PermissionMode.BYPASS, "write") == "allow"
@@ -661,6 +689,57 @@ async def test_e2e_shell_uses_environment_snapshot_authorized_before_prompt(
     collected = _collect(events)
     assert len(collected["permission"]) == 1
     assert environments[0]["SCRIPT"] == "scripts/check.sh"
+
+
+@pytest.mark.asyncio
+async def test_e2e_plan_runs_read_only_shell_without_permission_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"project\n", b""
+
+    async def fake_create_subprocess_exec(*_: str, **__: object) -> FakeProcess:
+        return FakeProcess()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr("shutil.which", lambda name: f"/shells/{name}")
+
+    client = MockLLMClient([
+        [
+            ToolCallComplete("t1", "Bash", {"command": "pwd"}),
+            StreamEnd("end_turn", input_tokens=10, output_tokens=20),
+        ],
+        [
+            TextDelta("Done."),
+            StreamEnd("end_turn", input_tokens=30, output_tokens=15),
+        ],
+    ])
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(),
+        mode=PermissionMode.PLAN,
+        shell_dialect=ShellDialect.BASH,
+    )
+    agent = Agent(
+        client,
+        create_default_registry(shell_dialect=ShellDialect.BASH),
+        "anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    conv = ConversationManager()
+    conv.add_user_message("Inspect the current directory")
+
+    events = [event async for event in agent.run(conv)]
+
+    assert not any(isinstance(event, PermissionRequest) for event in events)
+    results = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert len(results) == 1
+    assert results[0].is_error is False
 
 @pytest.mark.asyncio
 async def test_e2e_default_mode_write_triggers_ask():
