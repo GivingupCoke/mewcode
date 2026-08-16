@@ -438,6 +438,61 @@ class TestPermissionChecker:
         d = self.checker.check(tool, {"file_path": str(self.tmpdir / "x.txt"), "content": "hi"})
         assert d.effect == "deny"
 
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["Agent", "ToolSearch", "AskUserQuestion", "ExitPlanMode"],
+    )
+    def test_plan_mode_allows_explicit_tool_exceptions(
+        self, tool_name: str
+    ) -> None:
+        self.checker.mode = PermissionMode.PLAN
+        tool = type(
+            "PlanExceptionTool",
+            (),
+            {"name": tool_name, "category": "command"},
+        )()
+
+        decision = self.checker.check(tool, {})  # type: ignore[arg-type]
+
+        assert decision.effect == "allow"
+        assert "allowed exception" in decision.reason
+
+    def test_plan_mode_allows_only_configured_plan_file_write(self) -> None:
+        from mewcode.tools.write_file import WriteFile
+
+        self.checker.mode = PermissionMode.PLAN
+        plan_file = self.tmpdir / ".mewcode" / "plans" / "current-plan.md"
+        self.checker.plan_file_path = str(plan_file)
+
+        exact = self.checker.check(
+            WriteFile(),
+            {"file_path": str(plan_file), "content": "plan"},
+        )
+        same_name_elsewhere = self.checker.check(
+            WriteFile(),
+            {
+                "file_path": str(self.tmpdir / "other" / plan_file.name),
+                "content": "not the plan",
+            },
+        )
+
+        assert exact.effect == "allow"
+        assert same_name_elsewhere.effect == "deny"
+
+    def test_plan_mode_allows_ordinary_read_tool(self) -> None:
+        from mewcode.tools.read_file import ReadFile
+
+        self.checker.mode = PermissionMode.PLAN
+        target = self.tmpdir / "README.md"
+        target.write_text("project notes", encoding="utf-8")
+
+        decision = self.checker.check(
+            ReadFile(), {"file_path": str(target)}
+        )
+
+        assert decision.effect == "allow"
+        assert decision.reason == "Plan mode: read tool allowed"
+
     def test_bypass_mode_allows_all(self) -> None:
         from mewcode.tools.bash import Bash
         self.checker.mode = PermissionMode.BYPASS
