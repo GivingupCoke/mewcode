@@ -10,10 +10,14 @@ import pytest
 import mewcode.permissions.rules as rules_module
 from mewcode.permissions import (
     DangerousCommandDetector,
+    HostExecutable,
     PathSandbox,
     PermissionChecker,
     PermissionMode,
+    PrefixRule,
     RuleEngine,
+    build_shell_prefix_rule,
+    parse_exec_policy,
 )
 from mewcode.shell_analysis import ShellDialect
 from mewcode.tools.bash import Bash
@@ -149,6 +153,100 @@ prefix_rule(
 
         assert decision.effect == "ask"
         assert marker.exists() is False
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "assignment = 1",
+            "other_rule()",
+            "prefix_rule(['mew'], decision='allow')",
+            "prefix_rule(pattern=['mew'])",
+            "prefix_rule(pattern=['mew'], decision='sometimes')",
+            "prefix_rule(pattern=[], decision='allow')",
+            "prefix_rule(pattern=[1], decision='allow')",
+            "prefix_rule(pattern=make_pattern(), decision='allow')",
+            "prefix_rule(pattern=['mew'], decision='allow', extra=True)",
+            "prefix_rule(pattern=['mew'], decision='allow', **{})",
+            ("prefix_rule(pattern=['mew'], decision='allow', host_executable='mew')"),
+            (
+                "prefix_rule(pattern=['mew'], decision='allow', "
+                "host_executable=other('mew', paths=['/bin']))"
+            ),
+            (
+                "prefix_rule(pattern=['mew'], decision='allow', "
+                "host_executable=host_executable())"
+            ),
+            (
+                "prefix_rule(pattern=['mew'], decision='allow', "
+                "host_executable=host_executable('mew', name='mew', "
+                "paths=['/bin']))"
+            ),
+            (
+                "prefix_rule(pattern=['mew'], decision='allow', "
+                "host_executable=host_executable('mew', paths=['relative']))"
+            ),
+        ],
+    )
+    def test_invalid_dsl_shapes_are_rejected(self, source: str) -> None:
+        with pytest.raises(ValueError):
+            parse_exec_policy(source)
+
+    def test_complex_command_cannot_be_persisted_as_prefix(self) -> None:
+        rule = build_shell_prefix_rule(
+            "mew --version && echo changed", ShellDialect.BASH
+        )
+
+        assert rule is None
+
+    def test_host_executable_accepts_exact_file_and_rejects_missing_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        executable = tmp_path / "mew.exe"
+        executable.write_text("placeholder", encoding="utf-8")
+        constraint = HostExecutable("mew", (str(executable),))
+        monkeypatch.setattr(
+            rules_module,
+            "shutil",
+            SimpleNamespace(which=lambda _name: None),
+        )
+
+        assert constraint.matches(str(executable)) is True
+        assert constraint.matches("other") is False
+        assert constraint.matches("mew") is False
+
+    def test_local_prefix_rule_is_deduplicated_and_cleared(
+        self, tmp_path: Path
+    ) -> None:
+        local_yaml = tmp_path / ".mewcode" / "permissions.local.yaml"
+        engine = RuleEngine(local_rules_path=local_yaml)
+        rule = PrefixRule(("mew", "--version"), "allow")
+
+        assert engine.append_local_prefix_rule(rule) is True
+        assert engine.append_local_prefix_rule(rule) is True
+        auto_rules = tmp_path / ".mewcode" / "rules" / "auto.rules"
+        assert auto_rules.read_text(encoding="utf-8").count("prefix_rule(") == 1
+        assert engine.clear_local_rules() is True
+        assert auto_rules.read_text(encoding="utf-8") == ""
+
+    def test_malformed_auto_rule_is_not_overwritten(self, tmp_path: Path) -> None:
+        local_yaml = tmp_path / ".mewcode" / "permissions.local.yaml"
+        auto_rules = tmp_path / ".mewcode" / "rules" / "auto.rules"
+        auto_rules.parent.mkdir(parents=True)
+        auto_rules.write_text("not valid policy", encoding="utf-8")
+        engine = RuleEngine(local_rules_path=local_yaml)
+
+        appended = engine.append_local_prefix_rule(
+            PrefixRule(("mew", "--version"), "allow")
+        )
+
+        assert appended is False
+        assert auto_rules.read_text(encoding="utf-8") == "not valid policy"
+
+    def test_engine_without_local_path_cannot_persist_prefix(self) -> None:
+        assert (
+            RuleEngine().append_local_prefix_rule(PrefixRule(("mew",), "allow"))
+            is False
+        )
 
 
 class TestExecPolicyCompatibility:
