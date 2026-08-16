@@ -130,12 +130,26 @@ class PermissionChecker:
         if rule_result == "deny":
             return Decision(effect="deny", reason="权限规则拒绝")
 
-        # Plan 和敏感资源是模式/规则的上限，不能被“安全命令”快速路径绕过。
+        # Plan 是确定性的二元权限：可证明安全则放行，其余拒绝，不产生权限弹窗。
         if self.mode == PermissionMode.PLAN:
             if plan_exception:
                 return Decision(effect="allow", reason="Plan mode: allowed exception")
-            if tool.category in ("write", "command"):
-                return Decision(effect="deny", reason="权限模式 plan 拒绝")
+            if sensitive_resource:
+                return Decision(effect="deny", reason="Plan mode: sensitive resource denied")
+            if shell_analysis is not None:
+                if shell_analysis.risk is ShellRisk.READ_ONLY:
+                    return Decision(
+                        effect="allow",
+                        reason="Plan mode: safe read-only command",
+                        execution_context=execution_context,
+                    )
+                return Decision(
+                    effect="deny",
+                    reason="Plan mode: shell command is not proven read-only",
+                )
+            if tool.category == "read":
+                return Decision(effect="allow", reason="Plan mode: read tool allowed")
+            return Decision(effect="deny", reason="权限模式 plan 拒绝")
 
         if sensitive_resource and self.mode not in {
             PermissionMode.BYPASS,
