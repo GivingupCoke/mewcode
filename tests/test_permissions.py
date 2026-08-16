@@ -962,6 +962,63 @@ async def test_e2e_default_mode_write_triggers_ask():
     assert len(c["tool_result"]) == 1
     assert not c["tool_result"][0].is_error
 
+
+@pytest.mark.asyncio
+async def test_e2e_allow_always_persists_structured_shell_prefix(tmp_path: Path):
+    """“始终允许”写入 token 前缀规则，而不是截断后的字符串通配符。"""
+    long_token = "x" * 80
+    command = f"mew --version {long_token}"
+    client = MockLLMClient([
+        [
+            ToolCallComplete("t1", "Bash", {"command": command}),
+            StreamEnd("end_turn", input_tokens=10, output_tokens=20),
+        ],
+        [
+            TextDelta("Done."),
+            StreamEnd("end_turn", input_tokens=30, output_tokens=15),
+        ],
+    ])
+    local_yaml = tmp_path / ".mewcode" / "permissions.local.yaml"
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(local_rules_path=local_yaml),
+        mode=PermissionMode.DEFAULT,
+        shell_dialect=ShellDialect.BASH,
+    )
+    agent = Agent(
+        client,
+        create_default_registry(shell_dialect=ShellDialect.BASH),
+        "anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    conv = ConversationManager()
+    conv.add_user_message("Show the version")
+
+    events = []
+    async for event in agent.run(conv):
+        if isinstance(event, PermissionRequest):
+            event.future.set_result(PermissionResponse.ALLOW_ALWAYS)
+        events.append(event)
+
+    auto_rules = tmp_path / ".mewcode" / "rules" / "auto.rules"
+    assert len(_collect(events)["permission"]) == 1
+    assert auto_rules.is_file()
+    persisted = auto_rules.read_text(encoding="utf-8")
+    assert 'pattern = ["mew", "--version", ' in persisted
+    assert long_token in persisted
+    assert "Bash(" not in persisted
+
+    same_prefix = checker.check(
+        Bash(ShellDialect.BASH), {"command": f"{command} --json"}
+    )
+    different_token = checker.check(
+        Bash(ShellDialect.BASH), {"command": f"mew --version {long_token}suffix"}
+    )
+    assert same_prefix.effect == "allow"
+    assert different_token.effect == "ask"
+
 @pytest.mark.asyncio
 async def test_parallel_reads_respect_path_sandbox(tmp_path: Path):
     """并发路径必须像串行路径一样拒绝沙箱外的文件读取。"""
