@@ -54,6 +54,7 @@ class PermissionChecker:
 
     def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
         content = extract_content(tool.name, arguments)
+        bypass_permissions = self.mode is PermissionMode.BYPASS
         plan_exception = False
         execution_context = None
 
@@ -75,7 +76,7 @@ class PermissionChecker:
         sensitive_resource = False
         for target in extract_path_targets(tool.name, arguments):
             ok, reason = self.sandbox.check(target)
-            if not ok:
+            if not ok and not bypass_permissions:
                 return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}")
             sensitive_resource = sensitive_resource or self.sandbox.is_sensitive(target)
 
@@ -84,17 +85,37 @@ class PermissionChecker:
             preliminary_analysis = analyze_shell_command(
                 content or "", self.shell_dialect
             )
-            requested_environment = (
+            ast_environment = (
                 preliminary_analysis.ast.environment_reads
                 if preliminary_analysis.ast is not None
                 else ()
             )
+            resource_environment = tuple(
+                access.target
+                for access in preliminary_analysis.accesses
+                if access.kind is AccessKind.ENV_READ
+            )
+            requested_environment = tuple(
+                dict.fromkeys((*ast_environment, *resource_environment))
+            )
             authorized_environment = shell_environment(
-                self.shell_dialect, requested_environment
+                self.shell_dialect,
+                requested_environment,
+                allow_sensitive_requested=bypass_permissions,
             )
             execution_context = ToolExecutionContext.from_environment(
                 authorized_environment
             )
+            for name in requested_environment:
+                value = authorized_environment.get(name)
+                if value is None:
+                    continue
+                hit, reason = self.detector.detect(value)
+                if hit:
+                    return Decision(
+                        effect="deny",
+                        reason=f"危险命令拦截（环境变量 {name}）: {reason}",
+                    )
             shell_analysis = analyze_shell_command(
                 content or "",
                 self.shell_dialect,
@@ -105,7 +126,7 @@ class PermissionChecker:
                     ok, reason = self.sandbox.check(
                         access.target, self.shell_dialect.value
                     )
-                    if not ok:
+                    if not ok and not bypass_permissions:
                         return Decision(
                             effect="deny", reason=f"路径沙箱拦截: {reason}"
                         )
@@ -115,12 +136,13 @@ class PermissionChecker:
                 elif (
                     access.kind is AccessKind.ENV_READ
                     and is_sensitive_environment(access.target)
+                    and not bypass_permissions
                 ):
                     return Decision(
                         effect="deny",
                         reason=f"敏感环境变量读取被拒绝: {access.target}",
                     )
-            if not shell_analysis.resources_complete:
+            if not shell_analysis.resources_complete and not bypass_permissions:
                 return Decision(
                     effect="deny",
                     reason="Shell 资源路径无法静态确定，为保证沙箱边界已拒绝",
@@ -128,7 +150,7 @@ class PermissionChecker:
 
         # Layer 3: 规则引擎匹配
         rule_result = self.rule_engine.evaluate(tool.name, content)
-        if rule_result == "deny":
+        if rule_result == "deny" and not bypass_permissions:
             return Decision(effect="deny", reason="权限规则拒绝")
 
         # Plan 是确定性的二元权限：可证明安全则放行，其余拒绝，不产生权限弹窗。
@@ -152,10 +174,13 @@ class PermissionChecker:
                 return Decision(effect="allow", reason="Plan mode: read tool allowed")
             return Decision(effect="deny", reason="权限模式 plan 拒绝")
 
-        if sensitive_resource and self.mode not in {
-            PermissionMode.BYPASS,
-            PermissionMode.DONT_ASK,
-        }:
+        if sensitive_resource and not bypass_permissions:
+            if self.mode is PermissionMode.DONT_ASK:
+                return Decision(
+                    effect="deny",
+                    reason="权限模式 dontAsk 拒绝敏感文件访问",
+                    execution_context=execution_context,
+                )
             return Decision(
                 effect="ask",
                 reason="访问敏感文件需要用户确认",

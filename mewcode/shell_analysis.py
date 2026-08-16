@@ -104,22 +104,26 @@ _SHELL_CONTROL_ENVIRONMENT = frozenset({
 _SHELL_CONTROL_ENVIRONMENT_PREFIXES = ("BASH_FUNC_", "DYLD_", "LD_")
 
 
-def _can_inherit_requested_environment(name: str) -> bool:
+def _can_inherit_requested_environment(
+    name: str, *, allow_sensitive: bool = False
+) -> bool:
     from mewcode.permissions.resources import is_sensitive_environment
 
     normalized = name.strip().upper()
     return bool(normalized) and not (
         normalized in _SHELL_CONTROL_ENVIRONMENT
         or normalized.startswith(_SHELL_CONTROL_ENVIRONMENT_PREFIXES)
-        or is_sensitive_environment(normalized)
+        or (is_sensitive_environment(normalized) and not allow_sensitive)
     )
 
 
 def shell_environment(
     dialect: ShellDialect,
     requested_names: Iterable[str] = (),
+    *,
+    allow_sensitive_requested: bool = False,
 ) -> dict[str, str]:
-    """构造权限分析和执行共用的最小、非敏感环境快照。"""
+    """构造权限分析和执行共用的最小环境快照。"""
     del dialect  # Bash 和 PowerShell 使用同一条最小环境继承策略。
     environment = {
         key: value
@@ -127,7 +131,9 @@ def shell_environment(
         if key.upper() in _BASE_SHELL_ENVIRONMENT
     }
     for name in dict.fromkeys(requested_names):
-        if not _can_inherit_requested_environment(name):
+        if not _can_inherit_requested_environment(
+            name, allow_sensitive=allow_sensitive_requested
+        ):
             continue
         value = os.environ.get(name)
         if value is not None:
