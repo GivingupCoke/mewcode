@@ -530,9 +530,37 @@ class TestPermissionModeUpperBounds:
 
         assert decision.effect == "ask"
 
-    def test_plan_mode_denies_shell_even_when_read_only(self, tmp_path: Path) -> None:
+    def test_plan_mode_allows_shell_proven_read_only(self, tmp_path: Path) -> None:
         decision = make_checker(tmp_path, mode=PermissionMode.PLAN).check(
             Bash(ShellDialect.BASH), {"command": "pwd"}
+        )
+
+        assert decision.effect == "allow"
+
+    def test_plan_mode_denies_sensitive_read_without_prompt(self, tmp_path: Path) -> None:
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("TOKEN=secret", encoding="utf-8")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.PLAN).check(
+            ReadFile(), {"file_path": str(sensitive)}
+        )
+
+        assert decision.effect == "deny"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "npm install example",
+            'bash -c "$COMMAND"',
+            "bash scripts/check.sh",
+            "echo changed > output.txt",
+        ],
+    )
+    def test_plan_mode_denies_shell_not_proven_read_only(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        decision = make_checker(tmp_path, mode=PermissionMode.PLAN).check(
+            Bash(ShellDialect.BASH), {"command": command}
         )
 
         assert decision.effect == "deny"
@@ -545,7 +573,7 @@ class TestPermissionModeUpperBounds:
             tmp_path,
             mode=PermissionMode.PLAN,
             rule_engine=RuleEngine(project_rules_path=rules),
-        ).check(Bash(ShellDialect.BASH), {"command": "pwd"})
+        ).check(Bash(ShellDialect.BASH), {"command": "npm install example"})
 
         assert decision.effect == "deny"
 

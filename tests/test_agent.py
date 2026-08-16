@@ -412,8 +412,7 @@ async def test_plan_mode():
 
 @pytest.mark.asyncio
 async def test_plan_mode_denied_tool_returns_error():
-    """在 plan 模式下，写入类工具需要审批（effect=ask）；当用户
-    拒绝时，工具返回一个错误结果，而不会真正执行。"""
+    """Plan 模式直接拒绝写入，不产生权限确认事件。"""
     from mewcode.permissions import (
         DangerousCommandDetector,
         PathSandbox,
@@ -448,11 +447,11 @@ async def test_plan_mode_denied_tool_returns_error():
     events = []
     async for e in agent.run(conv):
         events.append(e)
-        # plan 模式在写入前会询问；这里模拟用户拒绝。
         if isinstance(e, PermissionRequest):
             e.future.set_result(PermissionResponse.DENY)
 
     c = _collect(events)
+    assert len(c.get("permission", [])) == 0
     assert len(c["tool_result"]) == 1
     assert c["tool_result"][0].is_error
     assert "denied" in c["tool_result"][0].output.lower() or "拒绝" in c["tool_result"][0].output

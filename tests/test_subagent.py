@@ -722,6 +722,72 @@ class TestAgentToolParams:
         assert params.name == "my-agent"
         assert params.isolation == "worktree"
 
+    @pytest.mark.asyncio
+    async def test_plan_parent_forces_child_plan_mode_and_shell_dialect(
+        self, tmp_path: Path
+    ):
+        from mewcode.permissions import PermissionMode
+        from mewcode.shell_analysis import ShellDialect
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        definition = AgentDef(
+            agent_type="test",
+            when_to_use="test",
+            permission_mode="dontAsk",
+            source="builtin",
+        )
+        loader = MagicMock()
+        loader.get.return_value = definition
+
+        parent = MagicMock()
+        parent.permission_mode = PermissionMode.PLAN
+        parent.permission_checker.shell_dialect = ShellDialect.BASH
+        parent.registry = make_registry("ReadFile", "Bash")
+        parent._full_registry = None
+        parent.protocol = "anthropic"
+        parent.work_dir = str(tmp_path)
+        parent.max_iterations = 10
+        parent.context_window = 1000
+        parent.hook_engine = None
+        parent.agent_id = "parent"
+        parent.trace_id = "trace"
+
+        captured: dict[str, object] = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured["checker"] = kwargs["permission_checker"]
+                self.parent_id = None
+                self.trace_id = None
+                self.agent_id = "child"
+                self.total_input_tokens = 0
+                self.total_output_tokens = 0
+
+            async def run_to_completion(self, prompt: str) -> str:
+                return "done"
+
+        tool = AgentTool(
+            agent_loader=loader,
+            task_manager=TaskManager(),
+            trace_manager=TraceManager(),
+            parent_agent=parent,
+        )
+        tool._select_llm = MagicMock(return_value=MagicMock())
+
+        with patch("mewcode.agent.Agent", FakeAgent):
+            result = await tool.execute(
+                AgentToolParams(
+                    prompt="inspect",
+                    description="inspect",
+                    subagent_type="test",
+                )
+            )
+
+        checker = captured["checker"]
+        assert result.is_error is False
+        assert checker.mode is PermissionMode.PLAN
+        assert checker.shell_dialect is ShellDialect.BASH
+
 # =====================================================================
 # 11. Agent（run_to_completion 基础功能、agent_id、trace_id）
 # =====================================================================
