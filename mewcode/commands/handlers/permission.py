@@ -53,6 +53,8 @@ async def handle_permission(ctx: CommandContext) -> None:
         if not checker or not checker.rule_engine:
             ctx.ui.add_system_message("规则引擎未初始化")
             return
+        from mewcode.permissions.rules import format_policy_rule
+
         tiers = checker.rule_engine._load_tiers()
         names = ["用户级", "项目级", "本地级"]
         lines: list[str] = ["权限规则："]
@@ -60,7 +62,7 @@ async def handle_permission(ctx: CommandContext) -> None:
             if rules:
                 lines.append(f"  [{name}]")
                 for r in rules:
-                    lines.append(f"    {r.tool_name}({r.pattern}) → {r.effect}")
+                    lines.append(f"    {format_policy_rule(r)}")
             else:
                 lines.append(f"  [{name}] (无规则)")
         ctx.ui.add_system_message("\n".join(lines))
@@ -70,7 +72,7 @@ async def handle_permission(ctx: CommandContext) -> None:
         if not rule_str:
             ctx.ui.add_system_message("用法: /permission add <规则> <效果>")
             return
-        from mewcode.permissions.rules import Rule, parse_rule
+        from mewcode.permissions.rules import parse_rule
         rule_parts = rule_str.rsplit(None, 1)
         if len(rule_parts) < 2 or rule_parts[1] not in ("allow", "deny"):
             ctx.ui.add_system_message(
@@ -93,10 +95,7 @@ async def handle_permission(ctx: CommandContext) -> None:
 
     elif sub == "reset":
         checker = ctx.agent.permission_checker
-        if checker and checker.rule_engine and checker.rule_engine._local_path:
-            path = checker.rule_engine._local_path
-            if path.exists():
-                path.write_text("", encoding="utf-8")
+        if checker and checker.rule_engine and checker.rule_engine.clear_local_rules():
             ctx.ui.add_system_message("本地规则已清空")
         else:
             ctx.ui.add_system_message("无本地规则文件")
@@ -114,4 +113,3 @@ PERMISSION_COMMAND = Command(
     type=CommandType.LOCAL,
     handler=handle_permission,
 )
-

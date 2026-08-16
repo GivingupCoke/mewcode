@@ -966,6 +966,8 @@ async def test_e2e_default_mode_write_triggers_ask():
 @pytest.mark.asyncio
 async def test_e2e_allow_always_persists_structured_shell_prefix(tmp_path: Path):
     """“始终允许”写入 token 前缀规则，而不是截断后的字符串通配符。"""
+    from mewcode.tools.bash import Bash
+
     long_token = "x" * 80
     command = f"mew --version {long_token}"
     client = MockLLMClient([

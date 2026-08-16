@@ -149,9 +149,23 @@ class PermissionChecker:
                 )
 
         # Layer 3: 规则引擎匹配
-        rule_result = self.rule_engine.evaluate(tool.name, content)
+        rule_result = self.rule_engine.evaluate(
+            tool.name, content, shell_analysis=shell_analysis
+        )
         if rule_result == "deny" and not bypass_permissions:
             return Decision(effect="deny", reason="权限规则拒绝")
+        if rule_result == "ask" and not bypass_permissions:
+            if self.mode in {PermissionMode.PLAN, PermissionMode.DONT_ASK}:
+                return Decision(
+                    effect="deny",
+                    reason=f"权限模式 {self.mode.value} 无法执行 prompt 规则",
+                    execution_context=execution_context,
+                )
+            return Decision(
+                effect="ask",
+                reason="权限规则要求确认",
+                execution_context=execution_context,
+            )
 
         # Plan 是确定性的二元权限：可证明安全则放行，其余拒绝，不产生权限弹窗。
         if self.mode == PermissionMode.PLAN:

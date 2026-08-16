@@ -1,4 +1,5 @@
 """结构化 Shell exec policy：token 前缀、决策和可执行文件约束。"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -129,7 +130,9 @@ prefix_rule(
         assert allowed.effect == "allow"
         assert denied.effect == "ask"
 
-    def test_invalid_policy_is_ignored_without_executing_python(self, tmp_path: Path) -> None:
+    def test_invalid_policy_is_ignored_without_executing_python(
+        self, tmp_path: Path
+    ) -> None:
         marker = tmp_path / "executed.txt"
         rules_dir = tmp_path / ".mewcode" / "rules"
         write_rules(
@@ -152,18 +155,14 @@ class TestExecPolicyCompatibility:
     def test_unknown_command_still_asks_without_policy(self, tmp_path: Path) -> None:
         checker = make_checker(tmp_path, tmp_path / ".mewcode" / "rules")
 
-        decision = checker.check(
-            Bash(ShellDialect.BASH), {"command": "mew --version"}
-        )
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": "mew --version"})
 
         assert decision.effect == "ask"
 
     def test_legacy_yaml_rule_still_works(self, tmp_path: Path) -> None:
         legacy = tmp_path / ".mewcode" / "permissions.yaml"
         legacy.parent.mkdir(parents=True)
-        legacy.write_text(
-            '- rule: "Bash(mew *)"\n  effect: allow\n', encoding="utf-8"
-        )
+        legacy.write_text('- rule: "Bash(mew *)"\n  effect: allow\n', encoding="utf-8")
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
             sandbox=PathSandbox(str(tmp_path)),
@@ -172,8 +171,55 @@ class TestExecPolicyCompatibility:
             shell_dialect=ShellDialect.BASH,
         )
 
-        decision = checker.check(
-            Bash(ShellDialect.BASH), {"command": "mew --version"}
-        )
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": "mew --version"})
 
         assert decision.effect == "allow"
+
+
+class TestExecPolicyHardBoundaries:
+    @pytest.mark.parametrize(
+        ("command", "mode", "reason"),
+        [
+            ("cat ../outside.txt", PermissionMode.DEFAULT, "沙箱"),
+            ("rm -rf /", PermissionMode.DEFAULT, "危险命令"),
+            ("mew --version", PermissionMode.PLAN, "Plan mode"),
+        ],
+    )
+    def test_allow_prefix_cannot_bypass_hard_boundary(
+        self,
+        tmp_path: Path,
+        command: str,
+        mode: PermissionMode,
+        reason: str,
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        tokens = command.split()
+        rules_dir = project / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            f"prefix_rule(pattern={tokens!r}, decision='allow')\n",
+        )
+        checker = make_checker(project, rules_dir)
+        checker.mode = mode
+
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": command})
+
+        assert decision.effect == "deny"
+        assert reason in decision.reason
+
+    @pytest.mark.parametrize("mode", [PermissionMode.DONT_ASK, PermissionMode.PLAN])
+    def test_prompt_rule_becomes_deny_in_noninteractive_mode(
+        self, tmp_path: Path, mode: PermissionMode
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            'prefix_rule(pattern=["mew", "inspect"], decision="prompt")\n',
+        )
+        checker = make_checker(tmp_path, rules_dir)
+        checker.mode = mode
+
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": "mew inspect"})
+
+        assert decision.effect == "deny"

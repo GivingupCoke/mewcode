@@ -887,11 +887,28 @@ class Agent:
                     return
 
                 if response == PermissionResponse.ALLOW_ALWAYS:
-                    from mewcode.permissions.rules import Rule, extract_content
+                    from mewcode.permissions.rules import (
+                        Rule,
+                        build_shell_prefix_rule,
+                        extract_content,
+                    )
                     content = extract_content(tc.tool_name, tc.arguments)
-                    pattern = f"{content[:60]}*" if len(content) > 60 else f"{content}*"
-                    rule = Rule(tool_name=tc.tool_name, pattern=pattern, effect="allow")
-                    self.permission_checker.rule_engine.append_local_rule(rule)
+                    if tc.tool_name == "Bash":
+                        rule = build_shell_prefix_rule(
+                            content, self.permission_checker.shell_dialect
+                        )
+                        if rule is not None:
+                            self.permission_checker.rule_engine.append_local_prefix_rule(
+                                rule
+                            )
+                    else:
+                        pattern = f"{content}*"
+                        rule = Rule(
+                            tool_name=tc.tool_name,
+                            pattern=pattern,
+                            effect="allow",
+                        )
+                        self.permission_checker.rule_engine.append_local_rule(rule)
 
         yield _PreparedToolCall(
             call=tc,
