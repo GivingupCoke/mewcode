@@ -159,20 +159,51 @@ Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失�
 | --- | --- | --- | --- |
 | `default` | 允许 | 询问 | 询问 |
 | `acceptEdits` | 允许 | 允许 | 询问 |
-| `plan` | 仅规划所需工具 | 仅可写入计划文件 | 拒绝 |
-| `bypassPermissions` | 允许 | 允许 | 允许 |
-| `dontAsk` | 允许 | 允许 | 允许 |
+| `plan` | 非敏感读取 | 仅可写入精确的计划文件 | 仅允许已证明只读的命令 |
+| `bypassPermissions` | 允许（可越过项目沙箱） | 允许（可越过项目沙箱） | 允许 |
+| `dontAsk` | 项目内自动允许 | 项目内自动允许 | 项目内自动允许 |
 | `custom` | 询问 | 询问 | 询问 |
 
-`plan` 模式会限制为规划相关工具，并仅允许写入计划文件；`bypassPermissions` 与 `dontAsk` 会自动允许写文件和命令执行，请仅在可信项目中使用。
+`plan` 模式只产生 `allow` 或 `deny`，不会弹出工具授权窗口；`pwd` 等已由
+完整 AST 证明只读的命令可运行，其余 Shell 命令直接拒绝。`dontAsk` 保持项目
+沙箱、敏感资源和动态资源边界，只是不弹窗；`bypassPermissions` 是显式高信任
+模式，可访问项目外路径、明确引用的敏感资源并绕过普通权限规则，但灾难命令
+检测、工具启用检查、参数校验和 Hooks 仍不可绕过。
 
 除模式外，还可通过下列规则文件精细控制工具调用：
 
 - `~/.mewcode/permissions.yaml`：用户级规则
 - `.mewcode/permissions.yaml`：项目级规则
 - `.mewcode/permissions.local.yaml`：本地规则，不建议提交
+- `~/.mewcode/rules/*.rules`：用户级结构化 Shell 规则
+- `.mewcode/rules/*.rules`：项目级结构化 Shell 规则
+- `.mewcode/rules/auto.rules`：交互选择“始终允许”后自动生成的本地规则
 
-在交互界面中可使用 `/permission add Bash(git*) allow` 添加本地规则。
+结构化 Shell 规则按 AST 分词后的参数前缀匹配，不按原始字符串匹配。例如：
+
+```python
+prefix_rule(
+    pattern = ["mew", "--version"],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = ["mew", "destroy"],
+    decision = "forbidden",
+    host_executable = host_executable(
+        "mew",
+        paths = ["C:/Tools/Mew"],
+    ),
+)
+```
+
+`decision` 可取 `allow`、`prompt` 或 `forbidden`。未知软件仍默认询问；用户对
+单个静态 Shell 命令选择“始终允许”时，MewCode 会把完整 argv 保存为 token
+前缀，因此 `["mew", "--version"]` 可匹配 `mew --version --json`，但不会匹配
+`mew --version-extra`。复合命令、管道、重定向和动态参数不会生成或命中自动
+前缀规则。`host_executable` 可限制解析后的可执行文件路径，但规则不绑定文件
+哈希或软件版本。原有 YAML 规则继续兼容；也可使用
+`/permission add Bash(git*) allow` 添加旧格式本地规则。
 
 ## 交互命令
 
