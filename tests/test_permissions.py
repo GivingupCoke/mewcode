@@ -468,6 +468,13 @@ class TestPermissionChecker:
             WriteFile(),
             {"file_path": str(plan_file), "content": "plan"},
         )
+        relative = self.checker.check(
+            WriteFile(),
+            {
+                "file_path": ".mewcode/plans/current-plan.md",
+                "content": "plan",
+            },
+        )
         same_name_elsewhere = self.checker.check(
             WriteFile(),
             {
@@ -477,6 +484,7 @@ class TestPermissionChecker:
         )
 
         assert exact.effect == "allow"
+        assert relative.effect == "allow"
         assert same_name_elsewhere.effect == "deny"
 
     def test_plan_mode_allows_ordinary_read_tool(self) -> None:
