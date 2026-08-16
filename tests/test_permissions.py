@@ -41,6 +41,7 @@ from mewcode.permissions import (
     mode_decide,
     parse_rule,
 )
+from mewcode.shell_analysis import ShellDialect
 from mewcode.tools import create_default_registry
 from mewcode.tools.base import StreamEnd, StreamEvent, TextDelta, ToolCallComplete
 
@@ -599,6 +600,67 @@ async def test_e2e_rule_allows_git():
     assert len(c["tool_result"]) == 1
     assert not c["tool_result"][0].is_error
     assert len(c["permission"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_e2e_shell_uses_environment_snapshot_authorized_before_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """确认等待期间宿主环境变化，不得改变已完成路径授权的执行环境。"""
+    environments: list[dict[str, str]] = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"ok", b""
+
+    async def fake_create_subprocess_exec(*_: str, **kwargs: object) -> FakeProcess:
+        environments.append(kwargs["env"])  # type: ignore[arg-type]
+        return FakeProcess()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr("shutil.which", lambda name: f"/shells/{name}")
+    monkeypatch.setenv("SCRIPT", "scripts/check.sh")
+
+    client = MockLLMClient([
+        [
+            ToolCallComplete("t1", "Bash", {"command": 'bash "$SCRIPT"'}),
+            StreamEnd("end_turn", input_tokens=10, output_tokens=20),
+        ],
+        [
+            TextDelta("Done."),
+            StreamEnd("end_turn", input_tokens=30, output_tokens=15),
+        ],
+    ])
+    registry = create_default_registry(shell_dialect=ShellDialect.BASH)
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(),
+        mode=PermissionMode.DEFAULT,
+        shell_dialect=ShellDialect.BASH,
+    )
+    agent = Agent(
+        client,
+        registry,
+        "anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    conv = ConversationManager()
+    conv.add_user_message("Run the configured script")
+
+    events = []
+    async for event in agent.run(conv):
+        events.append(event)
+        if isinstance(event, PermissionRequest):
+            monkeypatch.setenv("SCRIPT", "../outside/changed.sh")
+            event.future.set_result(PermissionResponse.ALLOW)
+
+    collected = _collect(events)
+    assert len(collected["permission"]) == 1
+    assert environments[0]["SCRIPT"] == "scripts/check.sh"
 
 @pytest.mark.asyncio
 async def test_e2e_default_mode_write_triggers_ask():

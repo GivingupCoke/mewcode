@@ -107,6 +107,89 @@ class TestDedicatedToolPaths:
 
 
 class TestShellResourceAuthorization:
+    def test_host_script_environment_resolves_project_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCRIPT", "scripts/check.sh")
+
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": 'bash "$SCRIPT"'}
+        )
+
+        assert decision.effect == "ask"
+        assert decision.execution_context is not None
+        assert decision.execution_context.environment_dict()["SCRIPT"] == "scripts/check.sh"
+
+    def test_host_script_environment_cannot_resolve_outside_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        monkeypatch.setenv("SCRIPT", "../outside/task.sh")
+
+        decision = make_checker(project).check(
+            Bash(ShellDialect.BASH), {"command": 'bash "$SCRIPT"'}
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    @pytest.mark.parametrize("name", ["BASH_ENV", "NODE_OPTIONS"])
+    def test_shell_control_environment_is_not_inherited_for_script_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+    ) -> None:
+        monkeypatch.setenv(name, "scripts/injected.sh")
+
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": f'bash "${name}"'}
+        )
+
+        assert decision.effect == "deny"
+
+    def test_sensitive_host_environment_remains_denied(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "scripts/not-a-real-secret.sh")
+
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": 'bash "$OPENAI_API_KEY"'}
+        )
+
+        assert decision.effect == "deny"
+        assert "敏感环境变量" in decision.reason
+
+    def test_analysis_resolves_host_environment_without_losing_env_access(self) -> None:
+        analysis = analyze_shell_command(
+            'bash "$SCRIPT"',
+            ShellDialect.BASH,
+            environment={"SCRIPT": "scripts/check.sh"},
+        )
+
+        assert analysis.resources_complete is True
+        assert ("file_read", "scripts/check.sh") in [
+            (access.kind.value, access.target) for access in analysis.accesses
+        ]
+        assert ("env_read", "SCRIPT") in [
+            (access.kind.value, access.target) for access in analysis.accesses
+        ]
+
+    @pytest.mark.skipif(
+        not (__import__("shutil").which("pwsh") or __import__("shutil").which("powershell")),
+        reason="PowerShell parser is not installed",
+    )
+    def test_powershell_resolves_host_environment_script_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SCRIPT", "scripts/check.sh")
+
+        decision = make_checker(
+            tmp_path, dialect=ShellDialect.POWERSHELL
+        ).check(
+            Bash(ShellDialect.POWERSHELL), {"command": 'bash "$env:SCRIPT"'}
+        )
+
+        assert decision.effect == "ask"
+
     @pytest.mark.parametrize(
         "command",
         [
