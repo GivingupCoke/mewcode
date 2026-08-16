@@ -515,6 +515,77 @@ class TestPermissionChecker:
         d = self.checker.check(tool, {"command": "rm -rf /"})
         assert d.effect == "deny"
 
+    @pytest.mark.parametrize("mode", [PermissionMode.DEFAULT, PermissionMode.DONT_ASK])
+    def test_sandboxed_modes_deny_outside_dedicated_paths(
+        self, mode: PermissionMode
+    ) -> None:
+        from mewcode.tools.read_file import ReadFile
+        from mewcode.tools.write_file import WriteFile
+
+        self.checker.mode = mode
+        outside = self.tmpdir.parent / "outside.txt"
+
+        read = self.checker.check(ReadFile(), {"file_path": str(outside)})
+        write = self.checker.check(
+            WriteFile(), {"file_path": str(outside), "content": "changed"}
+        )
+
+        assert read.effect == "deny"
+        assert write.effect == "deny"
+
+    def test_bypass_allows_outside_dedicated_paths(self) -> None:
+        from mewcode.tools.read_file import ReadFile
+        from mewcode.tools.write_file import WriteFile
+
+        self.checker.mode = PermissionMode.BYPASS
+        outside = self.tmpdir.parent / "outside.txt"
+
+        read = self.checker.check(ReadFile(), {"file_path": str(outside)})
+        write = self.checker.check(
+            WriteFile(), {"file_path": str(outside), "content": "changed"}
+        )
+
+        assert read.effect == "allow"
+        assert write.effect == "allow"
+
+    def test_bypass_overrides_ordinary_deny_rule(self) -> None:
+        from mewcode.tools.bash import Bash
+
+        rules_file = self.tmpdir / "rules.yaml"
+        rules_file.write_text(
+            yaml.dump([{"rule": "Bash(git *)", "effect": "deny"}]),
+            encoding="utf-8",
+        )
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(self.tmpdir)),
+            rule_engine=RuleEngine(project_rules_path=rules_file),
+            mode=PermissionMode.BYPASS,
+        )
+
+        decision = checker.check(Bash(), {"command": "git status"})
+
+        assert decision.effect == "allow"
+
+    def test_dont_ask_obeys_ordinary_deny_rule(self) -> None:
+        from mewcode.tools.bash import Bash
+
+        rules_file = self.tmpdir / "rules.yaml"
+        rules_file.write_text(
+            yaml.dump([{"rule": "Bash(git *)", "effect": "deny"}]),
+            encoding="utf-8",
+        )
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(self.tmpdir)),
+            rule_engine=RuleEngine(project_rules_path=rules_file),
+            mode=PermissionMode.DONT_ASK,
+        )
+
+        decision = checker.check(Bash(), {"command": "git status"})
+
+        assert decision.effect == "deny"
+
     def test_rule_overrides_mode(self) -> None:
         from mewcode.tools.bash import Bash
         tmpdir = Path(tempfile.mkdtemp())
@@ -621,8 +692,8 @@ async def test_e2e_dangerous_command_blocked_loop_continues():
     assert c["loop"][0].total_turns == 2
 
 @pytest.mark.asyncio
-async def test_e2e_sandbox_blocks_outside_path():
-    """读取沙箱外的文件会被拦截。"""
+async def test_e2e_dont_ask_sandbox_blocks_outside_path():
+    """dontAsk 不弹窗，但仍拒绝读取沙箱外文件。"""
     tmpdir = Path(tempfile.mkdtemp())
     client = MockLLMClient([
         [
@@ -639,7 +710,7 @@ async def test_e2e_sandbox_blocks_outside_path():
         detector=DangerousCommandDetector(),
         sandbox=PathSandbox(str(tmpdir)),
         rule_engine=RuleEngine(),
-        mode=PermissionMode.BYPASS,
+        mode=PermissionMode.DONT_ASK,
     )
     agent = Agent(client, registry, "anthropic", work_dir=str(tmpdir), permission_checker=checker)
     conv = ConversationManager()
@@ -653,6 +724,51 @@ async def test_e2e_sandbox_blocks_outside_path():
     assert len(c["tool_result"]) == 1
     assert c["tool_result"][0].is_error
     assert "沙箱" in c["tool_result"][0].output
+
+
+@pytest.mark.asyncio
+async def test_e2e_bypass_reads_outside_path_without_prompt(tmp_path: Path):
+    """bypassPermissions 可以实际读取项目沙箱外的显式文件。"""
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-data", encoding="utf-8")
+    client = MockLLMClient([
+        [
+            ToolCallComplete("t1", "ReadFile", {"file_path": str(outside)}),
+            StreamEnd("end_turn", input_tokens=10, output_tokens=20),
+        ],
+        [
+            TextDelta("Done."),
+            StreamEnd("end_turn", input_tokens=30, output_tokens=15),
+        ],
+    ])
+    registry = create_default_registry()
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(project)),
+        rule_engine=RuleEngine(),
+        mode=PermissionMode.BYPASS,
+    )
+    agent = Agent(
+        client,
+        registry,
+        "anthropic",
+        work_dir=str(project),
+        permission_checker=checker,
+    )
+    conv = ConversationManager()
+    conv.add_user_message("Read the outside file")
+
+    events = []
+    async for event in agent.run(conv):
+        events.append(event)
+
+    collected = _collect(events)
+    assert len(collected["permission"]) == 0
+    assert len(collected["tool_result"]) == 1
+    assert collected["tool_result"][0].is_error is False
+    assert "outside-data" in collected["tool_result"][0].output
 
 @pytest.mark.asyncio
 async def test_e2e_rule_allows_git():

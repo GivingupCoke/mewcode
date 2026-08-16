@@ -158,6 +158,114 @@ class TestShellResourceAuthorization:
         assert decision.effect == "deny"
         assert "敏感环境变量" in decision.reason
 
+    def test_bypass_allows_explicit_sensitive_host_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-secret")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": "printenv OPENAI_API_KEY"}
+        )
+
+        assert decision.effect == "allow"
+        assert decision.execution_context is not None
+        assert decision.execution_context.environment_dict()["OPENAI_API_KEY"] == (
+            "not-a-real-secret"
+        )
+
+    def test_dont_ask_denies_explicit_sensitive_host_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-secret")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.DONT_ASK).check(
+            Bash(ShellDialect.BASH), {"command": "printenv OPENAI_API_KEY"}
+        )
+
+        assert decision.effect == "deny"
+
+    def test_bypass_does_not_bulk_inherit_sensitive_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-secret")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": "env"}
+        )
+
+        assert decision.effect == "allow"
+        assert decision.execution_context is not None
+        assert "OPENAI_API_KEY" not in decision.execution_context.environment_dict()
+
+    def test_bypass_allows_dynamic_command_from_host_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("COMMAND", "printf safe")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
+        )
+
+        assert decision.effect == "allow"
+        assert decision.execution_context is not None
+        assert decision.execution_context.environment_dict()["COMMAND"] == "printf safe"
+
+    def test_bypass_blocks_dangerous_dynamic_command_from_host_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("COMMAND", "rm -rf /")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
+        )
+
+        assert decision.effect == "deny"
+        assert "危险命令" in decision.reason
+
+    def test_bypass_allows_unresolved_shell_resource(self, tmp_path: Path) -> None:
+        decision = make_checker(tmp_path, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": 'bash "$MISSING_SCRIPT"'}
+        )
+
+        assert decision.effect == "allow"
+
+    def test_dont_ask_denies_unresolved_shell_resource(self, tmp_path: Path) -> None:
+        decision = make_checker(tmp_path, mode=PermissionMode.DONT_ASK).check(
+            Bash(ShellDialect.BASH), {"command": 'bash "$MISSING_SCRIPT"'}
+        )
+
+        assert decision.effect == "deny"
+
+    def test_bypass_allows_shell_file_outside_sandbox(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+
+        decision = make_checker(project, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": "cat ../outside.txt"}
+        )
+
+        assert decision.effect == "allow"
+
+    def test_bypass_allows_sensitive_project_file(self, tmp_path: Path) -> None:
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("TOKEN=not-a-real-secret", encoding="utf-8")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.BYPASS).check(
+            ReadFile(), {"file_path": str(sensitive)}
+        )
+
+        assert decision.effect == "allow"
+
+    def test_dont_ask_denies_sensitive_project_file(self, tmp_path: Path) -> None:
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("TOKEN=not-a-real-secret", encoding="utf-8")
+
+        decision = make_checker(tmp_path, mode=PermissionMode.DONT_ASK).check(
+            ReadFile(), {"file_path": str(sensitive)}
+        )
+
+        assert decision.effect == "deny"
+
     def test_analysis_resolves_host_environment_without_losing_env_access(self) -> None:
         analysis = analyze_shell_command(
             'bash "$SCRIPT"',
