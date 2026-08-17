@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 
 import pytest
@@ -328,14 +329,15 @@ class TestShellResourceAuthorization:
             ("file_read", "scripts/check.sh")
         ]
 
-    def test_dynamic_bash_command_still_requires_confirmation(
+    def test_unresolved_dynamic_bash_command_fails_closed(
         self, tmp_path: Path
     ) -> None:
         decision = make_checker(tmp_path).check(
             Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
         )
 
-        assert decision.effect == "ask"
+        assert decision.effect == "deny"
+        assert "无法静态确定" in decision.reason
 
     def test_host_dynamic_bash_command_is_snapshotted_but_still_asks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -349,6 +351,96 @@ class TestShellResourceAuthorization:
         assert decision.effect == "ask"
         assert decision.execution_context is not None
         assert decision.execution_context.environment_dict()["COMMAND"] == "printf safe"
+
+    @pytest.mark.parametrize(
+        "mode",
+        [PermissionMode.DEFAULT, PermissionMode.DONT_ASK, PermissionMode.PLAN],
+    )
+    def test_host_dynamic_shell_command_cannot_read_outside_sandbox(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: PermissionMode,
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        monkeypatch.setenv("COMMAND", "cat ../outside.txt")
+
+        decision = make_checker(project, mode=mode).check(
+            Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    @pytest.mark.parametrize("mode", [PermissionMode.DEFAULT, PermissionMode.DONT_ASK])
+    def test_static_assignment_shell_command_cannot_read_outside_sandbox(
+        self, tmp_path: Path, mode: PermissionMode
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+
+        decision = make_checker(project, mode=mode).check(
+            Bash(ShellDialect.BASH),
+            {"command": 'COMMAND="cat ../outside.txt"; bash -c "$COMMAND"'},
+        )
+
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    def test_bypass_can_run_nested_shell_command_outside_sandbox(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        monkeypatch.setenv("COMMAND", "cat ../outside.txt")
+
+        decision = make_checker(project, mode=PermissionMode.BYPASS).check(
+            Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
+        )
+
+        assert decision.effect == "allow"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c 'cat ../outside.txt'",
+            "sh -lc 'cat ../outside.txt'",
+            "bash -c 'sh -c \"cat ../outside.txt\"'",
+        ],
+    )
+    def test_literal_nested_shell_commands_report_file_resources(
+        self, command: str
+    ) -> None:
+        analysis = analyze_shell_command(command, ShellDialect.BASH)
+
+        assert analysis.resources_complete is True
+        assert ("file_read", "../outside.txt") in [
+            (access.kind.value, access.target) for access in analysis.accesses
+        ]
+
+    def test_nested_shell_environment_read_is_merged(self) -> None:
+        analysis = analyze_shell_command(
+            "bash -c 'printenv OPENAI_API_KEY'", ShellDialect.BASH
+        )
+
+        assert ("env_read", "OPENAI_API_KEY") in [
+            (access.kind.value, access.target) for access in analysis.accesses
+        ]
+
+    def test_nested_shell_recursion_limit_fails_closed(self, tmp_path: Path) -> None:
+        command = "cat README.md"
+        for _ in range(8):
+            command = f"bash -c {shlex.quote(command)}"
+
+        analysis = analyze_shell_command(command, ShellDialect.BASH)
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert analysis.resources_complete is False
+        assert decision.effect == "deny"
+        assert "无法静态确定" in decision.reason
 
     @pytest.mark.parametrize(
         "command",
