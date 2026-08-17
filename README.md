@@ -153,7 +153,8 @@ worktree:
 解析器。配置为 `bash` 时通过 Bash 解释器和 Bash AST 处理；配置为
 `powershell` 时通过 PowerShell 解释器和原生 PowerShell AST 处理。未设置时，
 Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失败、解释器缺失、
-动态命令、赋值、重定向或任一非只读子命令都不会被自动放行。
+动态命令、赋值、重定向或任一非只读子命令都不会被自动放行；资源无法静态
+确定时，除 `bypassPermissions` 外都会失败关闭。
 
 | 模式 | 读取 | 写入 | 命令 |
 | --- | --- | --- | --- |
@@ -169,6 +170,13 @@ Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失�
 沙箱、敏感资源和动态资源边界，只是不弹窗；`bypassPermissions` 是显式高信任
 模式，可访问项目外路径、明确引用的敏感资源并绕过普通权限规则，但灾难命令
 检测、工具启用检查、参数校验和 Hooks 仍不可绕过。
+
+`bash`、`sh`、`dash`、`ksh`、`zsh` 的 `-c` 参数会使用 Bash AST 有限递归
+分析。例如 `COMMAND="cat ../outside.txt"; bash -c "$COMMAND"` 会把内层
+`../outside.txt` 重新记录为文件读取并经过路径沙箱。递归同样适用于明确引用的
+宿主环境快照和 PowerShell AST 中调用 Bash 的场景；最多递归 4 层，单次分析
+最多处理 64 KiB 命令。命令字符串无法解析或超过上限时，`default`、
+`dontAsk` 和 `plan` 都直接拒绝，只有显式高信任的 `bypassPermissions` 可继续。
 
 除模式外，还可通过下列规则文件精细控制工具调用：
 
@@ -215,7 +223,7 @@ prefix_rule(
 | `/status` | 显示模型、Token、工作目录和权限状态 |
 | `/clear` | 清除当前对话并新建会话 |
 | `/compact` | 压缩较长的上下文 |
-| `/plan [任务]` | 进入 Plan 模式；该模式只读且禁止执行命令 |
+| `/plan [任务]` | 进入 Plan 模式；仅执行已证明只读的命令和规划工具 |
 | `/session [list\|resume\|new\|delete]` | 列出、恢复、创建或删除会话 |
 | `/memory [list\|clear\|edit]` | 查看、清空或定位自动记忆 |
 | `/permission ...` | 查看/切换权限模式和管理规则 |
