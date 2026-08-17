@@ -1,8 +1,8 @@
 """资源级权限：文件路径、敏感文件、环境变量和模式上限。"""
+
 from __future__ import annotations
 
 import os
-import shlex
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,11 @@ from mewcode.permissions import (
     PermissionMode,
     RuleEngine,
 )
-from mewcode.shell_analysis import ShellDialect, analyze_shell_command, shell_environment
+from mewcode.shell_analysis import (
+    ShellDialect,
+    analyze_shell_command,
+    shell_environment,
+)
 from mewcode.tools.bash import Bash
 from mewcode.tools.glob import Glob
 from mewcode.tools.grep import Grep
@@ -73,9 +77,9 @@ class TestDedicatedToolPaths:
         session_temp = tmp_path / "mewcode-session"
         session_temp.mkdir()
 
-        allowed, _ = PathSandbox(
-            str(project), extra_allowed=[str(session_temp)]
-        ).check(str(session_temp / "tool-output.txt"))
+        allowed, _ = PathSandbox(str(project), extra_allowed=[str(session_temp)]).check(
+            str(session_temp / "tool-output.txt")
+        )
 
         assert allowed is True
 
@@ -96,9 +100,7 @@ class TestDedicatedToolPaths:
         sensitive = tmp_path / ".env"
         sensitive.write_text("TOKEN=secret", encoding="utf-8")
         rules = tmp_path / "rules.yaml"
-        rules.write_text(
-            '- rule: "ReadFile(*)"\n  effect: allow\n', encoding="utf-8"
-        )
+        rules.write_text('- rule: "ReadFile(*)"\n  effect: allow\n', encoding="utf-8")
 
         decision = make_checker(
             tmp_path, rule_engine=RuleEngine(project_rules_path=rules)
@@ -119,7 +121,10 @@ class TestShellResourceAuthorization:
 
         assert decision.effect == "ask"
         assert decision.execution_context is not None
-        assert decision.execution_context.environment_dict()["SCRIPT"] == "scripts/check.sh"
+        assert (
+            decision.execution_context.environment_dict()["SCRIPT"]
+            == "scripts/check.sh"
+        )
 
     def test_host_script_environment_cannot_resolve_outside_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -283,7 +288,10 @@ class TestShellResourceAuthorization:
         ]
 
     @pytest.mark.skipif(
-        not (__import__("shutil").which("pwsh") or __import__("shutil").which("powershell")),
+        not (
+            __import__("shutil").which("pwsh")
+            or __import__("shutil").which("powershell")
+        ),
         reason="PowerShell parser is not installed",
     )
     def test_powershell_resolves_host_environment_script_path(
@@ -291,9 +299,7 @@ class TestShellResourceAuthorization:
     ) -> None:
         monkeypatch.setenv("SCRIPT", "scripts/check.sh")
 
-        decision = make_checker(
-            tmp_path, dialect=ShellDialect.POWERSHELL
-        ).check(
+        decision = make_checker(tmp_path, dialect=ShellDialect.POWERSHELL).check(
             Bash(ShellDialect.POWERSHELL), {"command": 'bash "$env:SCRIPT"'}
         )
 
@@ -329,9 +335,7 @@ class TestShellResourceAuthorization:
             ("file_read", "scripts/check.sh")
         ]
 
-    def test_unresolved_dynamic_bash_command_fails_closed(
-        self, tmp_path: Path
-    ) -> None:
+    def test_unresolved_dynamic_bash_command_fails_closed(self, tmp_path: Path) -> None:
         decision = make_checker(tmp_path).check(
             Bash(ShellDialect.BASH), {"command": 'bash -c "$COMMAND"'}
         )
@@ -354,7 +358,13 @@ class TestShellResourceAuthorization:
 
     @pytest.mark.parametrize(
         "mode",
-        [PermissionMode.DEFAULT, PermissionMode.DONT_ASK, PermissionMode.PLAN],
+        [
+            PermissionMode.DEFAULT,
+            PermissionMode.ACCEPT_EDITS,
+            PermissionMode.CUSTOM,
+            PermissionMode.DONT_ASK,
+            PermissionMode.PLAN,
+        ],
     )
     def test_host_dynamic_shell_command_cannot_read_outside_sandbox(
         self,
@@ -428,10 +438,71 @@ class TestShellResourceAuthorization:
             (access.kind.value, access.target) for access in analysis.accesses
         ]
 
-    def test_nested_shell_recursion_limit_fails_closed(self, tmp_path: Path) -> None:
-        command = "cat README.md"
-        for _ in range(8):
-            command = f"bash -c {shlex.quote(command)}"
+    @pytest.mark.skipif(
+        not (
+            __import__("shutil").which("pwsh")
+            or __import__("shutil").which("powershell")
+        ),
+        reason="PowerShell parser is not installed",
+    )
+    def test_powershell_ast_recurses_into_bash_command_string(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        command = "bash -c 'cat ../outside.txt'"
+
+        analysis = analyze_shell_command(command, ShellDialect.POWERSHELL)
+        decision = make_checker(project, dialect=ShellDialect.POWERSHELL).check(
+            Bash(ShellDialect.POWERSHELL), {"command": command}
+        )
+
+        assert ("file_read", "../outside.txt") in [
+            (access.kind.value, access.target) for access in analysis.accesses
+        ]
+        assert decision.effect == "deny"
+        assert "沙箱" in decision.reason
+
+    def test_nested_shell_recursion_limit_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        command = 'bash -c "$COMMAND"'
+        recursive_value = 'bash -c "$COMMAND"'
+        monkeypatch.setenv("COMMAND", recursive_value)
+
+        analysis = analyze_shell_command(
+            command,
+            ShellDialect.BASH,
+            environment={"COMMAND": recursive_value},
+        )
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert analysis.resources_complete is False
+        assert decision.effect == "deny"
+        assert "无法静态确定" in decision.reason
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c",
+            "bash -c 'unterminated",
+        ],
+    )
+    def test_invalid_nested_shell_fails_closed(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        analysis = analyze_shell_command(command, ShellDialect.BASH)
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert analysis.resources_complete is False
+        assert decision.effect == "deny"
+
+    def test_oversized_nested_shell_fails_closed(self, tmp_path: Path) -> None:
+        command = "bash -c '" + ("x" * (64 * 1024)) + "'"
 
         analysis = analyze_shell_command(command, ShellDialect.BASH)
         decision = make_checker(tmp_path).check(
@@ -440,7 +511,6 @@ class TestShellResourceAuthorization:
 
         assert analysis.resources_complete is False
         assert decision.effect == "deny"
-        assert "无法静态确定" in decision.reason
 
     @pytest.mark.parametrize(
         "command",
@@ -488,7 +558,7 @@ class TestShellResourceAuthorization:
         "command",
         [
             'SCRIPT=scripts/check.sh && bash "$SCRIPT"',
-            'SCRIPT=scripts/check.sh; bash $SCRIPT',
+            "SCRIPT=scripts/check.sh; bash $SCRIPT",
             'SCRIPT=$(printf scripts/check.sh); bash "$SCRIPT"',
             'SCRIPT=scripts/check.sh; true; bash "$SCRIPT"',
             'SCRIPT=scripts/check.sh bash "$SCRIPT"',
@@ -542,9 +612,7 @@ class TestShellResourceAuthorization:
         project = tmp_path / "project"
         project.mkdir()
         rules = tmp_path / "rules.yaml"
-        rules.write_text(
-            '- rule: "Bash(cat *)"\n  effect: allow\n', encoding="utf-8"
-        )
+        rules.write_text('- rule: "Bash(cat *)"\n  effect: allow\n', encoding="utf-8")
         checker = make_checker(
             project,
             rule_engine=RuleEngine(project_rules_path=rules),
@@ -570,16 +638,17 @@ class TestShellResourceAuthorization:
         assert "敏感" in decision.reason
 
     @pytest.mark.skipif(
-        not (__import__("shutil").which("pwsh") or __import__("shutil").which("powershell")),
+        not (
+            __import__("shutil").which("pwsh")
+            or __import__("shutil").which("powershell")
+        ),
         reason="PowerShell parser is not installed",
     )
     def test_powershell_static_file_uses_same_sandbox(self, tmp_path: Path) -> None:
         project = tmp_path / "project"
         project.mkdir()
 
-        decision = make_checker(
-            project, dialect=ShellDialect.POWERSHELL
-        ).check(
+        decision = make_checker(project, dialect=ShellDialect.POWERSHELL).check(
             Bash(ShellDialect.POWERSHELL),
             {"command": "Get-Content '../outside/secret.txt'"},
         )
@@ -588,10 +657,15 @@ class TestShellResourceAuthorization:
         assert "沙箱" in decision.reason
 
     @pytest.mark.skipif(
-        not (__import__("shutil").which("pwsh") or __import__("shutil").which("powershell")),
+        not (
+            __import__("shutil").which("pwsh")
+            or __import__("shutil").which("powershell")
+        ),
         reason="PowerShell parser is not installed",
     )
-    @pytest.mark.parametrize("command", ["cat '../outside/secret.txt'", "ls '../outside'"])
+    @pytest.mark.parametrize(
+        "command", ["cat '../outside/secret.txt'", "ls '../outside'"]
+    )
     def test_powershell_file_aliases_use_same_sandbox(
         self, tmp_path: Path, command: str
     ) -> None:
@@ -688,7 +762,10 @@ class TestEnvironmentAuthorization:
         assert "环境变量" in decision.reason
 
     @pytest.mark.skipif(
-        not (__import__("shutil").which("pwsh") or __import__("shutil").which("powershell")),
+        not (
+            __import__("shutil").which("pwsh")
+            or __import__("shutil").which("powershell")
+        ),
         reason="PowerShell parser is not installed",
     )
     @pytest.mark.parametrize(
@@ -701,9 +778,9 @@ class TestEnvironmentAuthorization:
     def test_powershell_sensitive_environment_reads_are_denied(
         self, tmp_path: Path, command: str
     ) -> None:
-        decision = make_checker(
-            tmp_path, dialect=ShellDialect.POWERSHELL
-        ).check(Bash(ShellDialect.POWERSHELL), {"command": command})
+        decision = make_checker(tmp_path, dialect=ShellDialect.POWERSHELL).check(
+            Bash(ShellDialect.POWERSHELL), {"command": command}
+        )
 
         assert decision.effect == "deny"
         assert "环境变量" in decision.reason
@@ -737,7 +814,9 @@ class TestPermissionModeUpperBounds:
 
         assert decision.effect == "allow"
 
-    def test_plan_mode_denies_sensitive_read_without_prompt(self, tmp_path: Path) -> None:
+    def test_plan_mode_denies_sensitive_read_without_prompt(
+        self, tmp_path: Path
+    ) -> None:
         sensitive = tmp_path / ".env"
         sensitive.write_text("TOKEN=secret", encoding="utf-8")
 

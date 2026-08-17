@@ -1,4 +1,5 @@
 """Shell 方言解析、AST 摘要和只读风险分析。"""
+
 from __future__ import annotations
 
 import base64
@@ -12,9 +13,12 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import bashlex
+
+if TYPE_CHECKING:
+    from mewcode.permissions.resources import ResourceAccess
 
 
 class ShellDialect(str, Enum):
@@ -59,6 +63,10 @@ class ShellAnalysis:
     resources_complete: bool = True
 
 
+_MAX_SHELL_SOURCE_BYTES = 64 * 1024
+_MAX_INLINE_SHELL_DEPTH = 4
+
+
 def default_shell_dialect() -> ShellDialect:
     return ShellDialect.POWERSHELL if os.name == "nt" else ShellDialect.BASH
 
@@ -90,17 +98,48 @@ def shell_argv(dialect: ShellDialect, command: str) -> tuple[str, ...]:
     return executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command
 
 
-_BASE_SHELL_ENVIRONMENT = frozenset({
-    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
-    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-    "TEMP", "TMP", "LANG", "LC_ALL", "TERM",
-})
-_SHELL_CONTROL_ENVIRONMENT = frozenset({
-    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE",
-    "IFS", "PROMPT_COMMAND", "PS4", "NODE_OPTIONS", "NODE_PATH",
-    "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONINSPECT",
-    "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "PSMODULEPATH",
-})
+_BASE_SHELL_ENVIRONMENT = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+    }
+)
+_SHELL_CONTROL_ENVIRONMENT = frozenset(
+    {
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "CDPATH",
+        "GLOBIGNORE",
+        "IFS",
+        "PROMPT_COMMAND",
+        "PS4",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONINSPECT",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PSMODULEPATH",
+    }
+)
 _SHELL_CONTROL_ENVIRONMENT_PREFIXES = ("BASH_FUNC_", "DYLD_", "LD_")
 
 
@@ -221,7 +260,11 @@ def _resolved_script_resource_argv(
     local_variables: set[str],
 ) -> tuple[tuple[str, ...] | None, set[int]]:
     words = [part for part in command.parts if part.kind == "word"]
-    if not words or getattr(words[0], "parts", ()) or not _is_script_interpreter(words[0].word):
+    if (
+        not words
+        or getattr(words[0], "parts", ())
+        or not _is_script_interpreter(words[0].word)
+    ):
         return None, set()
 
     argv: list[str] = []
@@ -459,7 +502,14 @@ def _parse_powershell(
 
     encoded = base64.b64encode(_POWERSHELL_PARSER.encode("utf-16-le")).decode("ascii")
     completed = subprocess.run(
-        [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        [
+            executable,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded,
+        ],
         input=source,
         capture_output=True,
         text=True,
@@ -498,7 +548,9 @@ def _parse_powershell(
         redirections=tuple(str(item) for item in (payload.get("redirections") or [])),
         constructs=constructs,
         environment_reads=tuple(
-            dict.fromkeys(str(item) for item in (payload.get("environment_reads") or []))
+            dict.fromkeys(
+                str(item) for item in (payload.get("environment_reads") or [])
+            )
         ),
     )
 
@@ -507,17 +559,31 @@ def _analyze_shell_command(
     command: str,
     selected: ShellDialect,
     environment: Mapping[str, str] | None,
+    depth: int = 0,
 ) -> ShellAnalysis:
     from mewcode.permissions.dangerous import is_safe_argv
     from mewcode.permissions.resources import (
         AccessKind,
         ResourceAccess,
         analyze_command_resources,
+        analyze_inline_shell_command,
     )
 
     source = command.strip()
     if not source:
-        return ShellAnalysis(ShellRisk.UNKNOWN, ("Parse failed: empty command",), None)
+        return ShellAnalysis(
+            ShellRisk.UNKNOWN,
+            ("Parse failed: empty command",),
+            None,
+            resources_complete=False,
+        )
+    if len(source.encode("utf-8", errors="replace")) > _MAX_SHELL_SOURCE_BYTES:
+        return ShellAnalysis(
+            ShellRisk.UNKNOWN,
+            ("Parse failed: command exceeds analysis size limit",),
+            None,
+            resources_complete=False,
+        )
     try:
         ast = (
             _parse_bash(source, environment)
@@ -525,7 +591,12 @@ def _analyze_shell_command(
             else _parse_powershell(source, environment)
         )
     except Exception as exc:
-        return ShellAnalysis(ShellRisk.UNKNOWN, (f"Parse failed: {exc}",), None)
+        return ShellAnalysis(
+            ShellRisk.UNKNOWN,
+            (f"Parse failed: {exc}",),
+            None,
+            resources_complete=False,
+        )
 
     reasons: list[str] = []
     resources_complete = True
@@ -552,6 +623,38 @@ def _analyze_shell_command(
         resource_arguments = (
             node.resource_argv if node.resource_argv is not None else node.argv
         )
+        inline_shell = analyze_inline_shell_command(
+            list(resource_arguments),
+            powershell_literals=selected is ShellDialect.POWERSHELL,
+        )
+        if inline_shell is not None:
+            if node.dynamic and node.resource_argv is None:
+                resources_complete = False
+                reasons.append(
+                    "Inline Shell command string is not statically identifiable"
+                )
+            elif not inline_shell.complete or inline_shell.source is None:
+                resources_complete = False
+                reasons.append(
+                    inline_shell.reason or "Inline Shell command is incomplete"
+                )
+            elif depth >= _MAX_INLINE_SHELL_DEPTH:
+                resources_complete = False
+                reasons.append("Inline Shell recursion limit exceeded")
+            else:
+                nested = _analyze_shell_command(
+                    inline_shell.source,
+                    ShellDialect.BASH,
+                    environment,
+                    depth + 1,
+                )
+                accesses.extend(nested.accesses)
+                if not nested.resources_complete:
+                    resources_complete = False
+                if nested.risk is not ShellRisk.READ_ONLY:
+                    reasons.extend(
+                        f"Nested Shell: {reason}" for reason in nested.reasons
+                    )
         resource_analysis = analyze_command_resources(
             list(resource_arguments), selected
         )

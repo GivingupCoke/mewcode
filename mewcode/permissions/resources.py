@@ -1,4 +1,5 @@
 """将静态命令参数转换为可授权的资源访问。"""
+
 from __future__ import annotations
 
 import re
@@ -30,21 +31,30 @@ class CommandResourceAnalysis:
 
 
 @dataclass(frozen=True)
+class InlineShellCommandAnalysis:
+    source: str | None
+    complete: bool = True
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class _ScriptOperandAnalysis:
     paths: tuple[str, ...] = ()
     complete: bool = True
     reason: str = ""
 
 
-_SENSITIVE_ENV_EXACT = frozenset({
-    "AWS_SESSION_TOKEN",
-    "DATABASE_URL",
-    "GITHUB_TOKEN",
-    "NPM_TOKEN",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "SSH_AUTH_SOCK",
-})
+_SENSITIVE_ENV_EXACT = frozenset(
+    {
+        "AWS_SESSION_TOKEN",
+        "DATABASE_URL",
+        "GITHUB_TOKEN",
+        "NPM_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "SSH_AUTH_SOCK",
+    }
+)
 _SENSITIVE_ENV_MARKERS = (
     "API_KEY",
     "ACCESS_KEY",
@@ -117,7 +127,9 @@ def _shell_script_operands(args: list[str]) -> _ScriptOperandAnalysis:
         raw = args[index]
         option = raw.strip("'\"")
         if option == "--":
-            return _ScriptOperandAnalysis(tuple(startup_files + args[index + 1:index + 2]))
+            return _ScriptOperandAnalysis(
+                tuple(startup_files + args[index + 1 : index + 2])
+            )
         if option in {"-c", "-s"} or (
             option.startswith("-")
             and not option.startswith("--")
@@ -150,11 +162,80 @@ def _shell_script_operands(args: list[str]) -> _ScriptOperandAnalysis:
     return _ScriptOperandAnalysis(tuple(startup_files))
 
 
+def analyze_inline_shell_command(
+    argv: list[str], *, powershell_literals: bool = False
+) -> InlineShellCommandAnalysis | None:
+    """提取 POSIX Shell 的 -c 命令字符串；非内联 Shell 调用返回 None。"""
+    if not argv or _program_basename(argv[0]) not in {
+        "bash",
+        "sh",
+        "dash",
+        "ksh",
+        "zsh",
+    }:
+        return None
+
+    args = argv[1:]
+    index = 0
+    while index < len(args):
+        option = args[index].strip("'\"")
+        if option == "--":
+            return None
+        if option in {"-O", "-o", "--init-file", "--rcfile"}:
+            if index + 1 >= len(args):
+                return InlineShellCommandAnalysis(
+                    None, False, "Shell 解释器选项参数不完整"
+                )
+            index += 2
+            continue
+        has_command_string = option == "-c" or (
+            option.startswith("-") and not option.startswith("--") and "c" in option[1:]
+        )
+        if has_command_string:
+            if index + 1 >= len(args):
+                return InlineShellCommandAnalysis(
+                    None, False, "Shell -c 命令字符串缺失"
+                )
+            source = args[index + 1]
+            if powershell_literals:
+                source = _literal_powershell(source)
+                if source is None:
+                    return InlineShellCommandAnalysis(
+                        None, False, "PowerShell 中的 Shell -c 参数不是静态字面量"
+                    )
+            return InlineShellCommandAnalysis(source)
+        if option.startswith("-"):
+            index += 1
+            continue
+        return None
+    return None
+
+
 _PYTHON_PROGRAM = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
-_PYTHON_FLAGS = frozenset({
-    "-b", "-B", "-d", "-E", "-h", "--help", "-i", "-I", "-O", "-OO",
-    "-P", "-q", "-R", "-s", "-S", "-u", "-v", "-V", "--version", "-x",
-})
+_PYTHON_FLAGS = frozenset(
+    {
+        "-b",
+        "-B",
+        "-d",
+        "-E",
+        "-h",
+        "--help",
+        "-i",
+        "-I",
+        "-O",
+        "-OO",
+        "-P",
+        "-q",
+        "-R",
+        "-s",
+        "-S",
+        "-u",
+        "-v",
+        "-V",
+        "--version",
+        "-x",
+    }
+)
 
 
 def _python_script_operands(program: str, args: list[str]) -> _ScriptOperandAnalysis:
@@ -163,7 +244,7 @@ def _python_script_operands(program: str, args: list[str]) -> _ScriptOperandAnal
         raw = args[index]
         option = raw.strip("'\"")
         if option == "--":
-            return _ScriptOperandAnalysis(tuple(args[index + 1:index + 2]))
+            return _ScriptOperandAnalysis(tuple(args[index + 1 : index + 2]))
         if option == "-" or option in {"-c", "-m"} or option.startswith(("-c", "-m")):
             return _ScriptOperandAnalysis()
         if option in {"-W", "-X", "--check-hash-based-pycs"}:
@@ -196,7 +277,7 @@ def _node_script_operands(args: list[str]) -> _ScriptOperandAnalysis:
         raw = args[index]
         option = raw.strip("'\"")
         if option == "--":
-            return _ScriptOperandAnalysis(tuple(args[index + 1:index + 2]))
+            return _ScriptOperandAnalysis(tuple(args[index + 1 : index + 2]))
         if option == "-" or option in {"-e", "--eval", "-p", "--print"}:
             return _ScriptOperandAnalysis()
         if option.startswith(("--eval=", "--print=")):
@@ -254,7 +335,9 @@ def _script_resource_analysis(
     return result
 
 
-def _bash_file_operands(argv: list[str], *, skip_value_options: set[str] | None = None) -> list[str] | None:
+def _bash_file_operands(
+    argv: list[str], *, skip_value_options: set[str] | None = None
+) -> list[str] | None:
     operands: list[str] = []
     skip_next = False
     options_done = False
@@ -284,10 +367,26 @@ def _grep_file_operands(argv: list[str]) -> list[str] | None:
     capture_next_file = False
     options_done = False
     value_options = {
-        "-A", "-B", "-C", "--after-context", "--before-context",
-        "--context", "-m", "--max-count", "-f", "--file",
-        "--exclude", "--exclude-from", "--exclude-dir", "--include",
-        "--label", "--binary-files", "-D", "--devices", "-d", "--directories",
+        "-A",
+        "-B",
+        "-C",
+        "--after-context",
+        "--before-context",
+        "--context",
+        "-m",
+        "--max-count",
+        "-f",
+        "--file",
+        "--exclude",
+        "--exclude-from",
+        "--exclude-dir",
+        "--include",
+        "--label",
+        "--binary-files",
+        "-D",
+        "--devices",
+        "-d",
+        "--directories",
     }
     for arg in argv[1:]:
         if skip_next:
@@ -346,10 +445,12 @@ def _analyze_bash(argv: list[str]) -> CommandResourceAnalysis:
 
     if program == "printenv":
         if len(argv) < 2 or any(arg.startswith("-") for arg in argv[1:]):
-            return CommandResourceAnalysis(complete=False, reason="动态或批量环境变量读取")
-        return CommandResourceAnalysis(tuple(
-            _access(AccessKind.ENV_READ, name, argv) for name in argv[1:]
-        ))
+            return CommandResourceAnalysis(
+                complete=False, reason="动态或批量环境变量读取"
+            )
+        return CommandResourceAnalysis(
+            tuple(_access(AccessKind.ENV_READ, name, argv) for name in argv[1:])
+        )
 
     if program in {"cat", "file", "stat", "readlink", "realpath", "du"}:
         paths = _bash_file_operands(argv)
@@ -359,7 +460,9 @@ def _analyze_bash(argv: list[str]) -> CommandResourceAnalysis:
             if program == "du":
                 paths = ["."]
             else:
-                return CommandResourceAnalysis(complete=False, reason=f"{program} 的输入路径不明确")
+                return CommandResourceAnalysis(
+                    complete=False, reason=f"{program} 的输入路径不明确"
+                )
         return _bash_file_result(paths, argv)
 
     if program in {"head", "tail"}:
@@ -368,22 +471,35 @@ def _analyze_bash(argv: list[str]) -> CommandResourceAnalysis:
             skip_value_options={"-n", "--lines", "-c", "--bytes"},
         )
         if paths is None:
-            return CommandResourceAnalysis(complete=False, reason=f"{program} 参数不完整")
+            return CommandResourceAnalysis(
+                complete=False, reason=f"{program} 参数不完整"
+            )
         return _bash_file_result(paths, argv)
 
     if program == "wc":
         if any(arg.startswith("--files0-from") for arg in argv[1:]):
-            return CommandResourceAnalysis(complete=False, reason="wc 文件列表来源不明确")
+            return CommandResourceAnalysis(
+                complete=False, reason="wc 文件列表来源不明确"
+            )
         paths = _bash_file_operands(argv)
         return _bash_file_result(paths or [], argv)
 
     if program in {"ls", "dir"}:
         paths = _bash_file_operands(
             argv,
-            skip_value_options={"--block-size", "--color", "--format", "--sort", "--time", "--time-style"},
+            skip_value_options={
+                "--block-size",
+                "--color",
+                "--format",
+                "--sort",
+                "--time",
+                "--time-style",
+            },
         )
         if paths is None:
-            return CommandResourceAnalysis(complete=False, reason=f"{program} 参数不完整")
+            return CommandResourceAnalysis(
+                complete=False, reason=f"{program} 参数不完整"
+            )
         targets = paths or ["."]
         return _bash_file_result(targets, argv)
 
@@ -416,8 +532,17 @@ def _analyze_powershell(argv: list[str]) -> CommandResourceAnalysis:
     program = aliases.get(program, program)
 
     external_file_commands = {
-        "file", "stat", "readlink", "realpath", "du", "head", "tail", "wc",
-        "grep", "egrep", "fgrep",
+        "file",
+        "stat",
+        "readlink",
+        "realpath",
+        "du",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "egrep",
+        "fgrep",
     }
     if program in external_file_commands:
         normalized = [program]
@@ -434,7 +559,11 @@ def _analyze_powershell(argv: list[str]) -> CommandResourceAnalysis:
         return _analyze_bash(normalized)
 
     file_commands = {
-        "get-content", "get-item", "get-childitem", "resolve-path", "test-path"
+        "get-content",
+        "get-item",
+        "get-childitem",
+        "resolve-path",
+        "test-path",
     }
     if program not in file_commands and program != "select-string":
         return CommandResourceAnalysis()
@@ -452,7 +581,9 @@ def _analyze_powershell(argv: list[str]) -> CommandResourceAnalysis:
         if skip_next:
             literal = _literal_powershell(arg)
             if literal is None:
-                return CommandResourceAnalysis(complete=False, reason="PowerShell 路径不是静态字面量")
+                return CommandResourceAnalysis(
+                    complete=False, reason="PowerShell 路径不是静态字面量"
+                )
             values.append(literal)
             skip_next = False
             continue
@@ -465,17 +596,23 @@ def _analyze_powershell(argv: list[str]) -> CommandResourceAnalysis:
             continue  # pipeline form's first operand is the search pattern
         literal = _literal_powershell(arg)
         if literal is None:
-            return CommandResourceAnalysis(complete=False, reason="PowerShell 路径不是静态字面量")
+            return CommandResourceAnalysis(
+                complete=False, reason="PowerShell 路径不是静态字面量"
+            )
         values.append(literal)
     if skip_next:
-        return CommandResourceAnalysis(complete=False, reason="PowerShell 路径参数不完整")
+        return CommandResourceAnalysis(
+            complete=False, reason="PowerShell 路径参数不完整"
+        )
 
     if not values and program in {"get-childitem", "get-item"}:
         values = ["."]
     if not values and program == "get-content":
         return CommandResourceAnalysis()
     if not values:
-        return CommandResourceAnalysis(complete=False, reason=f"{program} 的输入路径不明确")
+        return CommandResourceAnalysis(
+            complete=False, reason=f"{program} 的输入路径不明确"
+        )
 
     accesses: list[ResourceAccess] = []
     for value in values:
@@ -483,10 +620,14 @@ def _analyze_powershell(argv: list[str]) -> CommandResourceAnalysis:
         if lower.startswith("env:"):
             name = value[4:].lstrip("\\/")
             if not name or any(char in name for char in "*?[]"):
-                return CommandResourceAnalysis(complete=False, reason="批量环境变量读取")
+                return CommandResourceAnalysis(
+                    complete=False, reason="批量环境变量读取"
+                )
             accesses.append(_access(AccessKind.ENV_READ, name, argv))
         elif ":" in value and not (len(value) >= 2 and value[1] == ":"):
-            return CommandResourceAnalysis(complete=False, reason="不支持的 PowerShell Provider")
+            return CommandResourceAnalysis(
+                complete=False, reason="不支持的 PowerShell Provider"
+            )
         else:
             accesses.append(_access(AccessKind.FILE_READ, value, argv))
     return CommandResourceAnalysis(tuple(accesses))
