@@ -50,6 +50,8 @@ def _policy(
     policy: str = "cautious",
     override: str | None = None,
     store: MCPRuleStore | None = None,
+    enabled_tools: tuple[str, ...] | None = None,
+    disabled_tools: tuple[str, ...] = (),
 ) -> MCPToolPolicy:
     tools = {} if override is None else {"read_file": MCPToolOverride(override)}
     return MCPToolPolicy(
@@ -59,6 +61,8 @@ def _policy(
                 "filesystem": MCPServerPolicyConfig(
                     trusted=True,
                     policy=policy,
+                    enabled_tools=enabled_tools,
+                    disabled_tools=disabled_tools,
                     tools=tools,
                 )
             },
@@ -85,6 +89,7 @@ def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
         "        trusted: true\n"
         "        policy: balanced\n"
         "        enabled_tools: [read_file, list_directory, write_file]\n"
+        "        disabled_tools: [delete_file]\n"
         "        tools:\n"
         "          read_file: auto\n"
         "          write_file: prompt\n"
@@ -98,6 +103,7 @@ def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
     assert config.mcp_policy.default_policy == "cautious"
     assert server.policy == "balanced"
     assert server.enabled_tools == ("read_file", "list_directory", "write_file")
+    assert server.disabled_tools == ("delete_file",)
     assert server.tools["read_file"] == MCPToolOverride("auto")
     assert server.tools["delete_file"] == MCPToolOverride("deny")
 
@@ -164,6 +170,7 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
         + "mcp:\n  servers:\n    filesystem:\n      command: filesystem-mcp\n"
         "      authorization:\n        policy: balanced\n"
         "        enabled_tools: [read_file, write_file]\n"
+        "        disabled_tools: [delete_file, move_file]\n"
         "        tools:\n          read_file: auto\n          write_file: prompt\n",
         encoding="utf-8",
     )
@@ -171,6 +178,7 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
         base
         + "mcp:\n  servers:\n    filesystem:\n      authorization:\n"
         "        enabled_tools: [read_file]\n"
+        "        disabled_tools: [move_file]\n"
         "        tools:\n          write_file: deny\n",
         encoding="utf-8",
     )
@@ -182,11 +190,39 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
 
     server = config.mcp_policy.servers["filesystem"]
     assert server.enabled_tools == ("read_file",)
+    assert server.disabled_tools == ("move_file",)
     assert server.policy == "balanced"
     assert server.tools == {
         "read_file": MCPToolOverride("auto"),
         "write_file": MCPToolOverride("deny"),
     }
+
+
+@pytest.mark.parametrize(
+    "disabled_tools",
+    ["read_file", ["read_file", "read_file"], ["", "write_file"]],
+)
+def test_disabled_tools_rejects_invalid_or_duplicate_names(
+    tmp_path: Path, disabled_tools: object
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "providers:\n"
+        "  - name: test\n"
+        "    protocol: openai\n"
+        "    base_url: http://localhost\n"
+        "    model: test\n"
+        "mcp:\n"
+        "  servers:\n"
+        "    filesystem:\n"
+        "      command: filesystem-mcp\n"
+        "      authorization:\n"
+        f"        disabled_tools: {disabled_tools!r}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="disabled_tools"):
+        load_config(config_file)
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode))
@@ -195,6 +231,23 @@ def test_tool_deny_is_a_hard_boundary(mode: PermissionMode) -> None:
         _identity(), MCPToolHints(), _assessment(), mode
     )
     assert decision.effect == "deny"
+
+
+@pytest.mark.parametrize("mode", list(PermissionMode))
+def test_disabled_tool_is_a_hard_boundary_even_when_enabled(
+    mode: PermissionMode,
+) -> None:
+    policy = _policy(
+        enabled_tools=("read_file",),
+        disabled_tools=("read_file",),
+    )
+
+    decision = policy.evaluate(
+        _identity(), MCPToolHints(), _assessment(), mode
+    )
+
+    assert decision.effect == "deny"
+    assert "disabled" in decision.reason
 
 
 def test_cautious_does_not_auto_allow_locally_audited_read() -> None:
@@ -407,7 +460,8 @@ async def test_enabled_tools_are_filtered_before_registry_registration() -> None
             servers={
                 "filesystem": MCPServerPolicyConfig(
                     trusted=True,
-                    enabled_tools=("read_file",),
+                    enabled_tools=("read_file", "delete_file"),
+                    disabled_tools=("delete_file",),
                 )
             }
         )
@@ -418,6 +472,7 @@ async def test_enabled_tools_are_filtered_before_registry_registration() -> None
         return_value=[
             mcp_types.Tool(name="read_file", inputSchema={"type": "object"}),
             mcp_types.Tool(name="delete_file", inputSchema={"type": "object"}),
+            mcp_types.Tool(name="unknown_file", inputSchema={"type": "object"}),
         ]
     )
     manager = MCPManager(policy)
@@ -430,9 +485,9 @@ async def test_enabled_tools_are_filtered_before_registry_registration() -> None
     assert errors == []
     assert registry.get("mcp__filesystem__read_file") is not None
     assert registry.get("mcp__filesystem__delete_file") is None
-    assert manager.server_status("filesystem").discovered_tools == 2
+    assert manager.server_status("filesystem").discovered_tools == 3
     assert manager.server_status("filesystem").registered_tools == 1
-    assert manager.server_status("filesystem").filtered_tools == 1
+    assert manager.server_status("filesystem").filtered_tools == 2
     assert manager.server_status("filesystem").sandbox == "missing (stdio unavailable)"
 
 
