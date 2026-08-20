@@ -195,43 +195,59 @@ def validate_mcp_servers(raw_mcp: list | dict | None) -> list[dict]:
     return servers
 
 
-_MCP_APPROVALS = {
-    "auto",
-    "prompt",
-    "writes",
-    "allow",
-    "approve",
-    "deny",
-    "forbidden",
-}
-_MCP_EFFECTS = {"read", "write", "destructive", "unknown"}
+_MCP_APPROVALS = {"auto", "prompt", "deny"}
+_MCP_POLICIES = {"cautious", "balanced", "service_hints"}
+_MCP_MIGRATION_EXAMPLE = (
+    "\nMigration example:\n"
+    "mcp:\n"
+    "  default_policy: cautious\n"
+    "  servers:\n"
+    "    filesystem:\n"
+    "      command: npx\n"
+    "      args: [-y, '@modelcontextprotocol/server-filesystem@2026.7.10', .]\n"
+    "      authorization:\n"
+    "        policy: balanced\n"
+    "        tools:\n"
+    "          read_file: auto\n"
+    "          write_file: prompt\n"
+    "          delete_file: deny"
+)
 
 
 def _validate_mcp_approval(value: object, field: str) -> str:
     if not isinstance(value, str) or value not in _MCP_APPROVALS:
         raise ConfigError(
-            f"'{field}' must be one of: {', '.join(sorted(_MCP_APPROVALS))}"
+            f"'{field}' must be one of: auto | prompt | deny"
+            + _MCP_MIGRATION_EXAMPLE
         )
-    return "allow" if value == "approve" else value
+    return value
+
+
+def _validate_mcp_service_policy(value: object, field: str) -> str:
+    if not isinstance(value, str) or value not in _MCP_POLICIES:
+        raise ConfigError(
+            f"'{field}' must be one of: cautious, balanced, service_hints"
+        )
+    return value
 
 
 def validate_mcp_policy(raw_policy: object) -> dict:
     if raw_policy is None:
         return {
-            "default_approval": "prompt",
-            "default_approval_explicit": False,
+            "default_policy": "cautious",
+            "default_policy_explicit": False,
             "servers": {},
         }
     if not isinstance(raw_policy, dict):
-        raise ConfigError("'mcp_policy' must be a mapping")
-    unknown_policy_fields = set(raw_policy) - {"default_approval", "servers"}
+        raise ConfigError("MCP authorization must be a mapping")
+    unknown_policy_fields = set(raw_policy) - {"default_policy", "servers"}
     if unknown_policy_fields:
         name = sorted(unknown_policy_fields)[0]
         raise ConfigError(f"MCP policy has unknown field '{name}'")
 
-    default_approval = _validate_mcp_approval(
-        raw_policy.get("default_approval", "prompt"),
-        "mcp_policy.default_approval",
+    default_policy = _validate_mcp_service_policy(
+        raw_policy.get("default_policy", "cautious"),
+        "mcp.default_policy",
     )
     raw_servers = raw_policy.get("servers", {})
     if not isinstance(raw_servers, dict):
@@ -245,60 +261,66 @@ def validate_mcp_policy(raw_policy: object) -> dict:
             raise ConfigError(f"MCP policy server '{server_name}' must be a mapping")
         unknown_server_fields = set(raw_server) - {
             "trusted",
-            "default_approval",
+            "policy",
+            "enabled_tools",
             "tools",
         }
         if unknown_server_fields:
             name = sorted(unknown_server_fields)[0]
             raise ConfigError(
                 f"MCP policy server '{server_name}' has unknown field '{name}'"
+                + _MCP_MIGRATION_EXAMPLE
             )
         trusted = raw_server.get("trusted")
         if trusted is not None and not isinstance(trusted, bool):
             raise ConfigError(f"MCP policy server '{server_name}'.trusted must be boolean")
-        server_approval = _validate_mcp_approval(
-            raw_server.get("default_approval", default_approval),
-            f"mcp_policy.servers.{server_name}.default_approval",
+        server_policy = _validate_mcp_service_policy(
+            raw_server.get("policy", default_policy),
+            f"mcp.servers.{server_name}.authorization.policy",
         )
+        raw_enabled = raw_server.get("enabled_tools")
+        if raw_enabled is not None and (
+            not isinstance(raw_enabled, list)
+            or not all(isinstance(name, str) and name for name in raw_enabled)
+        ):
+            raise ConfigError(
+                f"MCP policy server '{server_name}'.enabled_tools must be a list "
+                "of non-empty tool names"
+            )
+        if isinstance(raw_enabled, list) and len(set(raw_enabled)) != len(raw_enabled):
+            raise ConfigError(
+                f"MCP policy server '{server_name}'.enabled_tools must not contain duplicates"
+            )
         raw_tools = raw_server.get("tools", {})
         if not isinstance(raw_tools, dict):
             raise ConfigError(f"MCP policy server '{server_name}'.tools must be a mapping")
-        tools: dict[str, dict[str, str]] = {}
+        tools: dict[str, str] = {}
         for tool_name, raw_tool in raw_tools.items():
             if not isinstance(tool_name, str) or not tool_name:
                 raise ConfigError("MCP policy tool names must be non-empty strings")
-            if not isinstance(raw_tool, dict):
+            if not isinstance(raw_tool, str):
                 raise ConfigError(
-                    f"MCP policy tool '{server_name}.{tool_name}' must be a mapping"
-                )
-            unknown_tool_fields = set(raw_tool) - {"effect", "approval"}
-            if unknown_tool_fields:
-                name = sorted(unknown_tool_fields)[0]
-                raise ConfigError(
-                    f"MCP policy tool '{server_name}.{tool_name}' "
-                    f"has unknown field '{name}'"
-                )
-            effect = raw_tool.get("effect", "unknown")
-            if not isinstance(effect, str) or effect not in _MCP_EFFECTS:
-                raise ConfigError(
-                    f"MCP policy tool '{server_name}.{tool_name}'.effect must be one of: "
-                    f"{', '.join(sorted(_MCP_EFFECTS))}"
+                    f"MCP policy tool '{server_name}.{tool_name}' must be one of: "
+                    "auto | prompt | deny; effect is now classified internally"
+                    + _MCP_MIGRATION_EXAMPLE
                 )
             approval = _validate_mcp_approval(
-                raw_tool.get("approval", "auto"),
-                f"mcp_policy.servers.{server_name}.tools.{tool_name}.approval",
+                raw_tool,
+                f"mcp.servers.{server_name}.authorization.tools.{tool_name}",
             )
-            tools[tool_name] = {"effect": effect, "approval": approval}
+            tools[tool_name] = approval
         servers[server_name] = {
             "trusted": trusted,
             "trusted_explicit": "trusted" in raw_server,
-            "default_approval": server_approval,
-            "default_approval_explicit": "default_approval" in raw_server,
+            "policy": server_policy,
+            "policy_explicit": "policy" in raw_server,
+            "enabled_tools": raw_enabled,
+            "enabled_tools_explicit": "enabled_tools" in raw_server,
             "tools": tools,
         }
     return {
-        "default_approval": default_approval,
-        "default_approval_explicit": "default_approval" in raw_policy,
+        "default_policy": default_policy,
+        "default_policy_explicit": "default_policy" in raw_policy,
         "servers": servers,
     }
 
@@ -307,9 +329,14 @@ def validate_unified_mcp(raw_mcp: object) -> dict:
     """Split the unified user-facing MCP block into runtime connection and policy data."""
     if not isinstance(raw_mcp, dict):
         raise ConfigError("'mcp' must be a mapping")
-    unknown_mcp_fields = set(raw_mcp) - {"default_approval", "servers"}
+    unknown_mcp_fields = set(raw_mcp) - {"default_policy", "servers"}
     if unknown_mcp_fields:
         name = sorted(unknown_mcp_fields)[0]
+        if name == "default_approval":
+            raise ConfigError(
+                "MCP 'default_approval' was removed; use 'default_policy: cautious'"
+                + _MCP_MIGRATION_EXAMPLE
+            )
         raise ConfigError(f"MCP config has unknown field '{name}'")
 
     raw_servers = raw_mcp.get("servers", {})
@@ -356,13 +383,13 @@ def validate_unified_mcp(raw_mcp: object) -> dict:
             )
 
     raw_policy: dict[str, object] = {"servers": policy_servers}
-    if "default_approval" in raw_mcp:
-        raw_policy["default_approval"] = raw_mcp["default_approval"]
+    if "default_policy" in raw_mcp:
+        raw_policy["default_policy"] = raw_mcp["default_policy"]
     policy = validate_mcp_policy(raw_policy)
     return {
         "servers": connections,
         "policy": policy,
-        "policy_explicit": "default_approval" in raw_mcp or bool(policy_servers),
+        "policy_explicit": "default_policy" in raw_mcp or bool(policy_servers),
         "declared_servers": declared_servers,
     }
 
@@ -435,10 +462,12 @@ def validate_config_structure(raw: object) -> dict:
     if not isinstance(raw, dict) or "providers" not in raw:
         raise ConfigError("Config must contain a 'providers' list")
 
-    if "mcp" in raw and ({"mcp_servers", "mcp_policy"} & set(raw)):
+    removed_mcp_sections = {"mcp_servers", "mcp_policy"} & set(raw)
+    if removed_mcp_sections:
         raise ConfigError(
-            "'mcp' cannot be combined with legacy 'mcp_servers' or 'mcp_policy' "
-            "in the same file"
+            "Legacy 'mcp_servers' and 'mcp_policy' were removed; migrate to "
+            "'mcp.servers.<name>' with 'authorization.policy'"
+            + _MCP_MIGRATION_EXAMPLE
         )
 
     if "mcp" in raw:
@@ -448,9 +477,9 @@ def validate_config_structure(raw: object) -> dict:
         mcp_policy_explicit = unified_mcp["policy_explicit"]
         mcp_declared_servers = unified_mcp["declared_servers"]
     else:
-        mcp_servers = validate_mcp_servers(raw.get("mcp_servers"))
-        mcp_policy = validate_mcp_policy(raw.get("mcp_policy"))
-        mcp_policy_explicit = "mcp_policy" in raw
+        mcp_servers = []
+        mcp_policy = validate_mcp_policy(None)
+        mcp_policy_explicit = False
         mcp_declared_servers = []
 
     return {

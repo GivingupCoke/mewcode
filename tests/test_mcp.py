@@ -108,12 +108,13 @@ class TestLoadConfigMCP:
                 protocol: openai
                 base_url: http://localhost
                 model: gpt-4o
-            mcp_servers:
-              github:
-                command: npx
-                args: ["-y", "@modelcontextprotocol/server-github"]
-                env:
-                  GITHUB_TOKEN: "${GITHUB_TOKEN}"
+            mcp:
+              servers:
+                github:
+                  command: npx
+                  args: ["-y", "@modelcontextprotocol/server-github"]
+                  env:
+                    GITHUB_TOKEN: "${GITHUB_TOKEN}"
         """)
         config = load_config(path)
         assert len(config.mcp_servers) == 1
@@ -130,11 +131,12 @@ class TestLoadConfigMCP:
                 protocol: openai
                 base_url: http://localhost
                 model: gpt-4o
-            mcp_servers:
-              remote:
-                url: "https://api.example.com/mcp"
-                headers:
-                  Authorization: "Bearer ${TOKEN}"
+            mcp:
+              servers:
+                remote:
+                  url: "https://api.example.com/mcp"
+                  headers:
+                    Authorization: "Bearer ${TOKEN}"
         """)
         config = load_config(path)
         srv = config.mcp_servers[0]
@@ -149,10 +151,11 @@ class TestLoadConfigMCP:
                 protocol: openai
                 base_url: http://localhost
                 model: gpt-4o
-            mcp_servers:
-              bad:
-                command: npx
-                url: "https://example.com"
+            mcp:
+              servers:
+                bad:
+                  command: npx
+                  url: "https://example.com"
         """)
         with pytest.raises(ConfigError, match="cannot have both"):
             load_config(path)
@@ -164,10 +167,11 @@ class TestLoadConfigMCP:
                 protocol: openai
                 base_url: http://localhost
                 model: gpt-4o
-            mcp_servers:
-              bad:
-                env:
-                  FOO: bar
+            mcp:
+              servers:
+                bad:
+                  env:
+                    FOO: bar
         """)
         with pytest.raises(ConfigError, match="must have either"):
             load_config(path)

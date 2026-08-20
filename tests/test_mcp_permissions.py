@@ -16,10 +16,11 @@ from mewcode.permissions.mcp_policy import (
     MCPPolicyConfig,
     MCPRuleStore,
     MCPServerPolicyConfig,
+    MCPToolAssessment,
     MCPToolHints,
     MCPToolIdentity,
+    MCPToolOverride,
     MCPToolPolicy,
-    MCPToolPolicyConfig,
 )
 
 
@@ -28,29 +29,26 @@ def _identity() -> MCPToolIdentity:
         server="github",
         tool="create_issue",
         server_fingerprint="sha256:test-server",
+        tool_definition_fingerprint="sha256:test-definition",
     )
 
 
 def _policy(
     *,
     trusted: bool = True,
-    server_approval: str = "prompt",
-    tool_effect: str | None = None,
+    service_policy: str = "cautious",
     tool_approval: str | None = None,
     store: MCPRuleStore | None = None,
 ) -> MCPToolPolicy:
     tools = {}
-    if tool_effect is not None or tool_approval is not None:
-        tools["create_issue"] = MCPToolPolicyConfig(
-            effect=tool_effect or "unknown",
-            approval=tool_approval or "auto",
-        )
+    if tool_approval is not None:
+        tools["create_issue"] = MCPToolOverride(tool_approval)
     config = MCPPolicyConfig(
-        default_approval="prompt",
+        default_policy="cautious",
         servers={
             "github": MCPServerPolicyConfig(
                 trusted=trusted,
-                default_approval=server_approval,
+                policy=service_policy,
                 tools=tools,
             )
         },
@@ -72,21 +70,25 @@ def _policy(
 def test_unknown_mcp_tool_uses_mcp_mode_policy(
     mode: PermissionMode, expected: str
 ) -> None:
-    decision = _policy().evaluate(_identity(), MCPToolHints(), mode)
+    decision = _policy().evaluate(
+        _identity(), MCPToolHints(), MCPToolAssessment(), mode
+    )
     assert decision.effect == expected
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode))
-def test_forbidden_mcp_tool_is_a_hard_boundary(mode: PermissionMode) -> None:
-    decision = _policy(tool_approval="forbidden").evaluate(
-        _identity(), MCPToolHints(), mode
+def test_denied_mcp_tool_is_a_hard_boundary(mode: PermissionMode) -> None:
+    decision = _policy(tool_approval="deny").evaluate(
+        _identity(), MCPToolHints(), MCPToolAssessment(), mode
     )
     assert decision.effect == "deny"
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode))
 def test_untrusted_mcp_server_is_always_denied(mode: PermissionMode) -> None:
-    decision = _policy(trusted=False).evaluate(_identity(), MCPToolHints(), mode)
+    decision = _policy(trusted=False).evaluate(
+        _identity(), MCPToolHints(), MCPToolAssessment(), mode
+    )
     assert decision.effect == "deny"
 
 
@@ -97,15 +99,15 @@ def test_untrusted_mcp_server_is_always_denied(mode: PermissionMode) -> None:
         (PermissionMode.ACCEPT_EDITS, "allow"),
         (PermissionMode.CUSTOM, "allow"),
         (PermissionMode.DONT_ASK, "allow"),
-        (PermissionMode.PLAN, "allow"),
+        (PermissionMode.PLAN, "deny"),
         (PermissionMode.BYPASS, "allow"),
     ],
 )
-def test_explicit_read_policy_can_run_without_prompt(
+def test_explicit_auto_policy_can_run_without_prompt(
     mode: PermissionMode, expected: str
 ) -> None:
-    decision = _policy(tool_effect="read", tool_approval="allow").evaluate(
-        _identity(), MCPToolHints(), mode
+    decision = _policy(tool_approval="auto").evaluate(
+        _identity(), MCPToolHints(), MCPToolAssessment(), mode
     )
     assert decision.effect == expected
 
@@ -116,7 +118,7 @@ def test_explicit_read_policy_can_run_without_prompt(
         (PermissionMode.DEFAULT, "allow"),
         (PermissionMode.ACCEPT_EDITS, "allow"),
         (PermissionMode.CUSTOM, "ask"),
-        (PermissionMode.DONT_ASK, "deny"),
+        (PermissionMode.DONT_ASK, "allow"),
         (PermissionMode.PLAN, "deny"),
         (PermissionMode.BYPASS, "allow"),
     ],
@@ -124,16 +126,16 @@ def test_explicit_read_policy_can_run_without_prompt(
 def test_read_only_hint_is_not_a_proof_in_non_prompt_modes(
     mode: PermissionMode, expected: str
 ) -> None:
-    decision = _policy(server_approval="writes").evaluate(
-        _identity(), MCPToolHints(read_only=True), mode
+    decision = _policy(service_policy="service_hints").evaluate(
+        _identity(), MCPToolHints(read_only=True), MCPToolAssessment(), mode
     )
     assert decision.effect == expected
 
 
 def test_tool_policy_overrides_server_default() -> None:
-    decision = _policy(
-        server_approval="prompt", tool_effect="read", tool_approval="allow"
-    ).evaluate(_identity(), MCPToolHints(), PermissionMode.DEFAULT)
+    decision = _policy(tool_approval="auto").evaluate(
+        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DEFAULT
+    )
     assert decision.effect == "allow"
 
 
@@ -142,12 +144,12 @@ def test_session_allow_is_not_persistent(tmp_path: Path) -> None:
     first = _policy(store=store)
     first.allow_for_session(_identity())
     assert first.evaluate(
-        _identity(), MCPToolHints(), PermissionMode.DONT_ASK
+        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
     ).effect == "allow"
 
     second = _policy(store=MCPRuleStore(tmp_path / "mcp-rules.yaml"))
     assert second.evaluate(
-        _identity(), MCPToolHints(), PermissionMode.DONT_ASK
+        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
     ).effect == "deny"
 
 
@@ -165,15 +167,16 @@ def test_persistent_allow_binds_server_fingerprint_without_arguments(
 
     reloaded = _policy(store=MCPRuleStore(path))
     assert reloaded.evaluate(
-        _identity(), MCPToolHints(), PermissionMode.DONT_ASK
+        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
     ).effect == "allow"
     changed_server = MCPToolIdentity(
         server="github",
         tool="create_issue",
         server_fingerprint="sha256:different-server",
+        tool_definition_fingerprint="sha256:test-definition",
     )
     assert reloaded.evaluate(
-        changed_server, MCPToolHints(), PermissionMode.DONT_ASK
+        changed_server, MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
     ).effect == "deny"
 
 
@@ -209,11 +212,8 @@ def test_load_config_parses_structured_mcp_policy(tmp_path: Path) -> None:
         "          approval: prompt\n",
         encoding="utf-8",
     )
-    config = load_config(config_file)
-    github = config.mcp_policy.servers["github"]
-    assert github.trusted is True
-    assert github.default_approval == "writes"
-    assert github.tools["create_issue"].effect == "write"
+    with pytest.raises(ConfigError, match="removed"):
+        load_config(config_file)
 
 
 def test_config_accepts_approve_as_allow_alias(tmp_path: Path) -> None:
@@ -233,8 +233,8 @@ def test_config_accepts_approve_as_allow_alias(tmp_path: Path) -> None:
         "          approval: approve\n",
         encoding="utf-8",
     )
-    config = load_config(config_file)
-    assert config.mcp_policy.servers["github"].tools["search_issues"].approval == "allow"
+    with pytest.raises(ConfigError, match="removed"):
+        load_config(config_file)
 
 
 def test_config_rejects_unknown_security_policy_fields(tmp_path: Path) -> None:
@@ -251,7 +251,7 @@ def test_config_rejects_unknown_security_policy_fields(tmp_path: Path) -> None:
         "      tursted: false\n",
         encoding="utf-8",
     )
-    with pytest.raises(ConfigError, match="unknown field.*tursted"):
+    with pytest.raises(ConfigError, match="removed"):
         load_config(config_file)
 
 
@@ -270,7 +270,7 @@ def test_unified_mcp_omitted_trusted_requires_first_connection_confirmation(
         "    github:\n"
         "      command: github-mcp\n"
         "      authorization:\n"
-        "        default_approval: prompt\n",
+        "        policy: cautious\n",
         encoding="utf-8",
     )
 
@@ -363,7 +363,9 @@ def test_unconfirmed_mcp_server_is_denied_in_every_permission_mode(
         server_trust_store=MCPServerTrustStore(tmp_path / "mcp-trust.yaml"),
     )
 
-    decision = policy.evaluate(_identity(), MCPToolHints(), mode)
+    decision = policy.evaluate(
+        _identity(), MCPToolHints(), MCPToolAssessment(), mode
+    )
 
     assert decision.effect == "deny"
     assert "not trusted" in decision.reason
@@ -752,30 +754,25 @@ def test_load_config_parses_unified_mcp_servers_and_authorization(
         "    base_url: http://localhost\n"
         "    model: test\n"
         "mcp:\n"
-        "  default_approval: prompt\n"
+        "  default_policy: cautious\n"
         "  servers:\n"
         "    filesystem:\n"
         "      command: npx\n"
         "      args: ['-y', '@modelcontextprotocol/server-filesystem', '.']\n"
         "      authorization:\n"
         "        trusted: true\n"
-        "        default_approval: writes\n"
+        "        policy: balanced\n"
+        "        enabled_tools: [read_file, write_file]\n"
         "        tools:\n"
-        "          read_file:\n"
-        "            effect: read\n"
-        "            approval: auto\n"
-        "          write_file:\n"
-        "            effect: write\n"
-        "            approval: prompt\n"
+        "          read_file: auto\n"
+        "          write_file: prompt\n"
         "    github:\n"
         "      url: https://example.com/mcp\n"
         "      headers:\n"
         "        Authorization: 'Bearer ${GITHUB_MCP_TOKEN}'\n"
         "      authorization:\n"
         "        tools:\n"
-        "          delete_repository:\n"
-        "            effect: destructive\n"
-        "            approval: forbidden\n",
+        "          delete_repository: deny\n",
         encoding="utf-8",
     )
 
@@ -785,16 +782,13 @@ def test_load_config_parses_unified_mcp_servers_and_authorization(
     assert config.mcp_servers[0].command == "npx"
     assert config.mcp_servers[1].url == "https://example.com/mcp"
     filesystem = config.mcp_policy.servers["filesystem"]
-    assert filesystem.default_approval == "writes"
-    assert filesystem.tools["read_file"] == MCPToolPolicyConfig(
-        effect="read", approval="auto"
-    )
-    assert filesystem.tools["write_file"] == MCPToolPolicyConfig(
-        effect="write", approval="prompt"
-    )
+    assert filesystem.policy == "balanced"
+    assert filesystem.enabled_tools == ("read_file", "write_file")
+    assert filesystem.tools["read_file"] == MCPToolOverride("auto")
+    assert filesystem.tools["write_file"] == MCPToolOverride("prompt")
     assert (
         config.mcp_policy.servers["github"].tools["delete_repository"].approval
-        == "forbidden"
+        == "deny"
     )
 
 
@@ -815,7 +809,7 @@ def test_unified_mcp_rejects_legacy_sections_in_the_same_file(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    with pytest.raises(ConfigError, match="cannot be combined"):
+    with pytest.raises(ConfigError, match="removed"):
         load_config(config_file)
 
 
@@ -833,7 +827,7 @@ def test_unified_mcp_requires_a_connection_after_all_layers(
         "  servers:\n"
         "    github:\n"
         "      authorization:\n"
-        "        default_approval: writes\n",
+        "        policy: balanced\n",
         encoding="utf-8",
     )
 
@@ -857,16 +851,14 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
         "    base_url: http://localhost\n"
         "    model: test\n"
         "mcp:\n"
-        "  default_approval: writes\n"
+        "  default_policy: balanced\n"
         "  servers:\n"
         "    github:\n"
         "      url: https://example.com/mcp\n"
         "      authorization:\n"
         "        trusted: true\n"
         "        tools:\n"
-        "          search_issues:\n"
-        "            effect: read\n"
-        "            approval: auto\n",
+        "          search_issues: auto\n",
         encoding="utf-8",
     )
     project_config.write_text(
@@ -880,9 +872,7 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
         "    github:\n"
         "      authorization:\n"
         "        tools:\n"
-        "          create_issue:\n"
-        "            effect: write\n"
-        "            approval: prompt\n",
+        "          create_issue: prompt\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
@@ -892,9 +882,9 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
     config = load_config(project_root=project, trust_store=trust_store)
 
     assert config.mcp_servers[0].url == "https://example.com/mcp"
-    assert config.mcp_policy.default_approval == "writes"
+    assert config.mcp_policy.default_policy == "balanced"
     github = config.mcp_policy.servers["github"]
-    assert github.default_approval == "writes"
+    assert github.policy == "balanced"
     assert set(github.tools) == {"search_issues", "create_issue"}
 
 
@@ -921,7 +911,7 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
         "    explicit:\n"
         "      command: explicit-mcp\n"
         "      authorization:\n"
-        "        default_approval: deny\n",
+        "        policy: service_hints\n",
         encoding="utf-8",
     )
     project_config.write_text(
@@ -931,7 +921,7 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
         "    base_url: http://localhost\n"
         "    model: test\n"
         "mcp:\n"
-        "  default_approval: writes\n",
+        "  default_policy: balanced\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
@@ -940,9 +930,9 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
 
     config = load_config(project_root=project, trust_store=trust_store)
 
-    assert config.mcp_policy.default_approval == "writes"
-    assert config.mcp_policy.servers["implicit"].default_approval == "writes"
-    assert config.mcp_policy.servers["explicit"].default_approval == "deny"
+    assert config.mcp_policy.default_policy == "balanced"
+    assert config.mcp_policy.servers["implicit"].policy == "balanced"
+    assert config.mcp_policy.servers["explicit"].policy == "service_hints"
 
 
 @pytest.mark.parametrize(
@@ -967,7 +957,7 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
             "mcp:\n  servers:\n    filesystem:\n      authorization: []\n",
             "filesystem.*authorization must be a mapping",
         ),
-        ("mcp:\n  default_approval: sometimes\n", "must be one of"),
+        ("mcp:\n  default_policy: sometimes\n", "must be one of"),
     ],
 )
 def test_unified_mcp_rejects_malformed_topology(
@@ -993,23 +983,23 @@ def test_unified_mcp_rejects_malformed_topology(
     [
         ("        unexpected: true\n", "unknown field 'unexpected'"),
         ("        trusted: nope\n", "trusted must be boolean"),
-        ("        default_approval: sometimes\n", "must be one of"),
+        ("        policy: sometimes\n", "must be one of"),
         ("        tools: []\n", "tools must be a mapping"),
         (
             "        tools:\n          search_issues: []\n",
-            "search_issues.*must be a mapping",
+            "search_issues.*auto \\| prompt \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            unexpected: true\n",
-            "search_issues.*unknown field 'unexpected'",
+            "search_issues.*auto \\| prompt \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            effect: maybe\n",
-            "effect must be one of",
+            "auto \\| prompt \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            approval: sometimes\n",
-            "must be one of",
+            "auto \\| prompt \\| deny",
         ),
     ],
 )
@@ -1074,7 +1064,7 @@ def test_unified_mcp_replaces_connection_but_preserves_authorization(
         "    filesystem:\n"
         "      command: filesystem-mcp\n"
         "      authorization:\n"
-        "        default_approval: writes\n",
+        "        policy: balanced\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
@@ -1088,7 +1078,7 @@ def test_unified_mcp_replaces_connection_but_preserves_authorization(
     assert servers["github"].url is None
     assert servers["github"].headers == {}
     assert config.mcp_policy.servers["github"].trusted is False
-    assert config.mcp_policy.servers["filesystem"].default_approval == "writes"
+    assert config.mcp_policy.servers["filesystem"].policy == "balanced"
 
 
 def test_mcp_wrapper_preserves_identity_hints_and_canonical_name() -> None:
@@ -1255,7 +1245,10 @@ async def test_agent_records_scoped_mcp_approval(
 
     assert saw_request is True
     assert policy.evaluate(
-        _identity(), MCPToolHints(), PermissionMode.DONT_ASK
+        wrapper.mcp_identity,
+        MCPToolHints(),
+        wrapper.mcp_assessment,
+        PermissionMode.DONT_ASK,
     ).effect == "allow"
     assert store_path.exists() is persistent
 

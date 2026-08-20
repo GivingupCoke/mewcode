@@ -27,6 +27,11 @@ _MCP_PERM_OPTIONS = [
     ("No", PermissionResponse.DENY),
 ]
 
+_ONCE_PERM_OPTIONS = [
+    ("Yes, once", PermissionResponse.ALLOW),
+    ("No", PermissionResponse.DENY),
+]
+
 
 class InlinePermissionWidget(Vertical, can_focus=True):
     """渲染在聊天区域内部的内联权限确认提示。
@@ -55,12 +60,18 @@ class InlinePermissionWidget(Vertical, can_focus=True):
         description: str,
         *,
         allow_session: bool = False,
+        allow_always: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(id="perm-inline", **kwargs)
         self._tool_name = tool_name
         self._description = description
-        self._options = _MCP_PERM_OPTIONS if allow_session else _PERM_OPTIONS
+        if allow_session:
+            self._options = _MCP_PERM_OPTIONS
+        elif not allow_always:
+            self._options = _ONCE_PERM_OPTIONS
+        else:
+            self._options = _PERM_OPTIONS
         self._cursor = 0
 
     def compose(self) -> ComposeResult:
@@ -72,7 +83,7 @@ class InlinePermissionWidget(Vertical, can_focus=True):
 
     def _build_content(self) -> str:
         lines = []
-        lines.append(f"\n  [bold yellow]{self._tool_name} command[/bold yellow]\n")
+        lines.append(f"\n  [bold yellow]{self._tool_name} operation[/bold yellow]\n")
         lines.append(f"    {self._description}\n")
         lines.append("  [dim]This command requires approval[/dim]\n")
         lines.append("  Do you want to proceed?\n")
@@ -130,11 +141,13 @@ class InlineMCPServerTrustWidget(Vertical, can_focus=True):
         *,
         server_name: str,
         connection: str,
+        sandbox: str = "not applicable (remote HTTP service)",
         **kwargs,
     ) -> None:
         super().__init__(id="mcp-trust-inline", **kwargs)
         self._server_name = server_name
         self._connection = connection
+        self._sandbox = sandbox
         self._cursor = 0
 
     def compose(self) -> ComposeResult:
@@ -148,6 +161,7 @@ class InlineMCPServerTrustWidget(Vertical, can_focus=True):
             "\n  [bold yellow]Trust MCP server?[/bold yellow]\n",
             f"    Server: [bold]{escape(self._server_name)}[/bold]",
             f"    Connection: {escape(self._connection)}\n",
+            f"    Sandbox: {escape(self._sandbox)}\n",
             "  [dim]The server is started only after approval. "
             "Header and environment values are not shown.[/dim]\n",
         ]

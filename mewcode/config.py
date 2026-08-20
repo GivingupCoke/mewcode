@@ -19,7 +19,7 @@ from mewcode.project_trust import (
 from mewcode.permissions.mcp_policy import (
     MCPPolicyConfig,
     MCPServerPolicyConfig,
-    MCPToolPolicyConfig,
+    MCPToolOverride,
 )
 from mewcode.shell_analysis import ShellDialect, default_shell_dialect
 from mewcode.sandbox import SandboxConfig
@@ -137,12 +137,13 @@ class MCPServerConfig:
 @dataclass(frozen=True)
 class MCPServerPolicyPresence:
     trusted: bool = False
-    default_approval: bool = False
+    policy: bool = False
+    enabled_tools: bool = False
 
 
 @dataclass(frozen=True)
 class MCPPolicyPresence:
-    default_approval: bool = False
+    default_policy: bool = False
     servers: dict[str, MCPServerPolicyPresence] = field(default_factory=dict)
 
 
@@ -212,27 +213,31 @@ def _load_single_file(path: Path) -> AppConfig:
 
     raw_mcp_policy = validated["mcp_policy"]
     mcp_policy = MCPPolicyConfig(
-        default_approval=raw_mcp_policy["default_approval"],
+        default_policy=raw_mcp_policy["default_policy"],
         servers={
             server_name: MCPServerPolicyConfig(
                 trusted=server["trusted"],
-                default_approval=server["default_approval"],
+                policy=server["policy"],
+                enabled_tools=(
+                    tuple(server["enabled_tools"])
+                    if server["enabled_tools"] is not None
+                    else None
+                ),
                 tools={
-                    tool_name: MCPToolPolicyConfig(
-                        effect=tool["effect"], approval=tool["approval"]
-                    )
-                    for tool_name, tool in server["tools"].items()
+                    tool_name: MCPToolOverride(approval)
+                    for tool_name, approval in server["tools"].items()
                 },
             )
             for server_name, server in raw_mcp_policy["servers"].items()
         },
     )
     mcp_policy_presence = MCPPolicyPresence(
-        default_approval=raw_mcp_policy["default_approval_explicit"],
+        default_policy=raw_mcp_policy["default_policy_explicit"],
         servers={
             server_name: MCPServerPolicyPresence(
                 trusted=server["trusted_explicit"],
-                default_approval=server["default_approval_explicit"],
+                policy=server["policy_explicit"],
+                enabled_tools=server["enabled_tools_explicit"],
             )
             for server_name, server in raw_mcp_policy["servers"].items()
         },
@@ -289,32 +294,39 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
 
     if override.mcp_policy_explicit:
         merged_default = (
-            override.mcp_policy.default_approval
-            if override.mcp_policy_presence.default_approval
-            else base.mcp_policy.default_approval
+            override.mcp_policy.default_policy
+            if override.mcp_policy_presence.default_policy
+            else base.mcp_policy.default_policy
         )
         merged_servers = dict(base.mcp_policy.servers)
         merged_presence = dict(base.mcp_policy_presence.servers)
         for name, override_server in override.mcp_policy.servers.items():
             override_presence = override.mcp_policy_presence.servers.get(
-                name, MCPServerPolicyPresence(trusted=True, default_approval=True)
+                name,
+                MCPServerPolicyPresence(
+                    trusted=True, policy=True, enabled_tools=True
+                ),
             )
             base_server = merged_servers.get(name)
             if base_server is None:
                 merged_servers[name] = MCPServerPolicyConfig(
                     trusted=override_server.trusted,
-                    default_approval=(
-                        override_server.default_approval
-                        if override_presence.default_approval
+                    policy=(
+                        override_server.policy
+                        if override_presence.policy
                         else merged_default
                     ),
+                    enabled_tools=override_server.enabled_tools,
                     tools=dict(override_server.tools),
                 )
                 merged_presence[name] = override_presence
                 continue
 
             base_presence = merged_presence.get(
-                name, MCPServerPolicyPresence(trusted=True, default_approval=True)
+                name,
+                MCPServerPolicyPresence(
+                    trusted=True, policy=True, enabled_tools=True
+                ),
             )
             merged_servers[name] = MCPServerPolicyConfig(
                 trusted=(
@@ -322,40 +334,49 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
                     if override_presence.trusted
                     else base_server.trusted
                 ),
-                default_approval=(
-                    override_server.default_approval
-                    if override_presence.default_approval
-                    else base_server.default_approval
+                policy=(
+                    override_server.policy
+                    if override_presence.policy
+                    else base_server.policy
+                ),
+                enabled_tools=(
+                    override_server.enabled_tools
+                    if override_presence.enabled_tools
+                    else base_server.enabled_tools
                 ),
                 tools={**base_server.tools, **override_server.tools},
             )
             merged_presence[name] = MCPServerPolicyPresence(
                 trusted=base_presence.trusted or override_presence.trusted,
-                default_approval=(
-                    base_presence.default_approval
-                    or override_presence.default_approval
+                policy=base_presence.policy or override_presence.policy,
+                enabled_tools=(
+                    base_presence.enabled_tools or override_presence.enabled_tools
                 ),
             )
 
         for name, server in list(merged_servers.items()):
             presence = merged_presence.get(
-                name, MCPServerPolicyPresence(trusted=True, default_approval=True)
+                name,
+                MCPServerPolicyPresence(
+                    trusted=True, policy=True, enabled_tools=True
+                ),
             )
-            if not presence.default_approval:
+            if not presence.policy:
                 merged_servers[name] = MCPServerPolicyConfig(
                     trusted=server.trusted,
-                    default_approval=merged_default,
+                    policy=merged_default,
+                    enabled_tools=server.enabled_tools,
                     tools=server.tools,
                 )
 
         base.mcp_policy = MCPPolicyConfig(
-            default_approval=merged_default,
+            default_policy=merged_default,
             servers=merged_servers,
         )
         base.mcp_policy_presence = MCPPolicyPresence(
-            default_approval=(
-                base.mcp_policy_presence.default_approval
-                or override.mcp_policy_presence.default_approval
+            default_policy=(
+                base.mcp_policy_presence.default_policy
+                or override.mcp_policy_presence.default_policy
             ),
             servers=merged_presence,
         )

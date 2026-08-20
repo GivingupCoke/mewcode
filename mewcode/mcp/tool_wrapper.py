@@ -11,10 +11,12 @@ from pydantic import BaseModel, create_model
 
 from mewcode.mcp.client import MCPClient
 from mewcode.permissions.mcp_policy import (
+    MCPToolAssessment,
     MCPToolHints,
     MCPToolIdentity,
     canonical_mcp_tool_name,
     mcp_server_fingerprint,
+    mcp_tool_definition_fingerprint,
 )
 from mewcode.tools.base import Tool, ToolResult
 
@@ -82,6 +84,7 @@ class MCPToolWrapper(Tool):
         tool_def: mcp_types.Tool,
         client: MCPClient,
         server_fingerprint: str | None = None,
+        assessment: MCPToolAssessment | None = None,
     ) -> None:
         self._server_name = server_name
         self._tool_def = tool_def
@@ -105,7 +108,9 @@ class MCPToolWrapper(Tool):
             server=server_name,
             tool=tool_def.name,
             server_fingerprint=fingerprint,
+            tool_definition_fingerprint=mcp_tool_definition_fingerprint(tool_def),
         )
+        self.mcp_assessment = assessment or MCPToolAssessment()
         annotations = tool_def.annotations
         self.mcp_hints = MCPToolHints(
             read_only=(

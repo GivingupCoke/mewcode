@@ -35,6 +35,7 @@ class Decision:
     effect: DecisionEffect
     reason: str
     execution_context: ToolExecutionContext | None = None
+    persistence_allowed: bool = True
 
 
 class PermissionChecker:
@@ -84,13 +85,17 @@ class PermissionChecker:
         if getattr(tool, "authorization_kind", "generic") == "mcp":
             identity = getattr(tool, "mcp_identity", None)
             hints = getattr(tool, "mcp_hints", None)
-            if identity is None or hints is None:
-                return Decision(effect="deny", reason="MCP 工具身份或注解缺失")
-            mcp_decision = self.mcp_policy.evaluate(identity, hints, self.mode)
+            assessment = getattr(tool, "mcp_assessment", None)
+            if identity is None or hints is None or assessment is None:
+                return Decision(effect="deny", reason="MCP 工具身份、注解或本地评估缺失")
+            mcp_decision = self.mcp_policy.evaluate(
+                identity, hints, assessment, self.mode
+            )
             return Decision(
                 effect=mcp_decision.effect,
                 reason=f"MCP: {mcp_decision.reason}",
                 execution_context=execution_context,
+                persistence_allowed=mcp_decision.persistence_allowed,
             )
 
         # Layer 2: 专用工具和 Shell 的文件/环境资源统一授权。

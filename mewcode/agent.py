@@ -152,6 +152,7 @@ class PermissionRequest:
     description: str
     future: asyncio.Future[PermissionResponse]
     allow_session: bool = False
+    allow_always: bool = True
 
 
 AgentEvent = (
@@ -798,7 +799,24 @@ class Agent:
         except Exception as e:
             log.debug("Mailbox consumption failed: %s", e)
 
-    def _build_permission_description(self, tc: ToolCallComplete) -> str:
+    def _build_permission_description(
+        self, tc: ToolCallComplete, tool: Tool | None = None
+    ) -> str:
+        if tool is not None and getattr(tool, "authorization_kind", "") == "mcp":
+            from mewcode.permissions.mcp_policy import describe_mcp_permission
+
+            identity = getattr(tool, "mcp_identity", None)
+            hints = getattr(tool, "mcp_hints", None)
+            assessment = getattr(tool, "mcp_assessment", None)
+            if identity is not None and hints is not None and assessment is not None:
+                policy = (
+                    self.permission_checker.mcp_policy.policy_for(identity.server)
+                    if self.permission_checker is not None
+                    else "cautious"
+                )
+                return describe_mcp_permission(
+                    identity, policy, assessment, hints, tc.arguments
+                )
         if tc.tool_name == "Bash":
             return tc.arguments.get("command", tc.tool_name)
         if tc.tool_name in ("ReadFile", "WriteFile", "EditFile"):
@@ -919,17 +937,30 @@ class Agent:
             if decision.effect == "ask":
                 loop = asyncio.get_running_loop()
                 future: asyncio.Future[PermissionResponse] = loop.create_future()
-                desc = self._build_permission_description(authorized_call)
+                is_mcp = getattr(tool, "authorization_kind", "generic") == "mcp"
+                desc = self._build_permission_description(authorized_call, tool)
                 # 向调用方 yield 权限请求事件，由调用方处理
                 yield PermissionRequest(
                     tool_name=tc.tool_name,
                     description=desc,
                     future=future,
                     allow_session=(
-                        getattr(tool, "authorization_kind", "generic") == "mcp"
+                        is_mcp and decision.persistence_allowed
                     ),
+                    allow_always=(not is_mcp or decision.persistence_allowed),
                 )
                 response = await future
+
+                if (
+                    is_mcp
+                    and not decision.persistence_allowed
+                    and response
+                    in {
+                        PermissionResponse.ALLOW_SESSION,
+                        PermissionResponse.ALLOW_ALWAYS,
+                    }
+                ):
+                    response = PermissionResponse.ALLOW
 
                 if response == PermissionResponse.DENY:
                     yield _PreparedToolCall(

@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from mewcode.config import MCPServerConfig
 from mewcode.mcp.client import MCPClient
 from mewcode.mcp.tool_wrapper import MCPToolWrapper
 from mewcode.permissions.mcp_policy import (
     MCPServerIdentity,
+    MCPToolIdentity,
     MCPToolPolicy,
     mcp_server_fingerprint,
+    mcp_tool_definition_fingerprint,
 )
 from mewcode.tools import ToolRegistry
 from mewcode.sandbox import SandboxBackend, SandboxPolicy
@@ -23,6 +26,17 @@ logger = logging.getLogger(__name__)
 MCPServerTrustCallback = Callable[
     [str, MCPServerConfig, str], Awaitable[bool]
 ]
+
+
+@dataclass(frozen=True)
+class MCPServerStatus:
+    policy: str
+    sandbox: str = "unknown"
+    discovered_tools: int = 0
+    registered_tools: int = 0
+    filtered_tools: int = 0
+    profile_matched_tools: int = 0
+    profile_drifted_tools: int = 0
 
 
 class MCPManager:
@@ -44,6 +58,7 @@ class MCPManager:
         self._policy = policy or MCPToolPolicy()
         self._sandbox_backend = sandbox_backend
         self._sandbox_policy = sandbox_policy
+        self._status: dict[str, MCPServerStatus] = {}
 
     @property
     def sandbox_backend(self) -> SandboxBackend | None:
@@ -76,6 +91,27 @@ class MCPManager:
     def load_configs(self, configs: list[MCPServerConfig]) -> None:
         for cfg in configs:
             self._configs[cfg.name] = cfg
+            self._status[cfg.name] = MCPServerStatus(
+                policy=self._policy.policy_for(cfg.name),
+                sandbox=self._sandbox_summary(cfg),
+            )
+
+    def _sandbox_summary(self, config: MCPServerConfig) -> str:
+        if not config.is_stdio:
+            return "not applicable (remote HTTP service)"
+        if self._sandbox_backend is None or self._sandbox_policy is None:
+            return "missing (stdio unavailable)"
+        enforcement = "enforced" if self._sandbox_backend.enforced else "not enforced"
+        network = "allowed" if self._sandbox_policy.network_access else "denied"
+        return (
+            f"{self._sandbox_backend.name} {enforcement}; "
+            f"mode={self._sandbox_policy.mode.value}; network={network}"
+        )
+
+    def server_status(self, name: str) -> MCPServerStatus:
+        return self._status.get(
+            name, MCPServerStatus(policy=self._policy.policy_for(name))
+        )
 
 
     async def register_all_tools(
@@ -128,15 +164,49 @@ class MCPManager:
                 self._clients[name] = client
 
                 tools = await client.list_tools()
+                registered = 0
+                filtered = 0
+                profile_matched = 0
+                profile_drifted = 0
                 for tool_def in tools:
+                    if not self._policy.is_tool_enabled(name, tool_def.name):
+                        filtered += 1
+                        logger.info(
+                            "Filtered disabled MCP tool: %s.%s", name, tool_def.name
+                        )
+                        continue
+                    definition_fingerprint = mcp_tool_definition_fingerprint(tool_def)
+                    tool_identity = MCPToolIdentity(
+                        server=name,
+                        tool=tool_def.name,
+                        server_fingerprint=fingerprint,
+                        tool_definition_fingerprint=definition_fingerprint,
+                    )
+                    assessment = self._policy.assess_tool(config, tool_identity)
+                    if assessment.source == "local_profile":
+                        if assessment.matched:
+                            profile_matched += 1
+                        else:
+                            profile_drifted += 1
                     wrapper = MCPToolWrapper(
                         name,
                         tool_def,
                         client,
                         server_fingerprint=fingerprint,
+                        assessment=assessment,
                     )
                     registry.register(wrapper)
+                    registered += 1
                     logger.info("Registered MCP tool: %s", wrapper.name)
+                self._status[name] = MCPServerStatus(
+                    policy=self._policy.policy_for(name),
+                    sandbox=self._sandbox_summary(config),
+                    discovered_tools=len(tools),
+                    registered_tools=registered,
+                    filtered_tools=filtered,
+                    profile_matched_tools=profile_matched,
+                    profile_drifted_tools=profile_drifted,
+                )
 
             except Exception as e:
                 msg = f"MCP server '{name}': {e}"

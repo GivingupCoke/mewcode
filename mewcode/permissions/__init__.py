@@ -21,15 +21,19 @@ from mewcode.permissions.rules import (
 )
 from mewcode.permissions.sandbox import PathAccessPolicy, PathSandbox
 from mewcode.permissions.mcp_policy import (
+    MCPAuditedServerProfile,
+    MCPAuditedTool,
     MCPPolicyConfig,
     MCPRuleStore,
     MCPServerIdentity,
     MCPServerPolicyConfig,
     MCPServerTrustStore,
+    MCPToolAssessment,
     MCPToolHints,
     MCPToolIdentity,
+    MCPToolOverride,
     MCPToolPolicy,
-    MCPToolPolicyConfig,
+    MCPToolProfileRegistry,
 )
 from mewcode.shell_analysis import ShellDialect
 
@@ -41,15 +45,19 @@ __all__ = [
     "AccessKind",
     "PathSandbox",
     "PathAccessPolicy",
+    "MCPAuditedServerProfile",
+    "MCPAuditedTool",
     "MCPPolicyConfig",
     "MCPRuleStore",
     "MCPServerIdentity",
     "MCPServerPolicyConfig",
     "MCPServerTrustStore",
+    "MCPToolAssessment",
     "MCPToolHints",
     "MCPToolIdentity",
+    "MCPToolOverride",
     "MCPToolPolicy",
-    "MCPToolPolicyConfig",
+    "MCPToolProfileRegistry",
     "HostExecutable",
     "PrefixRule",
     "PermissionChecker",

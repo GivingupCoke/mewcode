@@ -278,21 +278,19 @@ prefix_rule(
 
 ```yaml
 mcp:
-  default_approval: prompt  # auto | prompt | writes | allow | deny | forbidden
+  default_policy: cautious  # cautious | balanced | service_hints
   servers:
     filesystem:
       command: npx
-      args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      args: ["-y", "@modelcontextprotocol/server-filesystem@2026.7.10", "."]
       authorization:
         # trusted 省略：首次连接前询问，并记住该连接指纹
-        default_approval: writes
+        policy: balanced
+        enabled_tools: [read_file, list_directory, write_file]
         tools:
-          read_file:
-            effect: read
-            approval: auto
-          write_file:
-            effect: write
-            approval: prompt
+          read_file: auto
+          write_file: prompt
+          move_file: deny
 
     remote-service:
       url: https://example.com/mcp
@@ -300,26 +298,24 @@ mcp:
         Authorization: "Bearer ${MCP_TOKEN}"
       authorization:
         trusted: true              # 显式预信任；false 时始终拒绝连接
-        default_approval: writes   # readOnlyHint 仅在该策略下作为放行提示
+        policy: service_hints      # 明确选择接受服务的 readOnlyHint
         tools:
-          search_issues:
-            effect: read           # read | write | destructive | unknown
-            approval: allow
-          create_issue:
-            effect: write
-            approval: prompt
-          delete_repository:
-            effect: destructive
-            approval: forbidden    # 即使 bypassPermissions 也拒绝
+          search_issues: auto
+          create_issue: prompt
+          delete_repository: deny  # 包括 bypassPermissions 在内都不能绕过
 ```
 
 `env` 与 `headers` 的值支持 `${变量名}` 环境变量替换。MCP 服务连接后，其工具会注册给 Agent；可用 `/mcp` 检查连接状态。工具的注册名为 `mcp__<server>__<tool>`，但授权使用独立的 server/tool 身份，不依赖字符串拆分。
 
-多层配置会分别合并连接和 `authorization`：高层只写 `authorization` 时会保留低层连接，工具策略按工具名合并；高层重新声明 `command` 或 `url` 时，连接配置按服务器整体替换。最终每个 `mcp.servers` 条目必须从任一配置层得到一个有效连接。同一文件不能混用新的 `mcp` 与旧的 `mcp_servers` / `mcp_policy`；旧格式暂时继续兼容，便于已有配置迁移。
+多层配置会分别合并连接和 `authorization`：高层只写 `authorization` 时会保留低层连接，工具覆盖按工具名合并，`enabled_tools` 由高层整体替换；高层重新声明 `command` 或 `url` 时，连接配置按服务器整体替换。最终每个 `mcp.servers` 条目必须获得有效连接。旧的 `mcp_servers`、`mcp_policy`、`default_approval` 和用户填写的 `effect` 已删除，启动时会返回迁移提示。
 
 服务信任有三种配置语义：`trusted: true` 表示配置已显式预信任，直接连接；`trusted: false` 表示硬拒绝；省略 `trusted` 则在首次连接前弹出服务级确认。接受结果保存到 `~/.mewcode/mcp-trust.yaml`，只绑定服务名和连接指纹；stdio 命令或参数、HTTP URL 改变后会再次询问。拒绝、无法交互或确认过程异常时都不会建立连接。
 
-服务连接后，`default` 会对未知或写入型 MCP 工具询问，并提供“仅本次 / 本会话 / 始终允许”。“始终允许”保存到 `~/.mewcode/mcp-rules.yaml`，只记录 server、tool 和连接目标指纹，不保存调用参数或凭据。`dontAsk` 对没有显式安全策略的 MCP 工具直接拒绝；`plan` 只允许配置中明确标记为 `read` 的工具；`bypassPermissions` 自动允许已经确认可信的服务，但仍不能绕过未确认信任、`trusted: false` 和 `forbidden`。MCP 服务提供的 `readOnlyHint` 等注解只是提示，服务器/工具级配置优先。
+服务策略默认是 `cautious`：只有用户明确配置为 `auto` 或已经按精确工具定义批准的调用才自动执行。`balanced` 额外允许 MewCode 本地审核、版本锁定且定义未漂移的只读工具；`service_hints` 才会接受服务自己的 `readOnlyHint`。工具覆盖只支持 `auto`、`prompt` 和硬拒绝 `deny`，用户不再负责判断 `effect`。
+
+“始终允许”保存到 `~/.mewcode/mcp-rules.yaml`，绑定 server、tool、连接配置指纹和完整工具定义指纹；命令、参数、env、URL、headers、schema、描述或 annotations 改变后都会重新询问，规则文件不保存调用参数或凭据。`dontAsk` 拒绝所有仍需询问的调用；`plan` 只允许本地 profile 精确认定的只读工具；`bypassPermissions` 仍不能绕过服务信任、`enabled_tools` 或 `deny`。
+
+当前内置审核 profile 仅覆盖 `@modelcontextprotocol/server-filesystem@2026.7.10` 中经源码和 Bubblewrap 行为验证的只读工具。未锁版本或工具定义变化时，`balanced` 会自动降级为询问。`/mcp` 会显示每个服务的策略、发现/注册/过滤工具数量和 profile 漂移状态。
 
 ## Skill 与子 Agent
 

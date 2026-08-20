@@ -21,8 +21,10 @@ from mewcode.permissions.mcp_policy import (
     MCPToolOverride,
     MCPToolPolicy,
     MCPToolProfileRegistry,
+    describe_mcp_permission,
     mcp_server_fingerprint,
     mcp_tool_definition_fingerprint,
+    redact_mcp_arguments,
 )
 from mewcode.permissions.modes import PermissionMode
 from mewcode.tools import ToolRegistry
@@ -138,8 +140,10 @@ def test_removed_mcp_authorization_formats_fail_with_migration_help(
         encoding="utf-8",
     )
 
-    with pytest.raises(ConfigError, match=message):
+    with pytest.raises(ConfigError, match=message) as exc_info:
         load_config(config_file)
+
+    assert "authorization:\n" in str(exc_info.value)
 
 
 def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
@@ -202,7 +206,10 @@ def test_cautious_does_not_auto_allow_locally_audited_read() -> None:
 
 def test_balanced_auto_allows_locally_audited_read() -> None:
     decision = _policy(policy="balanced").evaluate(
-        _identity(), MCPToolHints(), _assessment("read", "local_profile", True), PermissionMode.DEFAULT
+        _identity(),
+        MCPToolHints(),
+        _assessment("read", "local_profile", True),
+        PermissionMode.DEFAULT,
     )
     assert decision.effect == "allow"
     assert decision.assessment_source == "local_profile"
@@ -210,7 +217,10 @@ def test_balanced_auto_allows_locally_audited_read() -> None:
 
 def test_only_service_hints_policy_accepts_read_only_hint() -> None:
     balanced = _policy(policy="balanced").evaluate(
-        _identity(), MCPToolHints(read_only=True), _assessment(), PermissionMode.DEFAULT
+        _identity(),
+        MCPToolHints(read_only=True),
+        _assessment(),
+        PermissionMode.DEFAULT,
     )
     service_hints = _policy(policy="service_hints").evaluate(
         _identity(), MCPToolHints(read_only=True), _assessment(), PermissionMode.DEFAULT
@@ -368,6 +378,27 @@ def test_profile_requires_pinned_package_and_exact_tool_contract() -> None:
     assert unknown.source == "unknown"
 
 
+def test_builtin_filesystem_profile_matches_only_audited_release() -> None:
+    config = MCPServerConfig(
+        name="filesystem",
+        command="npx",
+        args=["-y", "@modelcontextprotocol/server-filesystem@2026.7.10", "."],
+    )
+    identity = MCPToolIdentity(
+        server="filesystem",
+        tool="read_file",
+        server_fingerprint=mcp_server_fingerprint(config),
+        tool_definition_fingerprint=(
+            "sha256:2837701b6da8a6366f51c59d685f8e03"
+            "f4e84e9462fbe19db1d41ae7065df51f"
+        ),
+    )
+
+    assert MCPToolProfileRegistry().assess(config, identity) == _assessment(
+        "read", "local_profile", True
+    )
+
+
 @pytest.mark.asyncio
 async def test_enabled_tools_are_filtered_before_registry_registration() -> None:
     config = MCPServerConfig(name="filesystem", command="filesystem-mcp")
@@ -402,6 +433,40 @@ async def test_enabled_tools_are_filtered_before_registry_registration() -> None
     assert manager.server_status("filesystem").discovered_tools == 2
     assert manager.server_status("filesystem").registered_tools == 1
     assert manager.server_status("filesystem").filtered_tools == 1
+    assert manager.server_status("filesystem").sandbox == "missing (stdio unavailable)"
+
+
+@pytest.mark.asyncio
+async def test_empty_enabled_tools_registers_nothing() -> None:
+    config = MCPServerConfig(name="filesystem", command="filesystem-mcp")
+    policy = MCPToolPolicy(
+        MCPPolicyConfig(
+            servers={
+                "filesystem": MCPServerPolicyConfig(
+                    trusted=True,
+                    enabled_tools=(),
+                )
+            }
+        )
+    )
+    client = MagicMock()
+    client.connect = AsyncMock()
+    client.list_tools = AsyncMock(
+        return_value=[
+            mcp_types.Tool(name="read_file", inputSchema={"type": "object"})
+        ]
+    )
+    manager = MCPManager(policy)
+    manager.load_configs([config])
+    registry = ToolRegistry()
+
+    with patch.object(manager, "_new_client", return_value=client):
+        errors = await manager.register_all_tools(registry)
+
+    assert errors == []
+    assert registry.get("mcp__filesystem__read_file") is None
+    assert manager.server_status("filesystem").registered_tools == 0
+    assert manager.server_status("filesystem").filtered_tools == 1
 
 
 def test_wrapper_binds_definition_fingerprint_and_assessment() -> None:
@@ -421,3 +486,137 @@ def test_wrapper_binds_definition_fingerprint_and_assessment() -> None:
 
     assert wrapper.mcp_identity.tool_definition_fingerprint
     assert wrapper.mcp_assessment == assessment
+
+
+def test_mcp_permission_description_redacts_sensitive_arguments() -> None:
+    arguments = {
+        "path": "/workspace/readme.md",
+        "api_key": "secret-value",
+        "nested": {"Authorization": "Bearer hidden", "query": "safe"},
+    }
+
+    redacted = redact_mcp_arguments(arguments)
+    description = describe_mcp_permission(
+        _identity(),
+        "balanced",
+        _assessment("read", "local_profile", True),
+        MCPToolHints(read_only=True, destructive=False),
+        arguments,
+    )
+
+    assert redacted["api_key"] == "[REDACTED]"
+    assert redacted["nested"]["Authorization"] == "[REDACTED]"
+    assert "secret-value" not in description
+    assert "Bearer hidden" not in description
+    assert "Policy: balanced" in description
+    assert "Local assessment: read (local_profile, matched)" in description
+    assert "Service annotations: readOnly=True, destructive=False" in description
+
+
+def test_explicit_prompt_widget_only_offers_once_or_deny() -> None:
+    from mewcode.agent import PermissionResponse
+    from mewcode.permission_dialog import InlinePermissionWidget
+
+    widget = InlinePermissionWidget(
+        "mcp__filesystem__write_file",
+        "description",
+        allow_session=False,
+        allow_always=False,
+    )
+
+    assert [response for _label, response in widget._options] == [
+        PermissionResponse.ALLOW,
+        PermissionResponse.DENY,
+    ]
+
+
+def test_first_connection_widget_shows_stdio_sandbox_boundary() -> None:
+    from mewcode.permission_dialog import InlineMCPServerTrustWidget
+
+    widget = InlineMCPServerTrustWidget(
+        server_name="filesystem",
+        connection="STDIO npx -y package@1.0.0 .",
+        sandbox="bubblewrap enforced; mode=workspace-write; network=denied",
+    )
+
+    content = widget._build_content()
+    assert "bubblewrap enforced" in content
+    assert "network=denied" in content
+
+
+@pytest.mark.asyncio
+async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
+    tmp_path: Path,
+) -> None:
+    from mewcode.agent import Agent, PermissionRequest, PermissionResponse
+    from mewcode.client import LLMClient
+    from mewcode.conversation import ConversationManager
+    from mewcode.permissions import (
+        DangerousCommandDetector,
+        PathSandbox,
+        PermissionChecker,
+        RuleEngine,
+    )
+    from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
+
+    class FakeLLMClient(LLMClient):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream(self, conversation, system="", tools=None):
+            self.calls += 1
+            if self.calls == 1:
+                yield ToolCallComplete("m1", "mcp__filesystem__write_file", {})
+            else:
+                yield TextDelta("done")
+            yield StreamEnd("end_turn", input_tokens=1, output_tokens=1)
+
+    mcp_client = MagicMock()
+    mcp_client.is_alive = True
+    mcp_client.call_tool = AsyncMock(
+        return_value=mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="ok")]
+        )
+    )
+    wrapper = MCPToolWrapper(
+        "filesystem",
+        mcp_types.Tool(name="write_file", inputSchema={"type": "object"}),
+        mcp_client,
+        server_fingerprint="sha256:server",
+    )
+    registry = ToolRegistry()
+    registry.register(wrapper)
+    store_path = tmp_path / "mcp-rules.yaml"
+    policy = MCPToolPolicy(
+        MCPPolicyConfig(
+            servers={
+                "filesystem": MCPServerPolicyConfig(
+                    trusted=True,
+                    tools={"write_file": MCPToolOverride("prompt")},
+                )
+            }
+        ),
+        rule_store=MCPRuleStore(store_path),
+    )
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(),
+        mcp_policy=policy,
+    )
+    agent = Agent(
+        FakeLLMClient(),
+        registry,
+        "anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("write")
+
+    async for event in agent.run(conversation):
+        if isinstance(event, PermissionRequest):
+            assert event.allow_always is False
+            event.future.set_result(PermissionResponse.ALLOW_ALWAYS)
+
+    assert not store_path.exists()

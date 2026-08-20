@@ -1719,6 +1719,7 @@ class MewCodeApp(App):
             request.tool_name,
             request.description,
             allow_session=request.allow_session,
+            allow_always=request.allow_always,
         )
         self._pending_perm_request = request
         await chat.mount(widget)
@@ -1807,6 +1808,23 @@ class MewCodeApp(App):
             return "STDIO " + shlex.join([config.command or "", *config.args])
         return f"HTTP {config.url or ''}"
 
+    def _describe_mcp_sandbox(self, config: MCPServerConfig) -> str:
+        if not config.is_stdio:
+            return "not applicable (remote HTTP service)"
+        if self._sandbox_manager is None or self.agent is None:
+            return "unavailable"
+        status = self._sandbox_manager.status
+        policy = self._sandbox_manager.policy_for(
+            self.agent.permission_mode,
+            workspace_root=self.agent.work_dir,
+        )
+        enforcement = "enforced" if status.enforced else "not enforced"
+        network = "allowed" if policy.network_access else "denied"
+        return (
+            f"{status.backend} {enforcement}; mode={policy.mode.value}; "
+            f"network={network}"
+        )
+
     async def _request_mcp_server_trust(
         self,
         server_name: str,
@@ -1823,6 +1841,7 @@ class MewCodeApp(App):
         widget = InlineMCPServerTrustWidget(
             server_name=server_name,
             connection=self._describe_mcp_connection(config),
+            sandbox=self._describe_mcp_sandbox(config),
         )
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
