@@ -202,6 +202,11 @@ class AgentTool(Tool):
                 if self._parent_agent.permission_checker is not None
                 else None
             ),
+            sandbox_manager=(
+                self._parent_agent.permission_checker.sandbox_manager
+                if self._parent_agent.permission_checker is not None
+                else None
+            ),
         )
 
         # 创建子 agent
@@ -407,6 +412,11 @@ class AgentTool(Tool):
             shell_dialect=child_permissions.shell_dialect,
             mcp_policy=(
                 self._parent_agent.permission_checker.mcp_policy
+                if self._parent_agent.permission_checker is not None
+                else None
+            ),
+            sandbox_manager=(
+                self._parent_agent.permission_checker.sandbox_manager
                 if self._parent_agent.permission_checker is not None
                 else None
             ),
@@ -622,6 +632,11 @@ class AgentTool(Tool):
             shell_dialect=child_permissions.shell_dialect,
             mcp_policy=(
                 self._parent_agent.permission_checker.mcp_policy
+                if self._parent_agent.permission_checker is not None
+                else None
+            ),
+            sandbox_manager=(
+                self._parent_agent.permission_checker.sandbox_manager
                 if self._parent_agent.permission_checker is not None
                 else None
             ),

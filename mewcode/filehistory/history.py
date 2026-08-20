@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 import time
@@ -32,12 +33,25 @@ class Snapshot:
 
 class FileHistory:
 
-    def __init__(self, base_dir: str, session_id: str) -> None:
-        self._session_dir = Path(base_dir) / ".mewcode" / "file-history" / session_id
+    def __init__(
+        self,
+        base_dir: str,
+        session_id: str,
+        *,
+        storage_root: str | None = None,
+    ) -> None:
+        root = (
+            Path(storage_root) / "file-history"
+            if storage_root is not None
+            else Path(base_dir) / ".mewcode" / "file-history"
+        )
+        self._session_dir = root / session_id
         self._session_dir.mkdir(parents=True, exist_ok=True)
+        self._state_path = self._session_dir / "state.json"
         self._tracked: dict[str, int] = {}
         self._snapshots: list[Snapshot] = []
         self._lock = threading.Lock()
+        self._load_state()
 
     def _backup_name(self, file_path: str, version: int) -> str:
         h = hashlib.sha256(file_path.encode()).hexdigest()[:16]
@@ -57,6 +71,7 @@ class FileHistory:
                 pass
 
             self._tracked[abs_path] = new_ver
+            self._save_state()
 
     def make_snapshot(self, msg_index: int, user_text: str) -> None:
         with self._lock:
@@ -81,6 +96,7 @@ class FileHistory:
             ))
             if len(self._snapshots) > MAX_SNAPSHOTS:
                 self._snapshots = self._snapshots[-MAX_SNAPSHOTS:]
+            self._save_state()
 
     def get_snapshots(self) -> list[Snapshot]:
         with self._lock:
@@ -100,8 +116,12 @@ class FileHistory:
 
             for file_path, backup in target.backups.items():
                 bp = Path(backup.backup_path)
+                resolved_backup = bp.resolve(strict=False)
+                resolved_session = self._session_dir.resolve(strict=False)
+                if not resolved_backup.is_relative_to(resolved_session):
+                    continue
                 try:
-                    backup_data = bp.read_bytes()
+                    backup_data = resolved_backup.read_bytes()
                 except FileNotFoundError:
                     fp = Path(file_path)
                     if fp.exists():
@@ -124,4 +144,69 @@ class FileHistory:
             for file_path, backup in target.backups.items():
                 self._tracked[file_path] = backup.version
 
+            self._save_state()
             return changed
+
+    def _load_state(self) -> None:
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            tracked = raw.get("tracked", {})
+            snapshots = raw.get("snapshots", [])
+            if not isinstance(tracked, dict) or not isinstance(snapshots, list):
+                return
+            self._tracked = {str(path): int(version) for path, version in tracked.items()}
+            loaded: list[Snapshot] = []
+            for item in snapshots[-MAX_SNAPSHOTS:]:
+                backups: dict[str, Backup] = {}
+                for path, backup in item.get("backups", {}).items():
+                    backup_path = Path(str(backup["backup_path"])).resolve(
+                        strict=False
+                    )
+                    if not backup_path.is_relative_to(
+                        self._session_dir.resolve(strict=False)
+                    ):
+                        raise ValueError("history backup path escaped session storage")
+                    backups[str(path)] = Backup(
+                        backup_path=str(backup_path),
+                        version=int(backup["version"]),
+                        timestamp=float(backup["timestamp"]),
+                    )
+                loaded.append(
+                    Snapshot(
+                        message_index=int(item["message_index"]),
+                        user_text=str(item["user_text"]),
+                        backups=backups,
+                        timestamp=float(item["timestamp"]),
+                    )
+                )
+            self._snapshots = loaded
+        except (FileNotFoundError, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            self._tracked = {}
+            self._snapshots = []
+
+    def _save_state(self) -> None:
+        state = {
+            "tracked": self._tracked,
+            "snapshots": [
+                {
+                    "message_index": snapshot.message_index,
+                    "user_text": snapshot.user_text,
+                    "timestamp": snapshot.timestamp,
+                    "backups": {
+                        path: {
+                            "backup_path": backup.backup_path,
+                            "version": backup.version,
+                            "timestamp": backup.timestamp,
+                        }
+                        for path, backup in snapshot.backups.items()
+                    },
+                }
+                for snapshot in self._snapshots
+            ],
+        }
+        temporary = self._state_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(state, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(temporary, self._state_path)

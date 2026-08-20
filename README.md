@@ -202,8 +202,16 @@ MewCode 启动时会另外建立 `SandboxManager`，冻结 workspace、会话专
   `required: false` 会输出明确警告并继续使用既有权限层，不能视为 OS 强制隔离。
 
 Bash、command Hook 和 stdio MCP 已接入当前 OS 沙箱后端；stdio MCP 会在权限模式
-或 Worktree 边界变化时关闭旧会话，并按新策略重连。Worktree/团队管理等其他宿主
-内部子进程仍属于后续迁移范围；HTTP MCP 和 HTTP Hook 不属于本地进程沙箱。
+或 Worktree 边界变化时关闭旧会话，并按新策略重连。`ReadFile`、`WriteFile`、
+`EditFile`、`Glob` 和 `Grep` 通过一个长期运行的 JSON-RPC File Worker 执行；
+Worker 内持有文件内容缓存、读后再改状态和文件历史，Agent 主进程不再为恢复快照
+重复读取文件。Worker 使用当前 Bubblewrap 策略启动，边界变化时等待在途请求结束后
+重建；读请求可在异常退出后重试一次，写请求不会重放，超时或断连会明确报告结果
+未知。RPC 帧默认限制为 8 MiB，`ReadFile` 应通过 `offset`/`limit` 分段读取大文件。
+Worker 只继承最小环境，不会继承模型 API key 等 Agent 环境变量。
+
+Worktree/团队管理等其他宿主内部子进程仍属于后续迁移范围；HTTP MCP 和 HTTP Hook
+不属于本地进程沙箱。
 
 除模式外，还可通过下列规则文件精细控制工具调用：
 
@@ -403,6 +411,7 @@ mewcode/
 │   ├── mcp/                  # MCP 客户端与工具包装
 │   ├── permissions/          # 权限模式、规则和路径访问策略
 │   ├── sandbox/              # 进程执行器、运行时策略和 OS 后端
+│   ├── file_worker/          # Bubblewrap 内长期文件 Worker 与 JSON-RPC 客户端
 │   ├── skills/               # Skill 加载和执行
 │   ├── memory/               # 记忆、会话和项目指令
 │   └── hooks/                # 生命周期 Hook

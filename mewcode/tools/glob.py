@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
 from mewcode.tools.base import SKIP_DIRS, Tool, ToolExecutionContext, ToolResult
+
+if TYPE_CHECKING:
+    from mewcode.file_worker import FileWorkerClient
 
 
 class Params(BaseModel):
@@ -24,6 +28,8 @@ class Glob(Tool):
     category = "read"
     is_concurrency_safe = True
 
+    def __init__(self, file_worker: FileWorkerClient | None = None) -> None:
+        self._file_worker = file_worker
 
     async def execute(self, params: Params) -> ToolResult:
         return await self.execute_authorized(params)
@@ -31,6 +37,10 @@ class Glob(Tool):
     async def execute_authorized(
         self, params: Params, context: ToolExecutionContext | None = None
     ) -> ToolResult:
+        if self._file_worker is not None:
+            if context is None:
+                return ToolResult("Error: file worker requires an authorized execution context", True)
+            return await self._file_worker.execute(self.name, params.model_dump(), context)
         base = context.resolve_path(params.path) if context else Path(params.path)
         if not base.exists():
             return ToolResult(output=f"Error: path not found: {params.path}", is_error=True)

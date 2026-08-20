@@ -75,6 +75,13 @@ def main() -> None:
     if sandbox_status.warning:
         print(f"Warning: {sandbox_status.warning}", file=sys.stderr)
 
+    from mewcode.file_worker import FileWorkerClient
+    file_worker = (
+        FileWorkerClient(sandbox_manager.backend)
+        if sandbox_status.enforced
+        else None
+    )
+
     hook_engine = (
         HookEngine(
             hooks,
@@ -90,12 +97,13 @@ def main() -> None:
     if args.p is not None:
         try:
             asyncio.run(
-                _run_prompt(
+                _run_prompt_with_worker_cleanup(
                     config,
                     permission_mode,
                     hook_engine,
                     sandbox_manager,
                     args.p,
+                    file_worker,
                 )
             )
         finally:
@@ -119,10 +127,13 @@ def main() -> None:
         enable_coordinator_mode=config.enable_coordinator_mode,
         driver_class=NoAltScreenDriver,
         sandbox_manager=sandbox_manager,
+        file_worker=file_worker,
     )
     try:
         app.run()
     finally:
+        if file_worker is not None:
+            file_worker.terminate_nowait()
         sandbox_manager.close()
 
 
@@ -132,6 +143,7 @@ async def _run_prompt(
     hook_engine,
     sandbox_manager,
     prompt: str,
+    file_worker,
 ) -> None:
     from mewcode.agent import Agent
     from mewcode.client import create_client, resolve_context_window
@@ -184,6 +196,7 @@ async def _run_prompt(
     registry = create_default_registry(
         shell_dialect=config.shell_dialect,
         process_executor=sandbox_manager.executor,
+        file_worker=file_worker,
     )
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
 
@@ -271,6 +284,28 @@ async def _run_prompt(
             "Teammate notifications received. Process them and continue.", conv
         )
         print(last_result, flush=True)
+
+
+async def _run_prompt_with_worker_cleanup(
+    config,
+    permission_mode,
+    hook_engine,
+    sandbox_manager,
+    prompt: str,
+    file_worker,
+) -> None:
+    try:
+        await _run_prompt(
+            config,
+            permission_mode,
+            hook_engine,
+            sandbox_manager,
+            prompt,
+            file_worker,
+        )
+    finally:
+        if file_worker is not None:
+            await file_worker.close()
 
 
 if __name__ == "__main__":

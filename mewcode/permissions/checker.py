@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -74,6 +74,22 @@ class PermissionChecker:
             if tool.name in ("WriteFile", "EditFile") and content:
                 if self._is_plan_file(content):
                     plan_exception = True
+                    if (
+                        execution_context is not None
+                        and execution_context.sandbox_policy is not None
+                    ):
+                        plan_path = Path(content).expanduser()
+                        if not plan_path.is_absolute():
+                            plan_path = self.sandbox.project_root / plan_path
+                        plan_path = plan_path.resolve(strict=False)
+                        policy = execution_context.sandbox_policy
+                        execution_context = replace(
+                            execution_context,
+                            sandbox_policy=replace(
+                                policy,
+                                additional_writable_paths=(plan_path,),
+                            ),
+                        )
 
         # Layer 1: 高危字符串是所有模式都不能绕过的底线。
         if tool.name == "Bash":

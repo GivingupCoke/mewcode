@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -664,7 +665,9 @@ class Agent:
                         yield he
                 if self.file_history is not None:
                     summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
-                    self.file_history.make_snapshot(len(conversation.history), summary)
+                    snapshot = self.file_history.make_snapshot(len(conversation.history), summary)
+                    if inspect.isawaitable(snapshot):
+                        await snapshot
                 yield LoopComplete(total_turns=iteration)
                 break
 
@@ -1076,21 +1079,13 @@ class Agent:
     def _snapshot_for_recovery(
         self, tc: ToolCallComplete, result: ToolResult
     ) -> None:
-        """捕获 ReadFile 刚交给模型的内容，以便 Layer 2 压缩对话后
-        auto_compact 能重新附加这些数据。每次 ReadFile 多一次磁盘读取，
-        比从 tool 输出中反向解析行号要划算。
-        """
+        """保存模型刚看到的 ReadFile 输出，不在 Agent 内再次读取文件。"""
         if result.is_error or tc.tool_name != "ReadFile":
             return
         path = tc.arguments.get("file_path") if isinstance(tc.arguments, dict) else None
         if not path:
             return
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                content = fh.read()
-        except OSError:
-            return
-        self.recovery_state.record_file_read(path, content)
+        self.recovery_state.record_file_read(path, result.output)
 
     async def _extract_memories(
         self, conversation: ConversationManager
@@ -1258,7 +1253,9 @@ class Agent:
                 conversation.add_assistant_message(response.text)
                 if self.file_history is not None:
                     summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
-                    self.file_history.make_snapshot(len(conversation.history), summary)
+                    snapshot = self.file_history.make_snapshot(len(conversation.history), summary)
+                    if inspect.isawaitable(snapshot):
+                        await snapshot
                 break
 
             tool_uses = [

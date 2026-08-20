@@ -10,6 +10,7 @@ from mewcode.tools.base import Tool
 
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
+    from mewcode.file_worker import FileWorkerClient
     from mewcode.sandbox import ProcessExecutor
     from mewcode.shell_analysis import ShellDialect
 
@@ -148,6 +149,7 @@ def create_default_registry(
     file_history: Any = None,
     shell_dialect: ShellDialect | str | None = None,
     process_executor: ProcessExecutor | None = None,
+    file_worker: FileWorkerClient | None = None,
 ) -> ToolRegistry:
     from mewcode.tools.bash import Bash
     from mewcode.tools.edit_file import EditFile
@@ -160,10 +162,10 @@ def create_default_registry(
     file_state_cache = FileStateCache()
 
     registry = ToolRegistry()
-    registry.register(ReadFile(file_cache=file_cache, file_state_cache=file_state_cache))
-    registry.register(WriteFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache))
-    registry.register(EditFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache))
+    registry.register(ReadFile(file_cache=file_cache, file_state_cache=file_state_cache, file_worker=file_worker))
+    registry.register(WriteFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache, file_worker=file_worker))
+    registry.register(EditFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache, file_worker=file_worker))
     registry.register(Bash(shell_dialect, process_executor=process_executor))
-    registry.register(Glob())
-    registry.register(Grep())
+    registry.register(Glob(file_worker=file_worker))
+    registry.register(Grep(file_worker=file_worker))
     return registry

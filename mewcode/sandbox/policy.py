@@ -24,6 +24,7 @@ class SandboxPolicy:
     session_tmp: Path
     protected_paths: tuple[Path, ...] = ()
     deny_read: tuple[Path, ...] = ()
+    additional_writable_paths: tuple[Path, ...] = ()
     network_access: bool = False
     mode: SandboxMode = SandboxMode.WORKSPACE_WRITE
 
@@ -35,8 +36,12 @@ class SandboxPolicy:
         if self.mode is SandboxMode.FULL_ACCESS:
             return ()
         if self.mode is SandboxMode.READ_ONLY:
-            return (self.session_tmp,)
-        return (*self.workspace_roots, self.session_tmp)
+            return (self.session_tmp, *self.additional_writable_paths)
+        return (
+            *self.workspace_roots,
+            self.session_tmp,
+            *self.additional_writable_paths,
+        )
 
     @classmethod
     def unrestricted(cls, cwd: str | Path) -> SandboxPolicy:

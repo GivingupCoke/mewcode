@@ -14,6 +14,7 @@ from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
+    from mewcode.file_worker import FileWorkerClient
     from mewcode.tools.file_state_cache import FileStateCache
 
 
@@ -32,10 +33,11 @@ class WriteFile(Tool):
     category = "write"
 
 
-    def __init__(self, file_cache: FileCache | None = None, file_history: Any = None, file_state_cache: FileStateCache | None = None) -> None:
+    def __init__(self, file_cache: FileCache | None = None, file_history: Any = None, file_state_cache: FileStateCache | None = None, file_worker: FileWorkerClient | None = None) -> None:
         self._cache = file_cache
         self.file_history = file_history
         self._state_cache = file_state_cache
+        self._file_worker = file_worker
 
 
     async def execute(self, params: Params) -> ToolResult:
@@ -44,6 +46,10 @@ class WriteFile(Tool):
     async def execute_authorized(
         self, params: Params, context: ToolExecutionContext | None = None
     ) -> ToolResult:
+        if self._file_worker is not None:
+            if context is None:
+                return ToolResult("Error: file worker requires an authorized execution context", True)
+            return await self._file_worker.execute(self.name, params.model_dump(), context)
         path = context.resolve_path(params.file_path) if context else Path(params.file_path)
         if self.file_history is not None:
             self.file_history.track_edit(str(path))

@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
+from mewcode.permissions import PermissionMode
+from mewcode.permissions import (
+    DangerousCommandDetector,
+    PathSandbox,
+    PermissionChecker,
+    RuleEngine,
+)
 from mewcode.file_worker import (
     FileWorkerClient,
+    FileWorkerOutcomeUnknownError,
     FileWorkerProtocolError,
     RemoteFileHistory,
 )
+from mewcode.filehistory import FileHistory
 from mewcode.sandbox import (
     BackendAvailability,
     SandboxBackend,
     SandboxConfig,
     SandboxManager,
+    SandboxUnavailableError,
+    SandboxMode,
 )
 from mewcode.tools import create_default_registry
 from mewcode.tools.base import ToolExecutionContext
@@ -214,3 +226,276 @@ async def test_file_history_runs_in_worker_and_survives_boundary_restart(
         assert target.read_text(encoding="utf-8") == "before"
     finally:
         await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_real_bubblewrap_worker_can_write_workspace_but_not_outside(
+    tmp_path: Path,
+) -> None:
+    manager = SandboxManager(
+        tmp_path,
+        SandboxConfig(enabled=True, required=True, network_access=False),
+    )
+    try:
+        try:
+            manager.initialize()
+        except SandboxUnavailableError as exc:
+            pytest.skip(str(exc))
+        worker = FileWorkerClient(manager.backend)
+        context = _context(manager, tmp_path)
+        try:
+            written = await worker.execute(
+                "WriteFile",
+                {"file_path": "inside.txt", "content": "sandboxed"},
+                context,
+            )
+            outside = await worker.execute(
+                "WriteFile",
+                {
+                    "file_path": str(tmp_path.parent / "outside.txt"),
+                    "content": "escape",
+                },
+                context,
+            )
+
+            assert not written.is_error
+            assert (tmp_path / "inside.txt").read_text(encoding="utf-8") == "sandboxed"
+            assert outside.is_error
+            assert not (tmp_path.parent / "outside.txt").exists()
+        finally:
+            await worker.close()
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_inherit_agent_secrets(
+    tmp_path: Path,
+    sandbox_manager: SandboxManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEWCODE_TEST_SECRET", "must-not-cross-worker-boundary")
+    (tmp_path / "file.txt").write_text("ok", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    try:
+        await worker.execute(
+            "ReadFile", {"file_path": "file.txt"}, _context(sandbox_manager, tmp_path)
+        )
+        environ = Path(f"/proc/{worker.pid}/environ").read_bytes()
+        assert b"MEWCODE_TEST_SECRET" not in environ
+        assert b"must-not-cross-worker-boundary" not in environ
+    finally:
+        await worker.close()
+
+
+def test_history_session_id_cannot_escape_dedicated_storage(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    worker = FileWorkerClient(sandbox_manager.backend)
+    with pytest.raises(ValueError, match="session id"):
+        worker.configure_history(
+            workspace_root=tmp_path,
+            session_id="../escape",
+            storage_root=sandbox_manager.session_tmp,
+        )
+
+
+@pytest.mark.asyncio
+async def test_write_timeout_reports_unknown_outcome(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    worker = FileWorkerClient(sandbox_manager.backend, request_timeout=0.01)
+    context = _context(sandbox_manager, tmp_path)
+    try:
+        with pytest.raises(FileWorkerOutcomeUnknownError, match="may have completed"):
+            await worker.execute(
+                "WriteFile",
+                {
+                    "file_path": "large.txt",
+                    "content": "x" * (4 * 1024 * 1024),
+                },
+                context,
+            )
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_boundary_switch_waits_for_in_flight_requests(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    first = tmp_path / "first-concurrent"
+    second = tmp_path / "second-concurrent"
+    first.mkdir()
+    second.mkdir()
+    (second / "value.txt").write_text("second", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    try:
+        in_flight = asyncio.create_task(
+            worker.request("test.sleep", {"seconds": 0.1}, _context(sandbox_manager, first))
+        )
+        await asyncio.sleep(0.02)
+        read = asyncio.create_task(
+            worker.execute(
+                "ReadFile",
+                {"file_path": "value.txt"},
+                _context(sandbox_manager, second),
+            )
+        )
+
+        await in_flight
+        result = await read
+        assert not result.is_error
+        assert "second" in result.output
+        assert worker.start_count == 2
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_history_configuration_follows_worktree_boundary(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    worktree = tmp_path / "worktree-history"
+    worktree.mkdir()
+    (worktree / "tracked.txt").write_text("before", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    worker.configure_history(
+        workspace_root=tmp_path,
+        session_id="worktree-session",
+        storage_root=sandbox_manager.session_tmp,
+    )
+    try:
+        context = _context(sandbox_manager, worktree)
+        await worker.execute("ReadFile", {"file_path": "tracked.txt"}, context)
+        result = await worker.execute(
+            "EditFile",
+            {"file_path": "tracked.txt", "old_string": "before", "new_string": "after"},
+            context,
+        )
+        assert not result.is_error
+        assert (worktree / "tracked.txt").read_text(encoding="utf-8") == "after"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_full_access_file_worker_still_launches_through_bubblewrap_policy(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    class RecordingBubblewrap(PassthroughBackend):
+        name = "bubblewrap"
+
+        def __init__(self) -> None:
+            self.policies = []
+
+        def build_command(self, argv, *, policy, cwd):
+            self.policies.append(policy)
+            return tuple(argv)
+
+    backend = RecordingBubblewrap()
+    worker = FileWorkerClient(backend)
+    context = ToolExecutionContext(
+        working_directory=str(tmp_path),
+        sandbox_policy=sandbox_manager.policy_for(PermissionMode.BYPASS, workspace_root=tmp_path),
+    )
+    (tmp_path / "value.txt").write_text("ok", encoding="utf-8")
+    try:
+        result = await worker.execute("ReadFile", {"file_path": "value.txt"}, context)
+        assert not result.is_error
+        assert backend.policies[0].mode is SandboxMode.WORKSPACE_WRITE
+        assert backend.policies[0].workspace_roots == (Path("/"),)
+    finally:
+        await worker.close()
+
+
+def test_file_history_rejects_backup_paths_outside_session_storage(
+    tmp_path: Path,
+) -> None:
+    storage = tmp_path / "storage"
+    session_dir = storage / "file-history" / "session"
+    session_dir.mkdir(parents=True)
+    outside = tmp_path / "outside-backup"
+    outside.write_text("secret", encoding="utf-8")
+    (session_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "tracked": {str(tmp_path / "target.txt"): 1},
+                "snapshots": [
+                    {
+                        "message_index": 1,
+                        "user_text": "tampered",
+                        "timestamp": 1,
+                        "backups": {
+                            str(tmp_path / "target.txt"): {
+                                "backup_path": str(outside),
+                                "version": 1,
+                                "timestamp": 1,
+                            }
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    history = FileHistory(str(tmp_path), "session", storage_root=str(storage))
+    assert history.has_snapshots() is False
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_worker_can_write_only_the_authorized_plan_file(
+    tmp_path: Path,
+) -> None:
+    plan = tmp_path / ".mewcode" / "plans" / "plan.md"
+    plan.parent.mkdir(parents=True)
+    manager = SandboxManager(
+        tmp_path,
+        SandboxConfig(enabled=True, required=True, network_access=False),
+    )
+    try:
+        try:
+            manager.initialize()
+        except SandboxUnavailableError as exc:
+            pytest.skip(str(exc))
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(),
+            mode=PermissionMode.PLAN,
+            shell_dialect="bash",
+            sandbox_manager=manager,
+        )
+        checker.plan_file_path = str(plan)
+        decision = checker.check(
+            create_default_registry().get("WriteFile"),  # type: ignore[arg-type]
+            {"file_path": str(plan), "content": "# Plan\n"},
+        )
+        assert decision.effect == "allow"
+        assert decision.execution_context is not None
+
+        worker = FileWorkerClient(manager.backend)
+        try:
+            result = await worker.execute(
+                "WriteFile",
+                {"file_path": str(plan), "content": "# Plan\n"},
+                decision.execution_context,
+            )
+            assert not result.is_error
+            assert plan.read_text(encoding="utf-8") == "# Plan\n"
+
+            other = await worker.execute(
+                "WriteFile",
+                {
+                    "file_path": str(plan.with_name("other.md")),
+                    "content": "escape",
+                },
+                decision.execution_context,
+            )
+            assert other.is_error
+            assert not plan.with_name("other.md").exists()
+        finally:
+            await worker.close()
+    finally:
+        manager.close()

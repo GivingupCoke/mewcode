@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 
 
 class FileStateCache:
@@ -19,17 +20,20 @@ class FileStateCache:
 
     def __init__(self) -> None:
         self._cache: dict[str, tuple[str, int]] = {}
+        self._lock = threading.RLock()
 
     def record(self, path: str, content: str, mtime_ns: int) -> None:
         """Record a file's content and mtime after a successful read."""
-        self._cache[path] = (content, mtime_ns)
+        with self._lock:
+            self._cache[path] = (content, mtime_ns)
 
     def check(self, path: str) -> tuple[bool, str]:
         """Check whether the file is safe to edit/write.
 
         Returns (ok, error_message). If ok is True, error_message is empty.
         """
-        entry = self._cache.get(path)
+        with self._lock:
+            entry = self._cache.get(path)
         if entry is None:
             return False, "Error: file has not been read yet. Read it first before editing."
 
@@ -52,7 +56,9 @@ class FileStateCache:
             p = Path(path)
             content = p.read_text(encoding="utf-8")
             mtime_ns = p.stat().st_mtime_ns
-            self._cache[path] = (content, mtime_ns)
+            with self._lock:
+                self._cache[path] = (content, mtime_ns)
         except OSError:
             # If we can't read it back, just remove the stale entry.
-            self._cache.pop(path, None)
+            with self._lock:
+                self._cache.pop(path, None)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 
 from mewcode.commands.registry import Command, CommandType
@@ -12,11 +13,20 @@ from mewcode.commands.registry import Command, CommandType
 
 async def _handle_rewind(ctx) -> None:
     fh = getattr(ctx.agent, "file_history", None)
-    if fh is None or not fh.has_snapshots():
+    if fh is None:
+        ctx.ui.add_system_message("No checkpoints to rewind to.")
+        return
+
+    has_snapshots = fh.has_snapshots()
+    if inspect.isawaitable(has_snapshots):
+        has_snapshots = await has_snapshots
+    if not has_snapshots:
         ctx.ui.add_system_message("No checkpoints to rewind to.")
         return
 
     snapshots = fh.get_snapshots()
+    if inspect.isawaitable(snapshots):
+        snapshots = await snapshots
 
     lines = ["⟲ Rewind — select a checkpoint:\n"]
     for i, snap in enumerate(snapshots):
@@ -56,6 +66,8 @@ async def _handle_rewind(ctx) -> None:
 
     if option == 1:
         changed = fh.rewind(idx)
+        if inspect.isawaitable(changed):
+            changed = await changed
         ctx.conversation.replace_history(ctx.conversation.history[: snap.message_index])
         ctx.ui.add_system_message(
             f"⟲ Rewound to checkpoint {idx + 1}. Restored {len(changed)} file(s) and conversation."
@@ -67,6 +79,8 @@ async def _handle_rewind(ctx) -> None:
         )
     elif option == 3:
         changed = fh.rewind(idx)
+        if inspect.isawaitable(changed):
+            changed = await changed
         ctx.ui.add_system_message(
             f"⟲ Restored {len(changed)} file(s) to checkpoint {idx + 1}. Conversation unchanged."
         )

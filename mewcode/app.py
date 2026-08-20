@@ -85,8 +85,10 @@ from mewcode.commands.handlers.skill_register import register_skill_commands
 from rich.text import Text as RichText
 from textual.theme import Theme
 from mewcode.cache import FileCache
+from mewcode.file_worker import FileWorkerClient, RemoteFileHistory
 from mewcode.tools import ToolRegistry, create_default_registry
 from mewcode.sandbox import SandboxManager
+from mewcode.tools.base import ToolExecutionContext
 from mewcode.tools.agent_tool import AgentTool
 from mewcode.tools.ask_user import AskUserEvent, AskUserTool
 from mewcode.tools.impl.tool_search import ToolSearchTool
@@ -588,12 +590,14 @@ class MewCodeApp(App):
         driver_class: type | None = None,
         shell_dialect: ShellDialect | str | None = None,
         sandbox_manager: SandboxManager | None = None,
+        file_worker: FileWorkerClient | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
         self._initial_permission_mode = permission_mode
         self._shell_dialect = shell_dialect
         self._sandbox_manager = sandbox_manager
+        self._file_worker = file_worker
         self._mcp_server_configs = mcp_servers or []
         self._mcp_policy = MCPToolPolicy(mcp_policy_config)
         self.hook_engine = hook_engine
@@ -613,11 +617,13 @@ class MewCodeApp(App):
                 if self._sandbox_manager is not None
                 else None
             ),
+            file_worker=self._file_worker,
         )
         self.agent: Agent | None = None
         self.mcp_manager: MCPManager | None = None
         self._mcp_init_task: asyncio.Task[None] | None = None
         self._mcp_boundary_task: asyncio.Task[None] | None = None
+        self._file_worker_boundary_task: asyncio.Task[None] | None = None
         self._pending_mcp_boundary: tuple[str, PermissionMode] | None = None
         self._selected_provider: ProviderConfig | None = None
         self._streaming = False
@@ -726,8 +732,25 @@ class MewCodeApp(App):
         self.session_manager.cleanup()
         self.session = self.session_manager.create()
 
-        from mewcode.filehistory import FileHistory
-        self.file_history = FileHistory(work_dir, self.session.session_id)
+        if self._file_worker is not None and self._sandbox_manager is not None:
+            self.file_history = RemoteFileHistory(
+                self._file_worker,
+                context_provider=lambda: ToolExecutionContext(
+                    working_directory=self.agent.work_dir if self.agent else work_dir,
+                    sandbox_policy=self._sandbox_manager.policy_for(
+                        self.agent.permission_mode if self.agent else self._initial_permission_mode,
+                        workspace_root=self.agent.work_dir if self.agent else work_dir,
+                    ),
+                ),
+            )
+            self.file_history.configure(
+                workspace_root=work_dir,
+                session_id=self.session.session_id,
+                storage_root=self._sandbox_manager.session_tmp,
+            )
+        else:
+            from mewcode.filehistory import FileHistory
+            self.file_history = FileHistory(work_dir, self.session.session_id)
         for tool in self.registry.list_tools():
             if hasattr(tool, "file_history"):
                 tool.file_history = self.file_history
@@ -1943,6 +1966,25 @@ class MewCodeApp(App):
         mode: PermissionMode,
     ) -> None:
         self._pending_mcp_boundary = (work_dir, mode)
+        if self._file_worker is not None:
+            if (
+                self._file_worker_boundary_task is None
+                or self._file_worker_boundary_task.done()
+            ):
+                self._file_worker_boundary_task = asyncio.create_task(
+                    self._file_worker.rebind(
+                        ToolExecutionContext(
+                            working_directory=work_dir,
+                            sandbox_policy=(
+                                self._sandbox_manager.policy_for(
+                                    mode, workspace_root=work_dir
+                                )
+                                if self._sandbox_manager is not None
+                                else None
+                            ),
+                        )
+                    )
+                )
         if self.mcp_manager is None or self._sandbox_manager is None:
             return
         if self._mcp_boundary_task is None or self._mcp_boundary_task.done():
@@ -2044,6 +2086,15 @@ class MewCodeApp(App):
 
             if self.session:
                 self.session.close()
+
+            if self._file_worker_boundary_task is not None:
+                self._file_worker_boundary_task.cancel()
+                try:
+                    await self._file_worker_boundary_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if self._file_worker is not None:
+                await self._file_worker.close()
 
             if self._sandbox_manager is not None:
                 self._sandbox_manager.close()

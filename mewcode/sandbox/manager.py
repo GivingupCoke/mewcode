@@ -149,7 +149,6 @@ class SandboxManager:
         )
         mewcode_dir = workspace / ".mewcode"
         protected = (
-            mewcode_dir,
             mewcode_dir / "config.yaml",
             mewcode_dir / "config.local.yaml",
             mewcode_dir / "permissions.yaml",
