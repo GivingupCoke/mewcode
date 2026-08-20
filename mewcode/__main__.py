@@ -12,9 +12,11 @@ import os
 import sys
 from pathlib import Path
 
-from mewcode.config import ConfigError, load_config
+from mewcode.config import ConfigError, UntrustedProjectError, load_config
+from mewcode.project_trust import ProjectTrustStore
 from mewcode.hooks import HookConfigError, HookEngine, load_hooks
 from mewcode.permissions import PermissionMode
+from mewcode.sandbox import SandboxManager, SandboxUnavailableError
 
 
 def main() -> None:
@@ -35,6 +37,11 @@ def main() -> None:
         help="Permission mode (overrides config.yaml)",
     )
     parser.add_argument(
+        "--trust-project",
+        action="store_true",
+        help="Trust the current project's executable configuration after review",
+    )
+    parser.add_argument(
         "-p",
         metavar="PROMPT",
         default=None,
@@ -43,8 +50,10 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        if args.trust_project:
+            ProjectTrustStore().trust(Path.cwd())
         config = load_config()
-    except ConfigError as e:
+    except (ConfigError, UntrustedProjectError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -57,10 +66,40 @@ def main() -> None:
         print(f"Hook config error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    hook_engine = HookEngine(hooks) if hooks else None
+    sandbox_manager = SandboxManager(Path.cwd(), config.sandbox)
+    try:
+        sandbox_status = sandbox_manager.initialize()
+    except SandboxUnavailableError as e:
+        print(f"Sandbox error: {e}", file=sys.stderr)
+        sys.exit(1)
+    if sandbox_status.warning:
+        print(f"Warning: {sandbox_status.warning}", file=sys.stderr)
+
+    hook_engine = (
+        HookEngine(
+            hooks,
+            process_executor=sandbox_manager.executor,
+            sandbox_policy=sandbox_manager.policy_for(permission_mode),
+            working_directory=Path.cwd(),
+            shell_dialect=config.shell_dialect,
+        )
+        if hooks
+        else None
+    )
 
     if args.p is not None:
-        asyncio.run(_run_prompt(config, permission_mode, hook_engine, args.p))
+        try:
+            asyncio.run(
+                _run_prompt(
+                    config,
+                    permission_mode,
+                    hook_engine,
+                    sandbox_manager,
+                    args.p,
+                )
+            )
+        finally:
+            sandbox_manager.close()
         return
 
     from mewcode.app import MewCodeApp
@@ -71,6 +110,7 @@ def main() -> None:
         permission_mode=permission_mode,
         shell_dialect=config.shell_dialect,
         mcp_servers=config.mcp_servers,
+        mcp_policy_config=config.mcp_policy,
         hook_engine=hook_engine,
         enable_fork=config.enable_fork,
         enable_verification_agent=config.enable_verification_agent,
@@ -78,11 +118,21 @@ def main() -> None:
         teammate_mode=config.teammate_mode,
         enable_coordinator_mode=config.enable_coordinator_mode,
         driver_class=NoAltScreenDriver,
+        sandbox_manager=sandbox_manager,
     )
-    app.run()
+    try:
+        app.run()
+    finally:
+        sandbox_manager.close()
 
 
-async def _run_prompt(config, permission_mode, hook_engine, prompt: str) -> None:
+async def _run_prompt(
+    config,
+    permission_mode,
+    hook_engine,
+    sandbox_manager,
+    prompt: str,
+) -> None:
     from mewcode.agent import Agent
     from mewcode.client import create_client, resolve_context_window
     from mewcode.conversation import ConversationManager
@@ -92,6 +142,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str) -> None
         PathSandbox,
         PermissionChecker,
         RuleEngine,
+        MCPToolPolicy,
     )
     from mewcode.tools import create_default_registry
     from mewcode.agents.loader import AgentLoader
@@ -114,6 +165,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str) -> None
     work_dir = os.getcwd()
     home = Path.home()
 
+    mcp_policy = MCPToolPolicy(config.mcp_policy)
     checker = PermissionChecker(
         detector=DangerousCommandDetector(),
         sandbox=PathSandbox(work_dir),
@@ -124,10 +176,15 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str) -> None
         ),
         mode=permission_mode,
         shell_dialect=config.shell_dialect,
+        mcp_policy=mcp_policy,
+        sandbox_manager=sandbox_manager,
     )
 
     instructions = load_instructions(work_dir)
-    registry = create_default_registry(shell_dialect=config.shell_dialect)
+    registry = create_default_registry(
+        shell_dialect=config.shell_dialect,
+        process_executor=sandbox_manager.executor,
+    )
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
 
     agent = Agent(

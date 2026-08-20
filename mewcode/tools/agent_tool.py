@@ -197,6 +197,11 @@ class AgentTool(Tool):
             rule_engine=RuleEngine(),
             mode=child_permissions.mode,
             shell_dialect=child_permissions.shell_dialect,
+            mcp_policy=(
+                self._parent_agent.permission_checker.mcp_policy
+                if self._parent_agent.permission_checker is not None
+                else None
+            ),
         )
 
         # 创建子 agent
@@ -400,6 +405,11 @@ class AgentTool(Tool):
             rule_engine=RuleEngine(),
             mode=child_permissions.mode,
             shell_dialect=child_permissions.shell_dialect,
+            mcp_policy=(
+                self._parent_agent.permission_checker.mcp_policy
+                if self._parent_agent.permission_checker is not None
+                else None
+            ),
         )
 
         sub_agent = AgentClass(
@@ -610,6 +620,11 @@ class AgentTool(Tool):
             rule_engine=RuleEngine(),
             mode=child_permissions.mode,
             shell_dialect=child_permissions.shell_dialect,
+            mcp_policy=(
+                self._parent_agent.permission_checker.mcp_policy
+                if self._parent_agent.permission_checker is not None
+                else None
+            ),
         )
 
         sub_agent = AgentClass(

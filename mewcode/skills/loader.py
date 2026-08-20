@@ -113,6 +113,7 @@ class SkillLoader:
             try:
                 fresh = parse_skill_file(skill.source_path)
                 fresh.is_directory = skill.is_directory
+                fresh.source_path = skill.source_path
                 self._skills[name] = fresh
                 self._cache[name] = fresh
                 return fresh

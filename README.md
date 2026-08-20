@@ -133,6 +133,11 @@ providers:
 permission_mode: default
 shell_dialect: powershell  # bash | powershell；AST 解析与命令执行共用此方言
 
+sandbox:
+  enabled: true          # 尝试启用可用的 OS 强制后端
+  required: false        # true 时后端不可用则拒绝启动，不允许降级
+  network_access: false  # Linux bubblewrap 后端默认隔离网络
+
 # 是否允许从当前对话派生子 Agent，以及是否加载 Verification 内置 Agent
 enable_fork: false
 enable_verification_agent: false
@@ -177,6 +182,28 @@ Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失�
 宿主环境快照和 PowerShell AST 中调用 Bash 的场景；最多递归 4 层，单次分析
 最多处理 64 KiB 命令。命令字符串无法解析或超过上限时，`default`、
 `dontAsk` 和 `plan` 都直接拒绝，只有显式高信任的 `bypassPermissions` 可继续。
+
+### OS 进程沙箱
+
+权限层中的 `PathAccessPolicy` 负责判断操作是否应当授权；它不是操作系统沙箱。
+MewCode 启动时会另外建立 `SandboxManager`，冻结 workspace、会话专用临时目录和
+网络策略。授权后的 Bash 与 command Hook 都通过同一个 `SandboxExecutor` 启动；
+`plan` 映射为 `read-only`，普通模式映射为 `workspace-write`，只有显式
+`bypassPermissions` 使用 `full-access`。
+
+当前平台能力如下：
+
+- Linux/WSL2（MewCode 本身运行在该环境内）：检测并自测 `bwrap`。可用时宿主
+  根目录只读、workspace 与本次
+  session 临时目录按模式授权写入、`.mewcode` 等策略文件重新覆盖为只读、常见
+  凭据目录被遮蔽，并在默认配置下隔离网络。
+- 原生 Windows 与 macOS：接口和失败关闭语义已经建立，但限制令牌/ACL/Job
+  Object 与 Seatbelt 后端尚未实现。`required: true` 会拒绝启动；
+  `required: false` 会输出明确警告并继续使用既有权限层，不能视为 OS 强制隔离。
+
+Bash、command Hook 和 stdio MCP 已接入当前 OS 沙箱后端；stdio MCP 会在权限模式
+或 Worktree 边界变化时关闭旧会话，并按新策略重连。Worktree/团队管理等其他宿主
+内部子进程仍属于后续迁移范围；HTTP MCP 和 HTTP Hook 不属于本地进程沙箱。
 
 除模式外，还可通过下列规则文件精细控制工具调用：
 
@@ -247,21 +274,52 @@ prefix_rule(
 
 ## MCP
 
-可在配置中声明 stdio 或 HTTP MCP 服务器。二者只能选择其一。
+连接与授权统一写在 `mcp` 下。每个服务器只能选择 stdio 或 HTTP 连接方式。
 
 ```yaml
-mcp_servers:
-  - name: filesystem
-    command: npx
-    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+mcp:
+  default_approval: prompt  # auto | prompt | writes | allow | deny | forbidden
+  servers:
+    filesystem:
+      command: npx
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      authorization:
+        # trusted 省略：首次连接前询问，并记住该连接指纹
+        default_approval: writes
+        tools:
+          read_file:
+            effect: read
+            approval: auto
+          write_file:
+            effect: write
+            approval: prompt
 
-  - name: remote-service
-    url: https://example.com/mcp
-    headers:
-      Authorization: "Bearer ${MCP_TOKEN}"
+    remote-service:
+      url: https://example.com/mcp
+      headers:
+        Authorization: "Bearer ${MCP_TOKEN}"
+      authorization:
+        trusted: true              # 显式预信任；false 时始终拒绝连接
+        default_approval: writes   # readOnlyHint 仅在该策略下作为放行提示
+        tools:
+          search_issues:
+            effect: read           # read | write | destructive | unknown
+            approval: allow
+          create_issue:
+            effect: write
+            approval: prompt
+          delete_repository:
+            effect: destructive
+            approval: forbidden    # 即使 bypassPermissions 也拒绝
 ```
 
-`env` 与 `headers` 的值支持 `${变量名}` 环境变量替换。MCP 服务连接后，其工具会注册给 Agent；可用 `/mcp` 检查连接状态。
+`env` 与 `headers` 的值支持 `${变量名}` 环境变量替换。MCP 服务连接后，其工具会注册给 Agent；可用 `/mcp` 检查连接状态。工具的注册名为 `mcp__<server>__<tool>`，但授权使用独立的 server/tool 身份，不依赖字符串拆分。
+
+多层配置会分别合并连接和 `authorization`：高层只写 `authorization` 时会保留低层连接，工具策略按工具名合并；高层重新声明 `command` 或 `url` 时，连接配置按服务器整体替换。最终每个 `mcp.servers` 条目必须从任一配置层得到一个有效连接。同一文件不能混用新的 `mcp` 与旧的 `mcp_servers` / `mcp_policy`；旧格式暂时继续兼容，便于已有配置迁移。
+
+服务信任有三种配置语义：`trusted: true` 表示配置已显式预信任，直接连接；`trusted: false` 表示硬拒绝；省略 `trusted` 则在首次连接前弹出服务级确认。接受结果保存到 `~/.mewcode/mcp-trust.yaml`，只绑定服务名和连接指纹；stdio 命令或参数、HTTP URL 改变后会再次询问。拒绝、无法交互或确认过程异常时都不会建立连接。
+
+服务连接后，`default` 会对未知或写入型 MCP 工具询问，并提供“仅本次 / 本会话 / 始终允许”。“始终允许”保存到 `~/.mewcode/mcp-rules.yaml`，只记录 server、tool 和连接目标指纹，不保存调用参数或凭据。`dontAsk` 对没有显式安全策略的 MCP 工具直接拒绝；`plan` 只允许配置中明确标记为 `read` 的工具；`bypassPermissions` 自动允许已经确认可信的服务，但仍不能绕过未确认信任、`trusted: false` 和 `forbidden`。MCP 服务提供的 `readOnlyHint` 等注解只是提示，服务器/工具级配置优先。
 
 ## Skill 与子 Agent
 
@@ -344,7 +402,8 @@ mewcode/
 │   ├── teams/                # Agent 团队协作
 │   ├── worktree/             # Git Worktree 管理
 │   ├── mcp/                  # MCP 客户端与工具包装
-│   ├── permissions/          # 权限模式、规则和路径沙箱
+│   ├── permissions/          # 权限模式、规则和路径访问策略
+│   ├── sandbox/              # 进程执行器、运行时策略和 OS 后端
 │   ├── skills/               # Skill 加载和执行
 │   ├── memory/               # 记忆、会话和项目指令
 │   └── hooks/                # 生命周期 Hook

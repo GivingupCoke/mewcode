@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from enum import Enum
+from pathlib import Path
+
+
+class SandboxMode(str, Enum):
+    READ_ONLY = "read-only"
+    WORKSPACE_WRITE = "workspace-write"
+    FULL_ACCESS = "full-access"
+
+
+@dataclass(frozen=True)
+class SandboxConfig:
+    enabled: bool = True
+    required: bool = False
+    network_access: bool = False
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    workspace_roots: tuple[Path, ...]
+    session_tmp: Path
+    protected_paths: tuple[Path, ...] = ()
+    deny_read: tuple[Path, ...] = ()
+    network_access: bool = False
+    mode: SandboxMode = SandboxMode.WORKSPACE_WRITE
+
+    def with_mode(self, mode: SandboxMode) -> SandboxPolicy:
+        return replace(self, mode=mode)
+
+    @property
+    def writable_roots(self) -> tuple[Path, ...]:
+        if self.mode is SandboxMode.FULL_ACCESS:
+            return ()
+        if self.mode is SandboxMode.READ_ONLY:
+            return (self.session_tmp,)
+        return (*self.workspace_roots, self.session_tmp)
+
+    @classmethod
+    def unrestricted(cls, cwd: str | Path) -> SandboxPolicy:
+        root = Path(cwd).expanduser().resolve(strict=False)
+        return cls(
+            workspace_roots=(root,),
+            session_tmp=root,
+            network_access=True,
+            mode=SandboxMode.FULL_ACCESS,
+        )

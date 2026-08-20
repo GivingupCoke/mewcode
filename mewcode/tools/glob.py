@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from mewcode.tools.base import SKIP_DIRS, Tool, ToolResult
+from mewcode.tools.base import SKIP_DIRS, Tool, ToolExecutionContext, ToolResult
 
 
 class Params(BaseModel):
@@ -26,7 +26,12 @@ class Glob(Tool):
 
 
     async def execute(self, params: Params) -> ToolResult:
-        base = Path(params.path)
+        return await self.execute_authorized(params)
+
+    async def execute_authorized(
+        self, params: Params, context: ToolExecutionContext | None = None
+    ) -> ToolResult:
+        base = context.resolve_path(params.path) if context else Path(params.path)
         if not base.exists():
             return ToolResult(output=f"Error: path not found: {params.path}", is_error=True)
 
@@ -42,4 +47,3 @@ class Glob(Tool):
         if not matches:
             return ToolResult(output="No files matched the pattern.")
         return ToolResult(output="\n".join(matches))
-

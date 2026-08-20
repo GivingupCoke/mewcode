@@ -15,17 +15,32 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from mewcode.config import MCPServerConfig, build_child_env, resolve_env_vars
+from mewcode.sandbox import SandboxBackend, SandboxPolicy
 
 logger = logging.getLogger(__name__)
 
 
 class MCPClient:
-    def __init__(self, config: MCPServerConfig) -> None:
+    def __init__(
+        self,
+        config: MCPServerConfig,
+        *,
+        sandbox_backend: SandboxBackend | None = None,
+        sandbox_policy: SandboxPolicy | None = None,
+    ) -> None:
+        if config.is_stdio and sandbox_backend is None and sandbox_policy is None:
+            raise ValueError("stdio MCP requires an explicit sandbox boundary")
+        if (sandbox_backend is None) != (sandbox_policy is None):
+            raise ValueError(
+                "stdio MCP sandbox requires both a backend and a policy"
+            )
         self.config = config
         self.name = config.name
         self._session: ClientSession | None = None
         self._stack: AsyncExitStack | None = None
         self._alive = False
+        self._sandbox_backend = sandbox_backend
+        self._sandbox_policy = sandbox_policy
 
 
     @property
@@ -62,17 +77,48 @@ class MCPClient:
         assert self._stack is not None
         assert self.config.command is not None
 
-        params = StdioServerParameters(
-            command=self.config.command,
-            args=self.config.args,
-            env=build_child_env(self.config.env),
-        )
+        params = self._stdio_parameters()
         devnull = open(os.devnull, "w")
         self._stack.callback(devnull.close)
         read, write = await self._stack.enter_async_context(
             stdio_client(params, errlog=devnull)
         )
         return read, write
+
+    def _stdio_parameters(self) -> StdioServerParameters:
+        assert self.config.command is not None
+        argv = (self.config.command, *self.config.args)
+        cwd = None
+        if self._sandbox_policy is not None and self._sandbox_backend is not None:
+            workspace = self._sandbox_policy.workspace_roots[0]
+            argv = self._sandbox_backend.build_command(
+                argv,
+                policy=self._sandbox_policy,
+                cwd=workspace,
+            )
+            cwd = str(workspace)
+        return StdioServerParameters(
+            command=argv[0],
+            args=list(argv[1:]),
+            env=build_child_env(self.config.env),
+            cwd=cwd,
+        )
+
+    def set_sandbox_boundary(
+        self,
+        backend: SandboxBackend | None,
+        policy: SandboxPolicy | None,
+    ) -> None:
+        if (backend is None) != (policy is None):
+            raise ValueError(
+                "stdio MCP sandbox requires both a backend and a policy"
+            )
+        if self._alive:
+            raise RuntimeError(
+                "cannot replace the stdio MCP sandbox while the client is connected"
+            )
+        self._sandbox_backend = backend
+        self._sandbox_policy = policy
 
     async def _connect_http(self) -> tuple[Any, Any]:
         assert self._stack is not None

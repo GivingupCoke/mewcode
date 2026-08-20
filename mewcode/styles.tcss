@@ -214,13 +214,13 @@ AskUserDialog {
 
 /* --- Inline Permission Widget --- */
 
-#perm-inline {
+#perm-inline, #mcp-trust-inline {
     height: auto;
     padding: 0 0;
     margin: 0 0;
 }
 
-#perm-content {
+#perm-content, #mcp-trust-content {
     padding: 0 0;
 }
 

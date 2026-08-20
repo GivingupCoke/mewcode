@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Any, AsyncIterator
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -230,6 +231,32 @@ class TestConditionGroupEvaluate:
 # ---------------------------------------------------------------------------
 
 class TestCommandExecutor:
+    @pytest.mark.asyncio
+    async def test_routes_command_through_supplied_process_executor(self, tmp_path):
+        from mewcode.hooks.executors import execute_command
+        from mewcode.sandbox import ProcessResult, SandboxPolicy
+
+        calls = []
+
+        class RecordingExecutor:
+            async def run(self, argv, *, policy, cwd, env, timeout):
+                calls.append((tuple(argv), policy, cwd, env, timeout))
+                return ProcessResult(b"hooked", b"", 0)
+
+        policy = SandboxPolicy.unrestricted(tmp_path)
+        result = await execute_command(
+            Action(type="command", command="echo hello"),
+            HookContext(),
+            process_executor=RecordingExecutor(),
+            sandbox_policy=policy,
+            working_directory=tmp_path,
+            shell_dialect="powershell" if os.name == "nt" else "bash",
+        )
+
+        assert result.success is True
+        assert result.output == "hooked"
+        assert calls and calls[0][1] is policy
+
     @pytest.mark.asyncio
     async def test_normal_execution(self):
         from mewcode.hooks.executors import execute_command
@@ -461,6 +488,40 @@ class TestHookEngine:
         ctx = HookContext(event_name="pre_tool_use", tool_name="WriteFile")
         result = await engine.run_pre_tool_hooks(ctx)
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_run_pre_tool_hooks_fails_closed_on_action_exception(self):
+        h = self._make_hook(
+            id="broken",
+            event="pre_tool_use",
+            action=Action(type="command", command="echo never"),
+        )
+        engine = HookEngine([h])
+        engine._execute_action = AsyncMock(side_effect=RuntimeError("hook crashed"))
+        ctx = HookContext(event_name="pre_tool_use", tool_name="WriteFile")
+
+        result = await engine.run_pre_tool_hooks(ctx)
+
+        assert isinstance(result, ToolRejectedError)
+        assert "hook crashed" in result.reason
+
+    @pytest.mark.asyncio
+    async def test_run_pre_tool_hooks_fails_closed_on_unsuccessful_action(self):
+        h = self._make_hook(
+            id="failed",
+            event="pre_tool_use",
+            action=Action(type="command", command="exit 1"),
+        )
+        engine = HookEngine([h])
+        engine._execute_action = AsyncMock(
+            return_value=ActionResult(output="exit status 1", success=False)
+        )
+        ctx = HookContext(event_name="pre_tool_use", tool_name="WriteFile")
+
+        result = await engine.run_pre_tool_hooks(ctx)
+
+        assert isinstance(result, ToolRejectedError)
+        assert "exit status 1" in result.reason
 
     @pytest.mark.asyncio
     async def test_prompt_message_collection(self):

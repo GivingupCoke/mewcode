@@ -11,7 +11,18 @@ from pathlib import Path
 
 import yaml
 
+from mewcode.project_trust import (
+    ProjectTrustStore,
+    UntrustedProjectError,
+    project_requires_trust,
+)
+from mewcode.permissions.mcp_policy import (
+    MCPPolicyConfig,
+    MCPServerPolicyConfig,
+    MCPToolPolicyConfig,
+)
 from mewcode.shell_analysis import ShellDialect, default_shell_dialect
+from mewcode.sandbox import SandboxConfig
 
 from .validator import (
     ConfigError,
@@ -123,6 +134,18 @@ class MCPServerConfig:
         return self.command is not None
 
 
+@dataclass(frozen=True)
+class MCPServerPolicyPresence:
+    trusted: bool = False
+    default_approval: bool = False
+
+
+@dataclass(frozen=True)
+class MCPPolicyPresence:
+    default_approval: bool = False
+    servers: dict[str, MCPServerPolicyPresence] = field(default_factory=dict)
+
+
 @dataclass
 class WorktreeConfig:
     symlink_directories: list[str] = field(default_factory=lambda: ["node_modules", ".venv", "vendor"])
@@ -136,7 +159,15 @@ class AppConfig:
     permission_mode: str = "default"
     shell_dialect: ShellDialect = field(default_factory=default_shell_dialect)
     shell_dialect_explicit: bool = field(default=False, repr=False)
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    sandbox_explicit: bool = field(default=False, repr=False)
     mcp_servers: list[MCPServerConfig] = field(default_factory=list)
+    mcp_policy: MCPPolicyConfig = field(default_factory=MCPPolicyConfig)
+    mcp_policy_explicit: bool = field(default=False, repr=False)
+    mcp_policy_presence: MCPPolicyPresence = field(
+        default_factory=MCPPolicyPresence, repr=False
+    )
+    mcp_declared_servers: set[str] = field(default_factory=set, repr=False)
     raw_hooks: list[dict] = field(default_factory=list)
     enable_fork: bool = False
     enable_verification_agent: bool = False
@@ -179,6 +210,34 @@ def _load_single_file(path: Path) -> AppConfig:
         for s in validated["mcp_servers"]
     ]
 
+    raw_mcp_policy = validated["mcp_policy"]
+    mcp_policy = MCPPolicyConfig(
+        default_approval=raw_mcp_policy["default_approval"],
+        servers={
+            server_name: MCPServerPolicyConfig(
+                trusted=server["trusted"],
+                default_approval=server["default_approval"],
+                tools={
+                    tool_name: MCPToolPolicyConfig(
+                        effect=tool["effect"], approval=tool["approval"]
+                    )
+                    for tool_name, tool in server["tools"].items()
+                },
+            )
+            for server_name, server in raw_mcp_policy["servers"].items()
+        },
+    )
+    mcp_policy_presence = MCPPolicyPresence(
+        default_approval=raw_mcp_policy["default_approval_explicit"],
+        servers={
+            server_name: MCPServerPolicyPresence(
+                trusted=server["trusted_explicit"],
+                default_approval=server["default_approval_explicit"],
+            )
+            for server_name, server in raw_mcp_policy["servers"].items()
+        },
+    )
+
     wt = validated["worktree"]
     worktree_cfg = WorktreeConfig(
         symlink_directories=wt["symlink_directories"],
@@ -191,7 +250,13 @@ def _load_single_file(path: Path) -> AppConfig:
         permission_mode=validated["permission_mode"],
         shell_dialect=ShellDialect(validated["shell_dialect"]),
         shell_dialect_explicit="shell_dialect" in raw,
+        sandbox=SandboxConfig(**validated["sandbox"]),
+        sandbox_explicit="sandbox" in raw,
         mcp_servers=mcp_servers,
+        mcp_policy=mcp_policy,
+        mcp_policy_explicit=validated["mcp_policy_explicit"],
+        mcp_policy_presence=mcp_policy_presence,
+        mcp_declared_servers=set(validated["mcp_declared_servers"]),
         raw_hooks=validated["hooks"],
         enable_fork=validated["enable_fork"],
         enable_verification_agent=validated["enable_verification_agent"],
@@ -209,6 +274,9 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     if override.shell_dialect_explicit:
         base.shell_dialect = override.shell_dialect
         base.shell_dialect_explicit = True
+    if override.sandbox_explicit:
+        base.sandbox = override.sandbox
+        base.sandbox_explicit = True
 
     if override.mcp_servers:
         by_name = {s.name: i for i, s in enumerate(base.mcp_servers)}
@@ -218,6 +286,81 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
             else:
                 base.mcp_servers.append(s)
                 by_name[s.name] = len(base.mcp_servers) - 1
+
+    if override.mcp_policy_explicit:
+        merged_default = (
+            override.mcp_policy.default_approval
+            if override.mcp_policy_presence.default_approval
+            else base.mcp_policy.default_approval
+        )
+        merged_servers = dict(base.mcp_policy.servers)
+        merged_presence = dict(base.mcp_policy_presence.servers)
+        for name, override_server in override.mcp_policy.servers.items():
+            override_presence = override.mcp_policy_presence.servers.get(
+                name, MCPServerPolicyPresence(trusted=True, default_approval=True)
+            )
+            base_server = merged_servers.get(name)
+            if base_server is None:
+                merged_servers[name] = MCPServerPolicyConfig(
+                    trusted=override_server.trusted,
+                    default_approval=(
+                        override_server.default_approval
+                        if override_presence.default_approval
+                        else merged_default
+                    ),
+                    tools=dict(override_server.tools),
+                )
+                merged_presence[name] = override_presence
+                continue
+
+            base_presence = merged_presence.get(
+                name, MCPServerPolicyPresence(trusted=True, default_approval=True)
+            )
+            merged_servers[name] = MCPServerPolicyConfig(
+                trusted=(
+                    override_server.trusted
+                    if override_presence.trusted
+                    else base_server.trusted
+                ),
+                default_approval=(
+                    override_server.default_approval
+                    if override_presence.default_approval
+                    else base_server.default_approval
+                ),
+                tools={**base_server.tools, **override_server.tools},
+            )
+            merged_presence[name] = MCPServerPolicyPresence(
+                trusted=base_presence.trusted or override_presence.trusted,
+                default_approval=(
+                    base_presence.default_approval
+                    or override_presence.default_approval
+                ),
+            )
+
+        for name, server in list(merged_servers.items()):
+            presence = merged_presence.get(
+                name, MCPServerPolicyPresence(trusted=True, default_approval=True)
+            )
+            if not presence.default_approval:
+                merged_servers[name] = MCPServerPolicyConfig(
+                    trusted=server.trusted,
+                    default_approval=merged_default,
+                    tools=server.tools,
+                )
+
+        base.mcp_policy = MCPPolicyConfig(
+            default_approval=merged_default,
+            servers=merged_servers,
+        )
+        base.mcp_policy_presence = MCPPolicyPresence(
+            default_approval=(
+                base.mcp_policy_presence.default_approval
+                or override.mcp_policy_presence.default_approval
+            ),
+            servers=merged_presence,
+        )
+        base.mcp_policy_explicit = True
+    base.mcp_declared_servers.update(override.mcp_declared_servers)
 
     base.raw_hooks.extend(override.raw_hooks)
     if override.enable_fork:
@@ -231,19 +374,46 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     return base
 
 
-def load_config(path: Path | None = None) -> AppConfig:
+def _validate_final_mcp_config(config: AppConfig) -> AppConfig:
+    connected = {server.name for server in config.mcp_servers}
+    missing = sorted(config.mcp_declared_servers - connected)
+    if missing:
+        raise ConfigError(
+            f"MCP server '{missing[0]}' has no connection after config merging; "
+            "configure either 'command' or 'url'"
+        )
+    return config
+
+
+def load_config(
+    path: Path | None = None,
+    *,
+    project_root: Path | None = None,
+    trust_store: ProjectTrustStore | None = None,
+) -> AppConfig:
     if path is not None:
         if not path.exists():
             raise ConfigError(f"Config file not found: {path}")
-        return _load_single_file(path)
+        return _validate_final_mcp_config(_load_single_file(path))
 
-    cwd = Path.cwd()
+    cwd = (project_root or Path.cwd()).expanduser().resolve()
     home = Path.home()
-    candidates = [
-        home / ".mewcode" / "config.yaml",
+    user_config = home / ".mewcode" / "config.yaml"
+    project_configs = [
         cwd / ".mewcode" / "config.yaml",
         cwd / ".mewcode" / "config.local.yaml",
     ]
+    existing_project_configs = [p for p in project_configs if p.exists()]
+    requires_project_trust = project_requires_trust(cwd)
+    active_trust_store = trust_store or ProjectTrustStore()
+    if requires_project_trust and not active_trust_store.is_trusted(cwd):
+        names = ", ".join(str(p) for p in existing_project_configs) or str(cwd)
+        raise UntrustedProjectError(
+            f"Project configuration is not trusted: {names}. "
+            "Review it and run mewcode --trust-project explicitly."
+        )
+
+    candidates = [user_config, *project_configs]
 
     merged: AppConfig | None = None
     for p in candidates:
@@ -255,9 +425,14 @@ def load_config(path: Path | None = None) -> AppConfig:
         else:
             merged = _merge_config(merged, layer)
 
+    if requires_project_trust and not active_trust_store.is_trusted(cwd):
+        raise UntrustedProjectError(
+            "Project configuration changed while it was being loaded; trust was revoked."
+        )
+
     if merged is None:
         raise ConfigError(
             "No config file found. Expected .mewcode/config.yaml "
             "in project or ~/.mewcode/config.yaml"
         )
-    return merged
+    return _validate_final_mcp_config(merged)

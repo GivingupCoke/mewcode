@@ -9,6 +9,7 @@ from textual.binding import Binding
 from textual.containers import Vertical
 from textual.message import Message
 from textual.widgets import Static
+from rich.markup import escape
 
 from mewcode.agent import PermissionResponse
 
@@ -16,6 +17,13 @@ from mewcode.agent import PermissionResponse
 _PERM_OPTIONS = [
     ("Yes", PermissionResponse.ALLOW),
     ("Yes, and don't ask again for this pattern", PermissionResponse.ALLOW_ALWAYS),
+    ("No", PermissionResponse.DENY),
+]
+
+_MCP_PERM_OPTIONS = [
+    ("Yes, once", PermissionResponse.ALLOW),
+    ("Yes, for this session", PermissionResponse.ALLOW_SESSION),
+    ("Yes, always for this server and tool", PermissionResponse.ALLOW_ALWAYS),
     ("No", PermissionResponse.DENY),
 ]
 
@@ -41,10 +49,18 @@ class InlinePermissionWidget(Vertical, can_focus=True):
             super().__init__()
             self.response = response
 
-    def __init__(self, tool_name: str, description: str, **kwargs) -> None:
+    def __init__(
+        self,
+        tool_name: str,
+        description: str,
+        *,
+        allow_session: bool = False,
+        **kwargs,
+    ) -> None:
         super().__init__(id="perm-inline", **kwargs)
         self._tool_name = tool_name
         self._description = description
+        self._options = _MCP_PERM_OPTIONS if allow_session else _PERM_OPTIONS
         self._cursor = 0
 
     def compose(self) -> ComposeResult:
@@ -61,7 +77,7 @@ class InlinePermissionWidget(Vertical, can_focus=True):
         lines.append("  [dim]This command requires approval[/dim]\n")
         lines.append("  Do you want to proceed?\n")
 
-        for i, (label, _resp) in enumerate(_PERM_OPTIONS):
+        for i, (label, _resp) in enumerate(self._options):
             if i == self._cursor:
                 lines.append(f" [bold cyan]❯[/bold cyan] {i + 1}. [bold]{label}[/bold]")
             else:
@@ -80,14 +96,86 @@ class InlinePermissionWidget(Vertical, can_focus=True):
             self._refresh()
 
     def action_cursor_down(self) -> None:
-        if self._cursor < len(_PERM_OPTIONS) - 1:
+        if self._cursor < len(self._options) - 1:
             self._cursor += 1
             self._refresh()
 
     def action_select(self) -> None:
-        _, response = _PERM_OPTIONS[self._cursor]
+        _, response = self._options[self._cursor]
         self.post_message(self.Responded(response))
 
 
     def action_deny(self) -> None:
         self.post_message(self.Responded(PermissionResponse.DENY))
+
+
+class InlineMCPServerTrustWidget(Vertical, can_focus=True):
+    """First-connection confirmation shown before an MCP transport is opened."""
+
+    BINDINGS = [
+        Binding("up", "cursor_up", "Up", priority=True),
+        Binding("down", "cursor_down", "Down", priority=True),
+        Binding("enter", "select", "Select", priority=True),
+        Binding("escape", "deny", "Deny", priority=True),
+    ]
+    _OPTIONS = (("Trust and connect", True), ("Don't connect", False))
+
+    class Responded(Message):
+        def __init__(self, approved: bool) -> None:
+            super().__init__()
+            self.approved = approved
+
+    def __init__(
+        self,
+        *,
+        server_name: str,
+        connection: str,
+        **kwargs,
+    ) -> None:
+        super().__init__(id="mcp-trust-inline", **kwargs)
+        self._server_name = server_name
+        self._connection = connection
+        self._cursor = 0
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._build_content(), id="mcp-trust-content")
+
+    def on_mount(self) -> None:
+        self.focus()
+
+    def _build_content(self) -> str:
+        lines = [
+            "\n  [bold yellow]Trust MCP server?[/bold yellow]\n",
+            f"    Server: [bold]{escape(self._server_name)}[/bold]",
+            f"    Connection: {escape(self._connection)}\n",
+            "  [dim]The server is started only after approval. "
+            "Header and environment values are not shown.[/dim]\n",
+        ]
+        for index, (label, _approved) in enumerate(self._OPTIONS):
+            if index == self._cursor:
+                lines.append(
+                    f" [bold cyan]❯[/bold cyan] {index + 1}. [bold]{label}[/bold]"
+                )
+            else:
+                lines.append(f"   {index + 1}. [dim]{label}[/dim]")
+        return "\n".join(lines)
+
+    def _refresh(self) -> None:
+        self.query_one("#mcp-trust-content", Static).update(self._build_content())
+
+    def action_cursor_up(self) -> None:
+        if self._cursor > 0:
+            self._cursor -= 1
+            self._refresh()
+
+    def action_cursor_down(self) -> None:
+        if self._cursor < len(self._OPTIONS) - 1:
+            self._cursor += 1
+            self._refresh()
+
+    def action_select(self) -> None:
+        _, approved = self._OPTIONS[self._cursor]
+        self.post_message(self.Responded(approved))
+
+    def action_deny(self) -> None:
+        self.post_message(self.Responded(False))

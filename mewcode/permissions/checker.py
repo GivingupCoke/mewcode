@@ -7,10 +7,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mewcode.permissions.dangerous import DangerousCommandDetector
 from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
+from mewcode.permissions.mcp_policy import MCPToolPolicy
 from mewcode.permissions.resources import AccessKind, is_sensitive_environment
 from mewcode.permissions.rules import RuleEngine, extract_content, extract_path_targets
 from mewcode.permissions.sandbox import PathSandbox
@@ -22,6 +23,9 @@ from mewcode.shell_analysis import (
     shell_environment,
 )
 from mewcode.tools.base import Tool, ToolExecutionContext
+
+if TYPE_CHECKING:
+    from mewcode.sandbox import SandboxManager
 
 _PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion", "ExitPlanMode"})
 
@@ -43,12 +47,16 @@ class PermissionChecker:
         rule_engine: RuleEngine,
         mode: PermissionMode = PermissionMode.DEFAULT,
         shell_dialect: ShellDialect | str | None = None,
+        mcp_policy: MCPToolPolicy | None = None,
+        sandbox_manager: SandboxManager | None = None,
     ) -> None:
         self.detector = detector
         self.sandbox = sandbox
         self.rule_engine = rule_engine
         self.mode = mode
         self.shell_dialect = ShellDialect(shell_dialect or default_shell_dialect())
+        self.mcp_policy = mcp_policy or MCPToolPolicy()
+        self.sandbox_manager = sandbox_manager
         self.plan_file_path: str = ""
 
 
@@ -56,7 +64,7 @@ class PermissionChecker:
         content = extract_content(tool.name, arguments)
         bypass_permissions = self.mode is PermissionMode.BYPASS
         plan_exception = False
-        execution_context = None
+        execution_context = self._execution_context()
 
         # Layer 0: 识别 Plan 模式的极少数例外，安全边界仍需继续检查。
         if self.mode == PermissionMode.PLAN:
@@ -71,6 +79,19 @@ class PermissionChecker:
             hit, reason = self.detector.detect(content)
             if hit:
                 return Decision(effect="deny", reason=f"危险命令拦截: {reason}")
+
+        # MCP 是外部服务操作，必须在文件/Shell 通用分类之前走独立策略。
+        if getattr(tool, "authorization_kind", "generic") == "mcp":
+            identity = getattr(tool, "mcp_identity", None)
+            hints = getattr(tool, "mcp_hints", None)
+            if identity is None or hints is None:
+                return Decision(effect="deny", reason="MCP 工具身份或注解缺失")
+            mcp_decision = self.mcp_policy.evaluate(identity, hints, self.mode)
+            return Decision(
+                effect=mcp_decision.effect,
+                reason=f"MCP: {mcp_decision.reason}",
+                execution_context=execution_context,
+            )
 
         # Layer 2: 专用工具和 Shell 的文件/环境资源统一授权。
         sensitive_resource = False
@@ -103,8 +124,13 @@ class PermissionChecker:
                 requested_environment,
                 allow_sensitive_requested=bypass_permissions,
             )
-            execution_context = ToolExecutionContext.from_environment(
+            authorized_environment = self._sandbox_environment(
                 authorized_environment
+            )
+            execution_context = ToolExecutionContext.from_environment(
+                authorized_environment,
+                working_directory=str(self.sandbox.project_root.resolve()),
+                sandbox_policy=self._sandbox_policy(),
             )
             for name in requested_environment:
                 value = authorized_environment.get(name)
@@ -148,6 +174,18 @@ class PermissionChecker:
                     reason="Shell 资源路径无法静态确定，为保证沙箱边界已拒绝",
                 )
 
+            # 第一阶段保持原有授权 UX：即使强制后端可用，也不扩大 dontAsk。
+            # 后端缺失/显式关闭时，这条保守规则仍是必要的失败关闭边界。
+            if (
+                self.mode is PermissionMode.DONT_ASK
+                and shell_analysis.risk is not ShellRisk.READ_ONLY
+            ):
+                return Decision(
+                    effect="deny",
+                    reason="权限模式 dontAsk 拒绝无法证明为只读的 Shell 命令",
+                    execution_context=execution_context,
+                )
+
         # Layer 3: 规则引擎匹配
         rule_result = self.rule_engine.evaluate(
             tool.name, content, shell_analysis=shell_analysis
@@ -170,7 +208,11 @@ class PermissionChecker:
         # Plan 是确定性的二元权限：可证明安全则放行，其余拒绝，不产生权限弹窗。
         if self.mode == PermissionMode.PLAN:
             if plan_exception:
-                return Decision(effect="allow", reason="Plan mode: allowed exception")
+                return Decision(
+                    effect="allow",
+                    reason="Plan mode: allowed exception",
+                    execution_context=execution_context,
+                )
             if sensitive_resource:
                 return Decision(effect="deny", reason="Plan mode: sensitive resource denied")
             if shell_analysis is not None:
@@ -185,7 +227,11 @@ class PermissionChecker:
                     reason="Plan mode: shell command is not proven read-only",
                 )
             if tool.category == "read":
-                return Decision(effect="allow", reason="Plan mode: read tool allowed")
+                return Decision(
+                    effect="allow",
+                    reason="Plan mode: read tool allowed",
+                    execution_context=execution_context,
+                )
             return Decision(effect="deny", reason="权限模式 plan 拒绝")
 
         if sensitive_resource and not bypass_permissions:
@@ -253,3 +299,48 @@ class PermissionChecker:
             return canonical(target_path) == canonical(self.plan_file_path)
         except (OSError, RuntimeError, ValueError):
             return False
+
+    def set_project_root(self, project_root: str | Path) -> None:
+        """Move future checks and executions to one canonical project root."""
+        self.sandbox = PathSandbox(str(Path(project_root).resolve()))
+
+    def _sandbox_policy(self):
+        if self.sandbox_manager is None:
+            return None
+        return self.sandbox_manager.policy_for(
+            self.mode,
+            workspace_root=self.sandbox.project_root,
+        )
+
+    def _execution_context(self) -> ToolExecutionContext:
+        return ToolExecutionContext(
+            working_directory=str(self.sandbox.project_root.resolve()),
+            sandbox_policy=self._sandbox_policy(),
+        )
+
+    def _sandbox_environment(self, environment: dict[str, str]) -> dict[str, str]:
+        policy = self._sandbox_policy()
+        if policy is None or self.mode is PermissionMode.BYPASS:
+            return environment
+        sanitized = dict(environment)
+        session_tmp = str(policy.session_tmp)
+        sanitized["TMPDIR"] = session_tmp
+        sanitized["TMP"] = session_tmp
+        sanitized["TEMP"] = session_tmp
+        return sanitized
+
+    def derive(
+        self,
+        *,
+        project_root: str | Path | None = None,
+        mode: PermissionMode | None = None,
+    ) -> PermissionChecker:
+        return PermissionChecker(
+            detector=self.detector,
+            sandbox=PathSandbox(str(project_root or self.sandbox.project_root)),
+            rule_engine=self.rule_engine,
+            mode=mode or self.mode,
+            shell_dialect=self.shell_dialect,
+            mcp_policy=self.mcp_policy,
+            sandbox_manager=self.sandbox_manager,
+        )

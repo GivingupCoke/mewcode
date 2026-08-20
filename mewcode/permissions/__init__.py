@@ -19,7 +19,18 @@ from mewcode.permissions.rules import (
     parse_exec_policy,
     parse_rule,
 )
-from mewcode.permissions.sandbox import PathSandbox
+from mewcode.permissions.sandbox import PathAccessPolicy, PathSandbox
+from mewcode.permissions.mcp_policy import (
+    MCPPolicyConfig,
+    MCPRuleStore,
+    MCPServerIdentity,
+    MCPServerPolicyConfig,
+    MCPServerTrustStore,
+    MCPToolHints,
+    MCPToolIdentity,
+    MCPToolPolicy,
+    MCPToolPolicyConfig,
+)
 from mewcode.shell_analysis import ShellDialect
 
 
@@ -29,6 +40,16 @@ __all__ = [
     "DangerousCommandDetector",
     "AccessKind",
     "PathSandbox",
+    "PathAccessPolicy",
+    "MCPPolicyConfig",
+    "MCPRuleStore",
+    "MCPServerIdentity",
+    "MCPServerPolicyConfig",
+    "MCPServerTrustStore",
+    "MCPToolHints",
+    "MCPToolIdentity",
+    "MCPToolPolicy",
+    "MCPToolPolicyConfig",
     "HostExecutable",
     "PrefixRule",
     "PermissionChecker",

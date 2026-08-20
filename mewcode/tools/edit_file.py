@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
@@ -40,10 +40,14 @@ class EditFile(Tool):
 
 
     async def execute(self, params: Params) -> ToolResult:
-        if self.file_history is not None:
-            self.file_history.track_edit(params.file_path)
+        return await self.execute_authorized(params)
 
-        path = Path(params.file_path)
+    async def execute_authorized(
+        self, params: Params, context: ToolExecutionContext | None = None
+    ) -> ToolResult:
+        path = context.resolve_path(params.file_path) if context else Path(params.file_path)
+        if self.file_history is not None:
+            self.file_history.track_edit(str(path))
         if not path.exists():
             return ToolResult(output=f"Error: file not found: {params.file_path}", is_error=True)
 

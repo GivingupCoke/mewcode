@@ -25,6 +25,7 @@ from mewcode.config import (
     load_config,
     resolve_env_vars,
 )
+from mewcode.permissions import PermissionMode
 
 # ===========================================================================
 # resolve_env_vars
@@ -196,7 +197,7 @@ class TestMCPToolWrapper:
         mock_client = MagicMock(spec=MCPClient)
         wrapper = MCPToolWrapper("github", tool_def, mock_client)
 
-        assert wrapper.name == "mcp_github_search_issues"
+        assert wrapper.name == "mcp__github__search_issues"
         assert wrapper.category == "command"
         assert wrapper.description == "Search GitHub issues"
 
@@ -218,8 +219,73 @@ class TestMCPToolWrapper:
         wrapper = MCPToolWrapper("srv", tool_def, mock_client)
 
         schema = wrapper.get_schema()
-        assert schema["name"] == "mcp_srv_search"
+        assert schema["name"] == "mcp__srv__search"
         assert schema["input_schema"] == input_schema
+
+
+def test_stdio_mcp_parameters_use_the_sandbox_backend(tmp_path: Path) -> None:
+    from mewcode.mcp.client import MCPClient
+    from mewcode.sandbox import (
+        BackendAvailability,
+        SandboxBackend,
+        SandboxConfig,
+        SandboxManager,
+    )
+
+    class RecordingBackend(SandboxBackend):
+        name = "recording"
+
+        def probe(self):
+            return BackendAvailability(True)
+
+        def build_command(self, argv, *, policy, cwd):
+            assert policy.workspace_roots == (tmp_path.resolve(),)
+            assert cwd == tmp_path.resolve()
+            return ("sandbox-launcher", "--", *argv)
+
+    backend = RecordingBackend()
+    manager = SandboxManager(
+        tmp_path,
+        SandboxConfig(enabled=True, required=True),
+        backend=backend,
+    )
+    manager.initialize()
+    try:
+        client = MCPClient(
+            MCPServerConfig(name="demo", command="demo-server", args=["--stdio"]),
+            sandbox_backend=manager.backend,
+            sandbox_policy=manager.policy_for(PermissionMode.DEFAULT),
+        )
+        params = client._stdio_parameters()
+    finally:
+        manager.close()
+
+    assert params.command == "sandbox-launcher"
+    assert params.args == ["--", "demo-server", "--stdio"]
+
+
+def test_stdio_mcp_sandbox_boundary_is_atomic(tmp_path: Path) -> None:
+    from mewcode.mcp.client import MCPClient
+    from mewcode.sandbox import SandboxPolicy, UnsandboxedBackend
+
+    config = MCPServerConfig(name="demo", command="demo-server")
+    backend = UnsandboxedBackend()
+    policy = SandboxPolicy.unrestricted(tmp_path)
+
+    with pytest.raises(ValueError, match="requires an explicit sandbox boundary"):
+        MCPClient(config)
+
+    with pytest.raises(ValueError, match="both a backend and a policy"):
+        MCPClient(config, sandbox_backend=backend)
+
+    client = MCPClient(
+        config,
+        sandbox_backend=backend,
+        sandbox_policy=policy,
+    )
+    client._alive = True
+    with pytest.raises(RuntimeError, match="while the client is connected"):
+        client.set_sandbox_boundary(backend, policy)
 
 # ===========================================================================
 # _extract_text
@@ -248,6 +314,29 @@ class TestExtractText:
         content = [mcp_types.ImageContent(type="image", data="...", mimeType="image/png")]
         assert "[image: image/png]" in _extract_text(content)
 
+    def test_call_result_uses_snake_case_error_flag(self) -> None:
+        from mcp import types as mcp_types
+        from mewcode.mcp.tool_wrapper import MCPToolWrapper
+
+        client = MagicMock()
+        client.is_alive = True
+        client.call_tool = AsyncMock(
+            return_value=mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="failed")],
+                isError=True,
+            )
+        )
+        wrapper = MCPToolWrapper(
+            "srv",
+            mcp_types.Tool(name="run", inputSchema={"type": "object", "properties": {}}),
+            client,
+        )
+
+        result = asyncio.run(wrapper.execute(wrapper.params_model()))
+
+        assert result.output == "failed"
+        assert result.is_error is True
+
 # ===========================================================================
 # MCPManager：部分失败容错
 # ===========================================================================
@@ -256,6 +345,11 @@ class TestMCPManagerPartialFailure:
     @pytest.mark.asyncio
     async def test_single_server_failure_does_not_block_others(self) -> None:
         from mewcode.mcp.manager import MCPManager
+        from mewcode.permissions.mcp_policy import (
+            MCPPolicyConfig,
+            MCPServerPolicyConfig,
+            MCPToolPolicy,
+        )
         from mewcode.tools import ToolRegistry
 
         good_config = MCPServerConfig(
@@ -268,7 +362,16 @@ class TestMCPManagerPartialFailure:
             command="nonexistent_command_xyz_12345",
         )
 
-        manager = MCPManager()
+        manager = MCPManager(
+            MCPToolPolicy(
+                MCPPolicyConfig(
+                    servers={
+                        "good": MCPServerPolicyConfig(trusted=True),
+                        "bad": MCPServerPolicyConfig(trusted=True),
+                    }
+                )
+            )
+        )
         manager.load_configs([bad_config, good_config])
 
         registry = ToolRegistry()
@@ -300,4 +403,4 @@ class TestMCPManagerPartialFailure:
 
         assert len(errors) == 1
         assert "bad" in errors[0]
-        assert registry.get("mcp_good_test_tool") is not None
+        assert registry.get("mcp__good__test_tool") is not None

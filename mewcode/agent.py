@@ -141,6 +141,7 @@ class HookEvent:
 
 class PermissionResponse(Enum):
     ALLOW = "allow"
+    ALLOW_SESSION = "allow_session"
     DENY = "deny"
     ALLOW_ALWAYS = "allow_always"
 
@@ -150,6 +151,7 @@ class PermissionRequest:
     tool_name: str
     description: str
     future: asyncio.Future[PermissionResponse]
+    allow_session: bool = False
 
 
 AgentEvent = (
@@ -269,6 +271,7 @@ class _ToolExecResult:
 class _PreparedToolCall:
     call: ToolCallComplete
     tool: Tool | None = None
+    params: Any | None = None
     execution_context: ToolExecutionContext | None = None
     terminal_result: _ToolExecResult | None = None
 
@@ -360,7 +363,18 @@ class Agent:
         self.team_name: str = ""
         self._team_manager: Any = None
         self.notification_fn: Callable[[], list[str]] | None = None
+        self.execution_boundary_changed: (
+            Callable[[str, PermissionMode], None] | None
+        ) = None
         self.file_history: Any = None
+
+    def set_work_dir(self, work_dir: str) -> None:
+        """Rebind the agent and its permission boundary as one operation."""
+        resolved = str(Path(work_dir).expanduser().resolve())
+        if self.permission_checker is not None:
+            self.permission_checker.set_project_root(resolved)
+        self.work_dir = resolved
+        self._sync_hook_execution_boundary()
 
     @property
     def _transcript_path(self) -> str:
@@ -396,6 +410,25 @@ class Agent:
         self.permission_mode = mode
         if self.permission_checker:
             self.permission_checker.mode = mode
+        self._sync_hook_execution_boundary()
+
+    def _sync_hook_execution_boundary(self) -> None:
+        policy = None
+        if (
+            self.permission_checker is not None
+            and self.permission_checker.sandbox_manager is not None
+        ):
+            policy = self.permission_checker.sandbox_manager.policy_for(
+                self.permission_mode,
+                workspace_root=self.work_dir,
+            )
+        if self.hook_engine is not None:
+            self.hook_engine.set_execution_boundary(
+                working_directory=self.work_dir,
+                sandbox_policy=policy,
+            )
+        if self.execution_boundary_changed is not None:
+            self.execution_boundary_changed(self.work_dir, self.permission_mode)
 
     def activate_skill(self, name: str, prompt_body: str) -> None:
         self.active_skills[name] = prompt_body
@@ -810,12 +843,37 @@ class Agent:
             )
             return
 
+        try:
+            params = tool.params_model.model_validate(tc.arguments)
+        except ValidationError as e:
+            yield _PreparedToolCall(
+                call=tc,
+                terminal_result=_ToolExecResult(
+                    tool_id=tc.tool_id,
+                    tool_name=tc.tool_name,
+                    result=ToolResult(
+                        output=f"Parameter validation error: {e}",
+                        is_error=True,
+                    ),
+                    elapsed=time.monotonic() - start,
+                    is_unknown=False,
+                ),
+            )
+            return
+
+        canonical_arguments = params.model_dump(mode="python")
+        authorized_call = ToolCallComplete(
+            tc.tool_id,
+            tc.tool_name,
+            canonical_arguments,
+        )
+
         if self.hook_engine:
-            file_path = self._infer_file_path(tc.arguments)
+            file_path = self._infer_file_path(canonical_arguments)
             hook_ctx = self._build_hook_context(
                 "pre_tool_use",
                 tool_name=tc.tool_name,
-                tool_args=tc.arguments,
+                tool_args=canonical_arguments,
                 file_path=file_path,
             )
             rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
@@ -839,7 +897,7 @@ class Agent:
 
         execution_context = None
         if self.permission_checker:
-            decision = self.permission_checker.check(tool, tc.arguments)
+            decision = self.permission_checker.check(tool, canonical_arguments)
             execution_context = decision.execution_context
 
             if decision.effect == "deny":
@@ -861,12 +919,15 @@ class Agent:
             if decision.effect == "ask":
                 loop = asyncio.get_running_loop()
                 future: asyncio.Future[PermissionResponse] = loop.create_future()
-                desc = self._build_permission_description(tc)
+                desc = self._build_permission_description(authorized_call)
                 # 向调用方 yield 权限请求事件，由调用方处理
                 yield PermissionRequest(
                     tool_name=tc.tool_name,
                     description=desc,
                     future=future,
+                    allow_session=(
+                        getattr(tool, "authorization_kind", "generic") == "mcp"
+                    ),
                 )
                 response = await future
 
@@ -886,13 +947,46 @@ class Agent:
                     )
                     return
 
-                if response == PermissionResponse.ALLOW_ALWAYS:
+                if response in {
+                    PermissionResponse.ALLOW_SESSION,
+                    PermissionResponse.ALLOW_ALWAYS,
+                } and getattr(tool, "authorization_kind", "generic") == "mcp":
+                    identity = getattr(tool, "mcp_identity", None)
+                    if identity is None:
+                        yield _PreparedToolCall(
+                            call=tc,
+                            terminal_result=_ToolExecResult(
+                                tool_id=tc.tool_id,
+                                tool_name=tc.tool_name,
+                                result=ToolResult(
+                                    output="Permission denied: MCP 工具身份缺失",
+                                    is_error=True,
+                                ),
+                                elapsed=time.monotonic() - start,
+                                is_unknown=False,
+                            ),
+                        )
+                        return
+                    if response == PermissionResponse.ALLOW_SESSION:
+                        self.permission_checker.mcp_policy.allow_for_session(identity)
+                    else:
+                        persisted = self.permission_checker.mcp_policy.allow_always(
+                            identity
+                        )
+                        if not persisted:
+                            log.warning(
+                                "Could not persist MCP approval for %s.%s",
+                                identity.server,
+                                identity.tool,
+                            )
+
+                elif response == PermissionResponse.ALLOW_ALWAYS:
                     from mewcode.permissions.rules import (
                         Rule,
                         build_shell_prefix_rule,
                         extract_content,
                     )
-                    content = extract_content(tc.tool_name, tc.arguments)
+                    content = extract_content(tc.tool_name, canonical_arguments)
                     if tc.tool_name == "Bash":
                         rule = build_shell_prefix_rule(
                             content, self.permission_checker.shell_dialect
@@ -911,8 +1005,9 @@ class Agent:
                         self.permission_checker.rule_engine.append_local_rule(rule)
 
         yield _PreparedToolCall(
-            call=tc,
+            call=authorized_call,
             tool=tool,
+            params=params,
             execution_context=execution_context,
         )
 
@@ -927,13 +1022,10 @@ class Agent:
         start = time.monotonic()
 
         try:
-            params = tool.params_model.model_validate(tc.arguments)
+            if prepared.params is None:
+                raise RuntimeError("Tool parameters were not frozen before authorization")
             result = await tool.execute_authorized(
-                params, prepared.execution_context
-            )
-        except ValidationError as e:
-            result = ToolResult(
-                output=f"Parameter validation error: {e}", is_error=True
+                prepared.params, prepared.execution_context
             )
         except Exception as e:
             result = ToolResult(
@@ -1198,12 +1290,20 @@ class Agent:
                 is_error=True,
             )
 
+        try:
+            params = tool.params_model.model_validate(tc.arguments)
+        except ValidationError as e:
+            return ToolResult(
+                output=f"Parameter validation error: {e}", is_error=True
+            )
+        canonical_arguments = params.model_dump(mode="python")
+
         if self.hook_engine:
-            file_path = self._infer_file_path(tc.arguments)
+            file_path = self._infer_file_path(canonical_arguments)
             hook_ctx = self._build_hook_context(
                 "pre_tool_use",
                 tool_name=tc.tool_name,
-                tool_args=tc.arguments,
+                tool_args=canonical_arguments,
                 file_path=file_path,
             )
             rejection = await self.hook_engine.run_pre_tool_hooks(hook_ctx)
@@ -1215,7 +1315,7 @@ class Agent:
 
         execution_context = None
         if self.permission_checker:
-            decision = self.permission_checker.check(tool, tc.arguments)
+            decision = self.permission_checker.check(tool, canonical_arguments)
             execution_context = decision.execution_context
             if decision.effect == "deny":
                 return ToolResult(
@@ -1232,23 +1332,18 @@ class Agent:
                     )
 
         try:
-            params = tool.params_model.model_validate(tc.arguments)
             result = await tool.execute_authorized(params, execution_context)
-        except ValidationError as e:
-            result = ToolResult(
-                output=f"Parameter validation error: {e}", is_error=True
-            )
         except Exception as e:
             result = ToolResult(
                 output=f"Tool execution error: {e}", is_error=True
             )
 
         if self.hook_engine:
-            file_path = self._infer_file_path(tc.arguments)
+            file_path = self._infer_file_path(canonical_arguments)
             hook_ctx = self._build_hook_context(
                 "post_tool_use",
                 tool_name=tc.tool_name,
-                tool_args=tc.arguments,
+                tool_args=canonical_arguments,
                 file_path=file_path,
             )
             await self.hook_engine.run_hooks("post_tool_use", hook_ctx)

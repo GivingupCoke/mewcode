@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 
-class PathSandbox:
+class PathAccessPolicy:
 
 
     def __init__(
@@ -83,3 +83,7 @@ class PathSandbox:
         if p.suffix.lower() in {".key", ".pem", ".p12", ".pfx"}:
             return True
         return bool(names & {".ssh", ".aws", ".kube", ".gnupg"})
+
+
+# 向后兼容已有插件与配置；新代码应使用能准确表达职责的名称。
+PathSandbox = PathAccessPolicy

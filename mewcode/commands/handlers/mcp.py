@@ -22,8 +22,11 @@ async def handle_mcp(ctx: CommandContext) -> None:
     if mcp_mgr and hasattr(mcp_mgr, "_clients"):
         for name, client in mcp_mgr._clients.items():
             tool_names = [
-                t.name for t in ctx.agent.registry.list_tools()
-                if t.name.startswith(f"mcp__{name}__")
+                t.name
+                for t in ctx.agent.registry.list_tools()
+                if getattr(t, "authorization_kind", "") == "mcp"
+                and getattr(t, "mcp_identity", None) is not None
+                and t.mcp_identity.server == name
             ]
             lines.append(f"\n  {name}: {len(tool_names)} tools")
             for tn in tool_names[:10]:

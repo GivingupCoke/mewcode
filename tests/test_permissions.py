@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -774,6 +775,7 @@ async def test_e2e_bypass_reads_outside_path_without_prompt(tmp_path: Path):
 async def test_e2e_rule_allows_git():
     """放行 git 命令的规则可以让其无需人工介入（HITL）直接通过。"""
     tmpdir = Path(tempfile.mkdtemp())
+    subprocess.run(["git", "init"], cwd=tmpdir, capture_output=True, check=True)
     rules_file = tmpdir / ".mewcode" / "permissions.yaml"
     rules_file.parent.mkdir(parents=True)
     rules_file.write_text(yaml.dump([{"rule": "Bash(git *)", "effect": "allow"}]))

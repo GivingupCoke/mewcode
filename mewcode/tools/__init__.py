@@ -10,6 +10,7 @@ from mewcode.tools.base import Tool
 
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
+    from mewcode.sandbox import ProcessExecutor
     from mewcode.shell_analysis import ShellDialect
 
 
@@ -146,6 +147,7 @@ def create_default_registry(
     file_cache: FileCache | None = None,
     file_history: Any = None,
     shell_dialect: ShellDialect | str | None = None,
+    process_executor: ProcessExecutor | None = None,
 ) -> ToolRegistry:
     from mewcode.tools.bash import Bash
     from mewcode.tools.edit_file import EditFile
@@ -161,7 +163,7 @@ def create_default_registry(
     registry.register(ReadFile(file_cache=file_cache, file_state_cache=file_state_cache))
     registry.register(WriteFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache))
     registry.register(EditFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache))
-    registry.register(Bash(shell_dialect))
+    registry.register(Bash(shell_dialect, process_executor=process_executor))
     registry.register(Glob())
     registry.register(Grep())
     return registry

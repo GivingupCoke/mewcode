@@ -7,9 +7,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from mewcode.hooks.executors import execute_action
 from mewcode.hooks.models import ActionResult, Hook, HookContext, ToolRejectedError
+from mewcode.sandbox import ProcessExecutor, SandboxPolicy
+from mewcode.shell_analysis import ShellDialect
 
 log = logging.getLogger(__name__)
 
@@ -23,8 +26,20 @@ class HookNotification:
 
 
 class HookEngine:
-    def __init__(self, hooks: list[Hook] | None = None) -> None:
+    def __init__(
+        self,
+        hooks: list[Hook] | None = None,
+        *,
+        process_executor: ProcessExecutor | None = None,
+        sandbox_policy: SandboxPolicy | None = None,
+        working_directory: str | Path = ".",
+        shell_dialect: ShellDialect | str | None = None,
+    ) -> None:
         self.hooks: list[Hook] = hooks or []
+        self.process_executor = process_executor
+        self.sandbox_policy = sandbox_policy
+        self.working_directory = working_directory
+        self.shell_dialect = shell_dialect
         self._prompt_messages: list[str] = []
         self._notifications: list[HookNotification] = []
 
@@ -47,14 +62,19 @@ class HookEngine:
         for hook in matched:
             hook.mark_executed()
             if hook.async_exec:
-                asyncio.ensure_future(self._run_single(hook, ctx))
+                asyncio.ensure_future(self._run_async(hook, ctx))
             else:
                 await self._run_single(hook, ctx)
+
+    async def _run_async(self, hook: Hook, ctx: HookContext) -> None:
+        # 先让出一次事件循环，避免调用方结束/取消时卡在子进程创建竞态中。
+        await asyncio.sleep(0)
+        await self._run_single(hook, ctx)
 
 
     async def _run_single(self, hook: Hook, ctx: HookContext) -> None:
         try:
-            result = await execute_action(hook.action, ctx)
+            result = await self._execute_action(hook, ctx)
             if hook.action.type == "prompt" and result.success:
                 self._prompt_messages.append(result.output)
             self._notifications.append(
@@ -88,7 +108,7 @@ class HookEngine:
         for hook in matched:
             hook.mark_executed()
             try:
-                result = await execute_action(hook.action, ctx)
+                result = await self._execute_action(hook, ctx)
                 self._notifications.append(
                     HookNotification(
                         hook_id=hook.id,
@@ -97,7 +117,7 @@ class HookEngine:
                         success=result.success,
                     )
                 )
-                if hook.reject:
+                if hook.reject or not result.success:
                     return ToolRejectedError(
                         tool=ctx.tool_name,
                         reason=result.output,
@@ -105,7 +125,30 @@ class HookEngine:
                     )
             except Exception as e:
                 log.warning("Hook '%s' execution error: %s", hook.id, e)
+                self._notifications.append(
+                    HookNotification(
+                        hook_id=hook.id,
+                        event="pre_tool_use",
+                        output=str(e),
+                        success=False,
+                    )
+                )
+                return ToolRejectedError(
+                    tool=ctx.tool_name,
+                    reason=f"pre_tool_use Hook '{hook.id}' failed: {e}",
+                    hook_id=hook.id,
+                )
         return None
+
+    async def _execute_action(self, hook: Hook, ctx: HookContext) -> ActionResult:
+        return await execute_action(
+            hook.action,
+            ctx,
+            process_executor=self.process_executor,
+            sandbox_policy=self.sandbox_policy,
+            working_directory=self.working_directory,
+            shell_dialect=self.shell_dialect,
+        )
 
     def get_prompt_messages(self) -> list[str]:
         messages = list(self._prompt_messages)
@@ -117,3 +160,12 @@ class HookEngine:
         notifications = list(self._notifications)
         self._notifications.clear()
         return notifications
+
+    def set_execution_boundary(
+        self,
+        *,
+        working_directory: str | Path,
+        sandbox_policy: SandboxPolicy | None,
+    ) -> None:
+        self.working_directory = working_directory
+        self.sandbox_policy = sandbox_policy

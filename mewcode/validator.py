@@ -121,6 +121,25 @@ def validate_permission_mode(mode: str) -> str:
     return mode
 
 
+def validate_sandbox(raw_sandbox: object) -> dict[str, bool]:
+    if raw_sandbox is None:
+        return {"enabled": True, "required": False, "network_access": False}
+    if not isinstance(raw_sandbox, dict):
+        raise ConfigError("'sandbox' must be a mapping")
+    unknown = set(raw_sandbox) - {"enabled", "required", "network_access"}
+    if unknown:
+        raise ConfigError(f"sandbox has unknown field '{sorted(unknown)[0]}'")
+    values = {
+        "enabled": raw_sandbox.get("enabled", True),
+        "required": raw_sandbox.get("required", False),
+        "network_access": raw_sandbox.get("network_access", False),
+    }
+    for name, value in values.items():
+        if not isinstance(value, bool):
+            raise ConfigError(f"sandbox.{name} must be a boolean")
+    return values
+
+
 def validate_shell_dialect(dialect: object) -> str:
     """Shell AST 解析器和执行器必须使用同一个明确方言。"""
     if dialect not in {"bash", "powershell"}:
@@ -130,13 +149,20 @@ def validate_shell_dialect(dialect: object) -> str:
     return str(dialect)
 
 
-def validate_mcp_servers(raw_mcp: list | None) -> list[dict]:
+def validate_mcp_servers(raw_mcp: list | dict | None) -> list[dict]:
     """校验 mcp_servers 配置段，返回清洗后的 server 配置字典列表。"""
     if raw_mcp is None:
         return []
 
+    if isinstance(raw_mcp, dict):
+        normalized: list[dict] = []
+        for name, value in raw_mcp.items():
+            if not isinstance(value, dict):
+                raise ConfigError(f"MCP server '{name}': must be a mapping")
+            normalized.append({"name": name, **value})
+        raw_mcp = normalized
     if not isinstance(raw_mcp, list):
-        raise ConfigError("'mcp_servers' must be a list of server configs")
+        raise ConfigError("'mcp_servers' must be a list or mapping of server configs")
 
     servers: list[dict] = []
     for i, entry in enumerate(raw_mcp):
@@ -167,6 +193,178 @@ def validate_mcp_servers(raw_mcp: list | None) -> list[dict]:
         )
 
     return servers
+
+
+_MCP_APPROVALS = {
+    "auto",
+    "prompt",
+    "writes",
+    "allow",
+    "approve",
+    "deny",
+    "forbidden",
+}
+_MCP_EFFECTS = {"read", "write", "destructive", "unknown"}
+
+
+def _validate_mcp_approval(value: object, field: str) -> str:
+    if not isinstance(value, str) or value not in _MCP_APPROVALS:
+        raise ConfigError(
+            f"'{field}' must be one of: {', '.join(sorted(_MCP_APPROVALS))}"
+        )
+    return "allow" if value == "approve" else value
+
+
+def validate_mcp_policy(raw_policy: object) -> dict:
+    if raw_policy is None:
+        return {
+            "default_approval": "prompt",
+            "default_approval_explicit": False,
+            "servers": {},
+        }
+    if not isinstance(raw_policy, dict):
+        raise ConfigError("'mcp_policy' must be a mapping")
+    unknown_policy_fields = set(raw_policy) - {"default_approval", "servers"}
+    if unknown_policy_fields:
+        name = sorted(unknown_policy_fields)[0]
+        raise ConfigError(f"MCP policy has unknown field '{name}'")
+
+    default_approval = _validate_mcp_approval(
+        raw_policy.get("default_approval", "prompt"),
+        "mcp_policy.default_approval",
+    )
+    raw_servers = raw_policy.get("servers", {})
+    if not isinstance(raw_servers, dict):
+        raise ConfigError("'mcp_policy.servers' must be a mapping")
+
+    servers: dict[str, dict] = {}
+    for server_name, raw_server in raw_servers.items():
+        if not isinstance(server_name, str) or not server_name:
+            raise ConfigError("MCP policy server names must be non-empty strings")
+        if not isinstance(raw_server, dict):
+            raise ConfigError(f"MCP policy server '{server_name}' must be a mapping")
+        unknown_server_fields = set(raw_server) - {
+            "trusted",
+            "default_approval",
+            "tools",
+        }
+        if unknown_server_fields:
+            name = sorted(unknown_server_fields)[0]
+            raise ConfigError(
+                f"MCP policy server '{server_name}' has unknown field '{name}'"
+            )
+        trusted = raw_server.get("trusted")
+        if trusted is not None and not isinstance(trusted, bool):
+            raise ConfigError(f"MCP policy server '{server_name}'.trusted must be boolean")
+        server_approval = _validate_mcp_approval(
+            raw_server.get("default_approval", default_approval),
+            f"mcp_policy.servers.{server_name}.default_approval",
+        )
+        raw_tools = raw_server.get("tools", {})
+        if not isinstance(raw_tools, dict):
+            raise ConfigError(f"MCP policy server '{server_name}'.tools must be a mapping")
+        tools: dict[str, dict[str, str]] = {}
+        for tool_name, raw_tool in raw_tools.items():
+            if not isinstance(tool_name, str) or not tool_name:
+                raise ConfigError("MCP policy tool names must be non-empty strings")
+            if not isinstance(raw_tool, dict):
+                raise ConfigError(
+                    f"MCP policy tool '{server_name}.{tool_name}' must be a mapping"
+                )
+            unknown_tool_fields = set(raw_tool) - {"effect", "approval"}
+            if unknown_tool_fields:
+                name = sorted(unknown_tool_fields)[0]
+                raise ConfigError(
+                    f"MCP policy tool '{server_name}.{tool_name}' "
+                    f"has unknown field '{name}'"
+                )
+            effect = raw_tool.get("effect", "unknown")
+            if not isinstance(effect, str) or effect not in _MCP_EFFECTS:
+                raise ConfigError(
+                    f"MCP policy tool '{server_name}.{tool_name}'.effect must be one of: "
+                    f"{', '.join(sorted(_MCP_EFFECTS))}"
+                )
+            approval = _validate_mcp_approval(
+                raw_tool.get("approval", "auto"),
+                f"mcp_policy.servers.{server_name}.tools.{tool_name}.approval",
+            )
+            tools[tool_name] = {"effect": effect, "approval": approval}
+        servers[server_name] = {
+            "trusted": trusted,
+            "trusted_explicit": "trusted" in raw_server,
+            "default_approval": server_approval,
+            "default_approval_explicit": "default_approval" in raw_server,
+            "tools": tools,
+        }
+    return {
+        "default_approval": default_approval,
+        "default_approval_explicit": "default_approval" in raw_policy,
+        "servers": servers,
+    }
+
+
+def validate_unified_mcp(raw_mcp: object) -> dict:
+    """Split the unified user-facing MCP block into runtime connection and policy data."""
+    if not isinstance(raw_mcp, dict):
+        raise ConfigError("'mcp' must be a mapping")
+    unknown_mcp_fields = set(raw_mcp) - {"default_approval", "servers"}
+    if unknown_mcp_fields:
+        name = sorted(unknown_mcp_fields)[0]
+        raise ConfigError(f"MCP config has unknown field '{name}'")
+
+    raw_servers = raw_mcp.get("servers", {})
+    if not isinstance(raw_servers, dict):
+        raise ConfigError("'mcp.servers' must be a mapping")
+
+    connection_fields = {"command", "args", "url", "headers", "env"}
+    allowed_server_fields = connection_fields | {"authorization"}
+    connections: list[dict] = []
+    policy_servers: dict[str, object] = {}
+    declared_servers: list[str] = []
+
+    for server_name, raw_server in raw_servers.items():
+        if not isinstance(server_name, str) or not server_name:
+            raise ConfigError("MCP server names must be non-empty strings")
+        if not isinstance(raw_server, dict):
+            raise ConfigError(f"MCP server '{server_name}' must be a mapping")
+        unknown_server_fields = set(raw_server) - allowed_server_fields
+        if unknown_server_fields:
+            name = sorted(unknown_server_fields)[0]
+            raise ConfigError(
+                f"MCP server '{server_name}' has unknown field '{name}'"
+            )
+
+        declared_servers.append(server_name)
+        connection = {
+            name: value
+            for name, value in raw_server.items()
+            if name in connection_fields
+        }
+        if connection:
+            connections.extend(validate_mcp_servers({server_name: connection}))
+
+        if "authorization" in raw_server:
+            authorization = raw_server["authorization"]
+            if not isinstance(authorization, dict):
+                raise ConfigError(
+                    f"MCP server '{server_name}'.authorization must be a mapping"
+                )
+            policy_servers[server_name] = authorization
+        elif not connection:
+            raise ConfigError(
+                f"MCP server '{server_name}' must define a connection or authorization"
+            )
+
+    raw_policy: dict[str, object] = {"servers": policy_servers}
+    if "default_approval" in raw_mcp:
+        raw_policy["default_approval"] = raw_mcp["default_approval"]
+    policy = validate_mcp_policy(raw_policy)
+    return {
+        "servers": connections,
+        "policy": policy,
+        "policy_explicit": "default_approval" in raw_mcp or bool(policy_servers),
+        "declared_servers": declared_servers,
+    }
 
 
 def validate_hooks(raw_hooks: list | None) -> list:
@@ -231,21 +429,41 @@ def validate_teammate_mode(mode: object) -> str:
 def validate_config_structure(raw: object) -> dict:
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
-    返回的字典包含以下键：
-        providers、permission_mode、shell_dialect、mcp_servers、hooks、
-        enable_fork、enable_verification_agent、worktree、
-        teammate_mode、enable_coordinator_mode
+    返回的字典包含 providers、permission_mode、shell_dialect、MCP 连接与
+    授权配置、hooks、worktree 和 Agent/团队功能开关。
     """
     if not isinstance(raw, dict) or "providers" not in raw:
         raise ConfigError("Config must contain a 'providers' list")
 
+    if "mcp" in raw and ({"mcp_servers", "mcp_policy"} & set(raw)):
+        raise ConfigError(
+            "'mcp' cannot be combined with legacy 'mcp_servers' or 'mcp_policy' "
+            "in the same file"
+        )
+
+    if "mcp" in raw:
+        unified_mcp = validate_unified_mcp(raw["mcp"])
+        mcp_servers = unified_mcp["servers"]
+        mcp_policy = unified_mcp["policy"]
+        mcp_policy_explicit = unified_mcp["policy_explicit"]
+        mcp_declared_servers = unified_mcp["declared_servers"]
+    else:
+        mcp_servers = validate_mcp_servers(raw.get("mcp_servers"))
+        mcp_policy = validate_mcp_policy(raw.get("mcp_policy"))
+        mcp_policy_explicit = "mcp_policy" in raw
+        mcp_declared_servers = []
+
     return {
         "providers": validate_providers(raw["providers"]),
         "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
+        "sandbox": validate_sandbox(raw.get("sandbox")),
         "shell_dialect": validate_shell_dialect(
             raw.get("shell_dialect", "powershell" if os.name == "nt" else "bash")
         ),
-        "mcp_servers": validate_mcp_servers(raw.get("mcp_servers")),
+        "mcp_servers": mcp_servers,
+        "mcp_policy": mcp_policy,
+        "mcp_policy_explicit": mcp_policy_explicit,
+        "mcp_declared_servers": mcp_declared_servers,
         "hooks": validate_hooks(raw.get("hooks")),
         "enable_fork": validate_bool_field(raw.get("enable_fork", False), "enable_fork"),
         "enable_verification_agent": validate_bool_field(

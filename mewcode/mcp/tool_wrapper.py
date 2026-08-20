@@ -10,7 +10,23 @@ from mcp import types as mcp_types
 from pydantic import BaseModel, create_model
 
 from mewcode.mcp.client import MCPClient
+from mewcode.permissions.mcp_policy import (
+    MCPToolHints,
+    MCPToolIdentity,
+    canonical_mcp_tool_name,
+    mcp_server_fingerprint,
+)
 from mewcode.tools.base import Tool, ToolResult
+
+
+def _compat_field(
+    value: Any,
+    snake_name: str,
+    camel_name: str,
+    default: Any = None,
+) -> Any:
+    """Read MCP SDK fields across snake_case and legacy camelCase versions."""
+    return getattr(value, snake_name, getattr(value, camel_name, default))
 
 
 def _build_params_model(
@@ -48,7 +64,8 @@ def _extract_text(content: list[Any]) -> str:
         if isinstance(block, mcp_types.TextContent):
             parts.append(block.text)
         elif isinstance(block, mcp_types.ImageContent):
-            parts.append(f"[image: {block.mimeType}]")
+            mime_type = _compat_field(block, "mime_type", "mimeType", "unknown")
+            parts.append(f"[image: {mime_type}]")
         elif isinstance(block, mcp_types.EmbeddedResource):
             resource = block.resource
             if hasattr(resource, "text"):
@@ -64,17 +81,53 @@ class MCPToolWrapper(Tool):
         server_name: str,
         tool_def: mcp_types.Tool,
         client: MCPClient,
+        server_fingerprint: str | None = None,
     ) -> None:
         self._server_name = server_name
         self._tool_def = tool_def
         self._client = client
-        self.name = f"mcp_{server_name}_{tool_def.name}"
+        client_config = getattr(client, "config", None)
+        fingerprint = server_fingerprint or (
+            mcp_server_fingerprint(client_config)
+            if client_config is not None
+            else f"unbound:{server_name}"
+        )
+        self.name = canonical_mcp_tool_name(server_name, tool_def.name)
         self.description = tool_def.description or tool_def.name
         self.category = "command"
+        self.authorization_kind = "mcp"
         self.is_concurrency_safe = False
         self.should_defer = True
-        self.params_model = _build_params_model(
-            tool_def.name, tool_def.inputSchema
+        input_schema = _compat_field(tool_def, "input_schema", "inputSchema", {})
+        self.params_model = _build_params_model(tool_def.name, input_schema)
+        self._input_schema = input_schema
+        self.mcp_identity = MCPToolIdentity(
+            server=server_name,
+            tool=tool_def.name,
+            server_fingerprint=fingerprint,
+        )
+        annotations = tool_def.annotations
+        self.mcp_hints = MCPToolHints(
+            read_only=(
+                _compat_field(annotations, "read_only_hint", "readOnlyHint")
+                if annotations is not None
+                else None
+            ),
+            destructive=(
+                _compat_field(annotations, "destructive_hint", "destructiveHint")
+                if annotations is not None
+                else None
+            ),
+            idempotent=(
+                _compat_field(annotations, "idempotent_hint", "idempotentHint")
+                if annotations is not None
+                else None
+            ),
+            open_world=(
+                _compat_field(annotations, "open_world_hint", "openWorldHint")
+                if annotations is not None
+                else None
+            ),
         )
 
     @property
@@ -86,7 +139,7 @@ class MCPToolWrapper(Tool):
         return {
             "name": self.name,
             "description": self.description,
-            "input_schema": self._tool_def.inputSchema,
+            "input_schema": self._input_schema,
         }
 
 
@@ -112,4 +165,5 @@ class MCPToolWrapper(Tool):
             )
 
         text = _extract_text(result.content)
-        return ToolResult(output=text, is_error=bool(result.isError))
+        is_error = _compat_field(result, "is_error", "isError", False)
+        return ToolResult(output=text, is_error=bool(is_error))

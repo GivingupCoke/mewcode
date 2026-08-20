@@ -7,9 +7,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from mewcode.sandbox import SandboxPolicy
 
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".tox", ".mypy_cache"}
 
@@ -29,13 +33,31 @@ class ToolExecutionContext:
     """权限检查完成后传给工具的不可变执行快照。"""
 
     environment: tuple[tuple[str, str], ...] = ()
+    working_directory: str = ""
+    sandbox_policy: SandboxPolicy | None = None
 
     @classmethod
-    def from_environment(cls, environment: Mapping[str, str]) -> ToolExecutionContext:
-        return cls(environment=tuple(environment.items()))
+    def from_environment(
+        cls,
+        environment: Mapping[str, str],
+        *,
+        working_directory: str = "",
+        sandbox_policy: SandboxPolicy | None = None,
+    ) -> ToolExecutionContext:
+        return cls(
+            environment=tuple(environment.items()),
+            working_directory=working_directory,
+            sandbox_policy=sandbox_policy,
+        )
 
     def environment_dict(self) -> dict[str, str]:
         return dict(self.environment)
+
+    def resolve_path(self, path: str | Path) -> Path:
+        candidate = Path(path).expanduser()
+        if not candidate.is_absolute() and self.working_directory:
+            candidate = Path(self.working_directory) / candidate
+        return candidate.resolve(strict=False)
 
 
 class Tool(ABC):
@@ -46,6 +68,7 @@ class Tool(ABC):
     is_concurrency_safe: bool = False
     is_system_tool: bool = False
     should_defer: bool = False
+    authorization_kind: str = "generic"
 
     @property
     def is_read_only(self) -> bool:

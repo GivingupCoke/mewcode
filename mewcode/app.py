@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import shlex
 import time as _time
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,8 @@ from mewcode.permissions import (
     PermissionMode,
     RuleEngine,
     ShellDialect,
+    MCPPolicyConfig,
+    MCPToolPolicy,
 )
 from mewcode.agents.loader import AgentLoader
 from mewcode.agents.task_manager import TaskManager
@@ -83,10 +86,11 @@ from rich.text import Text as RichText
 from textual.theme import Theme
 from mewcode.cache import FileCache
 from mewcode.tools import ToolRegistry, create_default_registry
+from mewcode.sandbox import SandboxManager
 from mewcode.tools.agent_tool import AgentTool
 from mewcode.tools.ask_user import AskUserEvent, AskUserTool
 from mewcode.tools.impl.tool_search import ToolSearchTool
-from mewcode.tools.load_skill import LoadSkill
+from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
 from mewcode.worktree.cleanup import start_stale_cleanup_task
 from mewcode.worktree.manager import WorktreeManager
 from mewcode.commands.handlers.worktree import create_worktree_command
@@ -574,6 +578,7 @@ class MewCodeApp(App):
         providers: list[ProviderConfig],
         permission_mode: PermissionMode = PermissionMode.DEFAULT,
         mcp_servers: list[MCPServerConfig] | None = None,
+        mcp_policy_config: MCPPolicyConfig | None = None,
         hook_engine: HookEngine | None = None,
         enable_fork: bool = False,
         enable_verification_agent: bool = False,
@@ -582,12 +587,15 @@ class MewCodeApp(App):
         enable_coordinator_mode: bool = False,
         driver_class: type | None = None,
         shell_dialect: ShellDialect | str | None = None,
+        sandbox_manager: SandboxManager | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
         self._initial_permission_mode = permission_mode
         self._shell_dialect = shell_dialect
+        self._sandbox_manager = sandbox_manager
         self._mcp_server_configs = mcp_servers or []
+        self._mcp_policy = MCPToolPolicy(mcp_policy_config)
         self.hook_engine = hook_engine
         self._enable_fork = enable_fork
         self._enable_verification_agent = enable_verification_agent
@@ -600,10 +608,17 @@ class MewCodeApp(App):
         self.registry: ToolRegistry = create_default_registry(
             file_cache=self.file_cache,
             shell_dialect=self._shell_dialect,
+            process_executor=(
+                self._sandbox_manager.executor
+                if self._sandbox_manager is not None
+                else None
+            ),
         )
         self.agent: Agent | None = None
         self.mcp_manager: MCPManager | None = None
         self._mcp_init_task: asyncio.Task[None] | None = None
+        self._mcp_boundary_task: asyncio.Task[None] | None = None
+        self._pending_mcp_boundary: tuple[str, PermissionMode] | None = None
         self._selected_provider: ProviderConfig | None = None
         self._streaming = False
         self._thinking_start: float = 0.0
@@ -701,6 +716,8 @@ class MewCodeApp(App):
             ),
             mode=self._initial_permission_mode,
             shell_dialect=self._shell_dialect,
+            mcp_policy=self._mcp_policy,
+            sandbox_manager=self._sandbox_manager,
         )
 
         self._instructions_content = load_instructions(work_dir)
@@ -718,6 +735,9 @@ class MewCodeApp(App):
         load_skill_tool = LoadSkill()
         self.registry.register(load_skill_tool)
         self._load_skill_tool = load_skill_tool
+        load_skill_tools_tool = LoadSkillTools(project_root=work_dir)
+        self.registry.register(load_skill_tools_tool)
+        self._load_skill_tools_tool = load_skill_tools_tool
 
         self.registry.register(
             ToolSearchTool(self.registry, protocol=provider.protocol)
@@ -739,6 +759,7 @@ class MewCodeApp(App):
             memory_manager=self.memory_manager,
             hook_engine=self.hook_engine,
         )
+        self.agent.execution_boundary_changed = self._schedule_mcp_boundary_sync
         self.agent.file_history = self.file_history
         self.agent.session_id = self.session.session_id
 
@@ -757,6 +778,8 @@ class MewCodeApp(App):
 
         load_skill_tool.set_loader(self.skill_loader)
         load_skill_tool.set_agent(self.agent)
+        load_skill_tools_tool.set_loader(self.skill_loader)
+        load_skill_tools_tool.set_agent(self.agent)
 
         self.skill_executor = SkillExecutor(
             agent=self.agent,
@@ -787,19 +810,26 @@ class MewCodeApp(App):
         wt_cfg = self._worktree_config or WorktreeConfig()
         self.worktree_manager = WorktreeManager(
             repo_root=work_dir,
+            file_cache=self.file_cache,
             symlink_directories=wt_cfg.symlink_directories,
         )
         restored = self.worktree_manager.restore_session()
         if restored:
-            self.agent.work_dir = restored.worktree_path
+            self.agent.set_work_dir(restored.worktree_path)
 
         wt_command = create_worktree_command(self.worktree_manager)
         self.command_registry.register_sync(wt_command)
 
         from mewcode.tools.enter_worktree import EnterWorktreeTool
         from mewcode.tools.exit_worktree import ExitWorktreeTool
-        self.registry.register(EnterWorktreeTool(worktree_manager=self.worktree_manager))
-        self.registry.register(ExitWorktreeTool(worktree_manager=self.worktree_manager))
+        self.registry.register(EnterWorktreeTool(
+            worktree_manager=self.worktree_manager,
+            on_work_dir_changed=self.agent.set_work_dir,
+        ))
+        self.registry.register(ExitWorktreeTool(
+            worktree_manager=self.worktree_manager,
+            on_work_dir_changed=self.agent.set_work_dir,
+        ))
 
         self._stale_cleanup_task = asyncio.create_task(
             start_stale_cleanup_task(
@@ -1685,7 +1715,11 @@ class MewCodeApp(App):
         from mewcode.permission_dialog import InlinePermissionWidget
 
         chat = self.query_one("#chat-area", VerticalScroll)
-        widget = InlinePermissionWidget(request.tool_name, request.description)
+        widget = InlinePermissionWidget(
+            request.tool_name,
+            request.description,
+            allow_session=request.allow_session,
+        )
         self._pending_perm_request = request
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
@@ -1767,14 +1801,90 @@ class MewCodeApp(App):
     # MCP
     # -----------------------------------------------------------------
 
+    @staticmethod
+    def _describe_mcp_connection(config: MCPServerConfig) -> str:
+        if config.is_stdio:
+            return "STDIO " + shlex.join([config.command or "", *config.args])
+        return f"HTTP {config.url or ''}"
+
+    async def _request_mcp_server_trust(
+        self,
+        server_name: str,
+        config: MCPServerConfig,
+        fingerprint: str,
+    ) -> bool:
+        del fingerprint  # Bound by MCPServerTrustStore; not useful in the prompt text.
+        from mewcode.permission_dialog import InlineMCPServerTrustWidget
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bool] = loop.create_future()
+        self._pending_mcp_trust_future = future
+        chat = self.query_one("#chat-area", VerticalScroll)
+        widget = InlineMCPServerTrustWidget(
+            server_name=server_name,
+            connection=self._describe_mcp_connection(config),
+        )
+        await chat.mount(widget)
+        self.call_after_refresh(chat.scroll_end, animate=False)
+        try:
+            self.query_one("#chat-input").disabled = True
+        except Exception:
+            pass
+        return await future
+
+    def on_inline_mcpserver_trust_widget_responded(
+        self, event: "InlineMCPServerTrustWidget.Responded"
+    ) -> None:
+        from mewcode.permission_dialog import InlineMCPServerTrustWidget
+
+        future = getattr(self, "_pending_mcp_trust_future", None)
+        if future is not None and not future.done():
+            future.set_result(event.approved)
+        self._pending_mcp_trust_future = None
+        try:
+            self.query_one(
+                "#mcp-trust-inline", InlineMCPServerTrustWidget
+            ).remove()
+        except Exception:
+            pass
+        try:
+            self.query_one("#chat-input").disabled = False
+        except Exception:
+            pass
+
     async def _init_mcp(self) -> None:
         self._mcp_connecting = True
         self._update_mode_label()
-        manager = MCPManager()
+        manager = MCPManager(
+            self._mcp_policy,
+            sandbox_backend=(
+                self._sandbox_manager.backend
+                if self._sandbox_manager is not None
+                else None
+            ),
+            sandbox_policy=(
+                self._sandbox_manager.policy_for(
+                    self.agent.permission_mode,
+                    workspace_root=self.agent.work_dir,
+                )
+                if self._sandbox_manager is not None and self.agent is not None
+                else None
+            ),
+        )
         manager.load_configs(self._mcp_server_configs)
         tools_before = len(self.registry.list_tools())
-        errors = await manager.register_all_tools(self.registry)
+        errors = await manager.register_all_tools(
+            self.registry,
+            request_server_trust=self._request_mcp_server_trust,
+        )
         self.mcp_manager = manager
+        if self._sandbox_manager is not None and self.agent is not None:
+            await manager.rebind_sandbox(
+                self._sandbox_manager.policy_for(
+                    self.agent.permission_mode,
+                    workspace_root=self.agent.work_dir,
+                )
+            )
         self._mcp_connecting = False
         self._update_mode_label()
         for err in errors:
@@ -1791,8 +1901,11 @@ class MewCodeApp(App):
             for cfg in self._mcp_server_configs:
                 srv_name = cfg.name if hasattr(cfg, 'name') else str(cfg)
                 tool_names = [
-                    t.name for t in self.registry.list_tools()
-                    if t.name.startswith(f"mcp__{srv_name}__")
+                    t.name
+                    for t in self.registry.list_tools()
+                    if getattr(t, "authorization_kind", "") == "mcp"
+                    and getattr(t, "mcp_identity", None) is not None
+                    and t.mcp_identity.server == srv_name
                 ]
                 section = f"## {srv_name}\n"
                 if tool_names:
@@ -1805,7 +1918,43 @@ class MewCodeApp(App):
                 + "\n\n".join(parts)
             )
 
+    def _schedule_mcp_boundary_sync(
+        self,
+        work_dir: str,
+        mode: PermissionMode,
+    ) -> None:
+        self._pending_mcp_boundary = (work_dir, mode)
+        if self.mcp_manager is None or self._sandbox_manager is None:
+            return
+        if self._mcp_boundary_task is None or self._mcp_boundary_task.done():
+            self._mcp_boundary_task = asyncio.create_task(
+                self._sync_mcp_execution_boundary()
+            )
+
+    async def _sync_mcp_execution_boundary(self) -> None:
+        while self._pending_mcp_boundary is not None:
+            work_dir, mode = self._pending_mcp_boundary
+            self._pending_mcp_boundary = None
+            manager = self.mcp_manager
+            sandbox = self._sandbox_manager
+            if manager is None or sandbox is None:
+                return
+            try:
+                await manager.rebind_sandbox(
+                    sandbox.policy_for(mode, workspace_root=work_dir)
+                )
+            except Exception as exc:
+                self._show_error(f"Failed to update MCP sandbox boundary: {exc}")
+                return
+
     async def _shutdown_mcp(self) -> None:
+        if self._mcp_boundary_task is not None:
+            self._mcp_boundary_task.cancel()
+            try:
+                await self._mcp_boundary_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._mcp_boundary_task = None
         if self._mcp_init_task is not None:
             self._mcp_init_task.cancel()
             try:
@@ -1876,6 +2025,9 @@ class MewCodeApp(App):
 
             if self.session:
                 self.session.close()
+
+            if self._sandbox_manager is not None:
+                self._sandbox_manager.close()
 
         try:
             await _cleanup()

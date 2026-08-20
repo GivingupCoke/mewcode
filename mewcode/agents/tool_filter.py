@@ -78,8 +78,10 @@ COORDINATOR_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset({
 })
 
 
-def _is_mcp_tool(name: str) -> bool:
-    return name.startswith("mcp__")
+def _is_mcp_tool(tool: Any) -> bool:
+    if isinstance(tool, str):
+        return tool.startswith("mcp__")
+    return getattr(tool, "authorization_kind", "generic") == "mcp"
 
 
 def resolve_agent_tools(
@@ -88,10 +90,6 @@ def resolve_agent_tools(
     is_background: bool = False,
 ) -> ToolRegistry:
     all_tools = {t.name: t for t in parent_registry.list_tools()}
-
-    # 第 0 层：MCP 工具始终放行，先分离出来再做后续过滤
-    mcp_tools = {name: tool for name, tool in all_tools.items() if _is_mcp_tool(name)}
-    all_tools = {name: tool for name, tool in all_tools.items() if not _is_mcp_tool(name)}
 
     # 第 1 层：全局禁用工具
     for name in ALL_AGENT_DISALLOWED_TOOLS:
@@ -124,8 +122,6 @@ def resolve_agent_tools(
         }
 
     filtered = ToolRegistry()
-    for tool in mcp_tools.values():
-        filtered.register(tool)
     for tool in all_tools.values():
         filtered.register(tool)
     return filtered
