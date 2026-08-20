@@ -139,6 +139,7 @@ class MCPServerPolicyPresence:
     trusted: bool = False
     policy: bool = False
     enabled_tools: bool = False
+    disabled_tools: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +224,7 @@ def _load_single_file(path: Path) -> AppConfig:
                     if server["enabled_tools"] is not None
                     else None
                 ),
+                disabled_tools=tuple(server["disabled_tools"]),
                 tools={
                     tool_name: MCPToolOverride(approval)
                     for tool_name, approval in server["tools"].items()
@@ -238,6 +240,7 @@ def _load_single_file(path: Path) -> AppConfig:
                 trusted=server["trusted_explicit"],
                 policy=server["policy_explicit"],
                 enabled_tools=server["enabled_tools_explicit"],
+                disabled_tools=server["disabled_tools_explicit"],
             )
             for server_name, server in raw_mcp_policy["servers"].items()
         },
@@ -304,7 +307,10 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
             override_presence = override.mcp_policy_presence.servers.get(
                 name,
                 MCPServerPolicyPresence(
-                    trusted=True, policy=True, enabled_tools=True
+                    trusted=True,
+                    policy=True,
+                    enabled_tools=True,
+                    disabled_tools=True,
                 ),
             )
             base_server = merged_servers.get(name)
@@ -317,6 +323,7 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
                         else merged_default
                     ),
                     enabled_tools=override_server.enabled_tools,
+                    disabled_tools=override_server.disabled_tools,
                     tools=dict(override_server.tools),
                 )
                 merged_presence[name] = override_presence
@@ -325,7 +332,10 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
             base_presence = merged_presence.get(
                 name,
                 MCPServerPolicyPresence(
-                    trusted=True, policy=True, enabled_tools=True
+                    trusted=True,
+                    policy=True,
+                    enabled_tools=True,
+                    disabled_tools=True,
                 ),
             )
             merged_servers[name] = MCPServerPolicyConfig(
@@ -344,6 +354,11 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
                     if override_presence.enabled_tools
                     else base_server.enabled_tools
                 ),
+                disabled_tools=(
+                    override_server.disabled_tools
+                    if override_presence.disabled_tools
+                    else base_server.disabled_tools
+                ),
                 tools={**base_server.tools, **override_server.tools},
             )
             merged_presence[name] = MCPServerPolicyPresence(
@@ -352,13 +367,19 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
                 enabled_tools=(
                     base_presence.enabled_tools or override_presence.enabled_tools
                 ),
+                disabled_tools=(
+                    base_presence.disabled_tools or override_presence.disabled_tools
+                ),
             )
 
         for name, server in list(merged_servers.items()):
             presence = merged_presence.get(
                 name,
                 MCPServerPolicyPresence(
-                    trusted=True, policy=True, enabled_tools=True
+                    trusted=True,
+                    policy=True,
+                    enabled_tools=True,
+                    disabled_tools=True,
                 ),
             )
             if not presence.policy:
@@ -366,6 +387,7 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
                     trusted=server.trusted,
                     policy=merged_default,
                     enabled_tools=server.enabled_tools,
+                    disabled_tools=server.disabled_tools,
                     tools=server.tools,
                 )
 

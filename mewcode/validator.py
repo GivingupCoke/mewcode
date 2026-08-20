@@ -207,6 +207,7 @@ _MCP_MIGRATION_EXAMPLE = (
     "      args: [-y, '@modelcontextprotocol/server-filesystem@2026.7.10', .]\n"
     "      authorization:\n"
     "        policy: balanced\n"
+    "        disabled_tools: [delete_file]\n"
     "        tools:\n"
     "          read_file: auto\n"
     "          write_file: prompt\n"
@@ -263,6 +264,7 @@ def validate_mcp_policy(raw_policy: object) -> dict:
             "trusted",
             "policy",
             "enabled_tools",
+            "disabled_tools",
             "tools",
         }
         if unknown_server_fields:
@@ -291,6 +293,18 @@ def validate_mcp_policy(raw_policy: object) -> dict:
             raise ConfigError(
                 f"MCP policy server '{server_name}'.enabled_tools must not contain duplicates"
             )
+        raw_disabled = raw_server.get("disabled_tools", [])
+        if not isinstance(raw_disabled, list) or not all(
+            isinstance(name, str) and name for name in raw_disabled
+        ):
+            raise ConfigError(
+                f"MCP policy server '{server_name}'.disabled_tools must be a list "
+                "of non-empty tool names"
+            )
+        if len(set(raw_disabled)) != len(raw_disabled):
+            raise ConfigError(
+                f"MCP policy server '{server_name}'.disabled_tools must not contain duplicates"
+            )
         raw_tools = raw_server.get("tools", {})
         if not isinstance(raw_tools, dict):
             raise ConfigError(f"MCP policy server '{server_name}'.tools must be a mapping")
@@ -316,6 +330,8 @@ def validate_mcp_policy(raw_policy: object) -> dict:
             "policy_explicit": "policy" in raw_server,
             "enabled_tools": raw_enabled,
             "enabled_tools_explicit": "enabled_tools" in raw_server,
+            "disabled_tools": raw_disabled,
+            "disabled_tools_explicit": "disabled_tools" in raw_server,
             "tools": tools,
         }
     return {

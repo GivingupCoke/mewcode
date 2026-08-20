@@ -252,7 +252,10 @@ def test_disabled_tool_is_a_hard_boundary_even_when_enabled(
 
 def test_cautious_does_not_auto_allow_locally_audited_read() -> None:
     decision = _policy(policy="cautious").evaluate(
-        _identity(), MCPToolHints(), _assessment("read", "local_profile", True), PermissionMode.DEFAULT
+        _identity(),
+        MCPToolHints(),
+        _assessment("read", "local_profile", True),
+        PermissionMode.DEFAULT,
     )
     assert decision.effect == "ask"
 
@@ -489,6 +492,43 @@ async def test_enabled_tools_are_filtered_before_registry_registration() -> None
     assert manager.server_status("filesystem").registered_tools == 1
     assert manager.server_status("filesystem").filtered_tools == 2
     assert manager.server_status("filesystem").sandbox == "missing (stdio unavailable)"
+
+
+@pytest.mark.asyncio
+async def test_disabled_tools_can_filter_without_an_enabled_allowlist() -> None:
+    config = MCPServerConfig(name="filesystem", command="filesystem-mcp")
+    policy = MCPToolPolicy(
+        MCPPolicyConfig(
+            servers={
+                "filesystem": MCPServerPolicyConfig(
+                    trusted=True,
+                    disabled_tools=("delete_file",),
+                )
+            }
+        )
+    )
+    client = MagicMock()
+    client.connect = AsyncMock()
+    client.list_tools = AsyncMock(
+        return_value=[
+            mcp_types.Tool(name="read_file", inputSchema={"type": "object"}),
+            mcp_types.Tool(name="delete_file", inputSchema={"type": "object"}),
+            mcp_types.Tool(name="new_tool", inputSchema={"type": "object"}),
+        ]
+    )
+    manager = MCPManager(policy)
+    manager.load_configs([config])
+    registry = ToolRegistry()
+
+    with patch.object(manager, "_new_client", return_value=client):
+        errors = await manager.register_all_tools(registry)
+
+    assert errors == []
+    assert registry.get("mcp__filesystem__read_file") is not None
+    assert registry.get("mcp__filesystem__new_tool") is not None
+    assert registry.get("mcp__filesystem__delete_file") is None
+    assert manager.server_status("filesystem").registered_tools == 2
+    assert manager.server_status("filesystem").filtered_tools == 1
 
 
 @pytest.mark.asyncio

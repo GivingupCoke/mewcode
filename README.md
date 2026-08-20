@@ -287,6 +287,7 @@ mcp:
         # trusted 省略：首次连接前询问，并记住该连接指纹
         policy: balanced
         enabled_tools: [read_file, list_directory, write_file]
+        disabled_tools: [delete_file]
         tools:
           read_file: auto
           write_file: prompt
@@ -307,13 +308,15 @@ mcp:
 
 `env` 与 `headers` 的值支持 `${变量名}` 环境变量替换。MCP 服务连接后，其工具会注册给 Agent；可用 `/mcp` 检查连接状态。工具的注册名为 `mcp__<server>__<tool>`，但授权使用独立的 server/tool 身份，不依赖字符串拆分。
 
-多层配置会分别合并连接和 `authorization`：高层只写 `authorization` 时会保留低层连接，工具覆盖按工具名合并，`enabled_tools` 由高层整体替换；高层重新声明 `command` 或 `url` 时，连接配置按服务器整体替换。最终每个 `mcp.servers` 条目必须获得有效连接。旧的 `mcp_servers`、`mcp_policy`、`default_approval` 和用户填写的 `effect` 已删除，启动时会返回迁移提示。
+`enabled_tools` 和 `disabled_tools` 都使用 MCP 服务返回的原始工具名。省略 `enabled_tools` 表示允许全部工具进入目录，空列表表示不注册任何工具；`disabled_tools` 默认为空，并在白名单之后排除工具，因此同名冲突时禁用优先。二者只是可选的暴露面收缩机制，MewCode 不会自动替用户生成名单。
+
+多层配置会分别合并连接和 `authorization`：高层只写 `authorization` 时会保留低层连接，工具覆盖按工具名合并，两个工具列表分别由高层整体替换；高层重新声明 `command` 或 `url` 时，连接配置按服务器整体替换。最终每个 `mcp.servers` 条目必须获得有效连接。旧版分离式 MCP 配置、服务默认审批字段和用户填写的副作用分类已经停止支持，启动时会返回迁移提示。
 
 服务信任有三种配置语义：`trusted: true` 表示配置已显式预信任，直接连接；`trusted: false` 表示硬拒绝；省略 `trusted` 则在首次连接前弹出服务级确认。接受结果保存到 `~/.mewcode/mcp-trust.yaml`，只绑定服务名和连接指纹；stdio 命令或参数、HTTP URL 改变后会再次询问。拒绝、无法交互或确认过程异常时都不会建立连接。
 
-服务策略默认是 `cautious`：只有用户明确配置为 `auto` 或已经按精确工具定义批准的调用才自动执行。`balanced` 额外允许 MewCode 本地审核、版本锁定且定义未漂移的只读工具；`service_hints` 才会接受服务自己的 `readOnlyHint`。工具覆盖只支持 `auto`、`prompt` 和硬拒绝 `deny`，用户不再负责判断 `effect`。
+服务策略默认是 `cautious`：只有用户明确配置为 `auto` 或已经按精确工具定义批准的调用才自动执行。`balanced` 额外允许 MewCode 本地审核、版本锁定且定义未漂移的只读工具；`service_hints` 才会接受服务自己的 `readOnlyHint`。工具覆盖只支持 `auto`、`prompt` 和硬拒绝 `deny`；工具副作用由系统内部评估，不要求用户分类。
 
-“始终允许”保存到 `~/.mewcode/mcp-rules.yaml`，绑定 server、tool、连接配置指纹和完整工具定义指纹；命令、参数、env、URL、headers、schema、描述或 annotations 改变后都会重新询问，规则文件不保存调用参数或凭据。`dontAsk` 拒绝所有仍需询问的调用；`plan` 只允许本地 profile 精确认定的只读工具；`bypassPermissions` 仍不能绕过服务信任、`enabled_tools` 或 `deny`。
+“始终允许”保存到 `~/.mewcode/mcp-rules.yaml`，绑定 server、tool、连接配置指纹和完整工具定义指纹；命令、参数、env、URL、headers、schema、描述或 annotations 改变后都会重新询问，规则文件不保存调用参数或凭据。`dontAsk` 拒绝所有仍需询问的调用；`plan` 只允许本地 profile 精确认定的只读工具；`bypassPermissions` 仍不能绕过服务信任、工具暴露过滤或 `deny`。
 
 当前内置审核 profile 仅覆盖 `@modelcontextprotocol/server-filesystem@2026.7.10` 中经源码和 Bubblewrap 行为验证的只读工具。未锁版本或工具定义变化时，`balanced` 会自动降级为询问。`/mcp` 会显示每个服务的策略、发现/注册/过滤工具数量和 profile 漂移状态。
 

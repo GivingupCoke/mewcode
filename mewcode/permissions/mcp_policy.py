@@ -77,6 +77,7 @@ class MCPServerPolicyConfig:
     trusted: bool | None = None
     policy: MCPServicePolicy = "cautious"
     enabled_tools: tuple[str, ...] | None = None
+    disabled_tools: tuple[str, ...] = ()
     tools: dict[str, MCPToolOverride] = field(default_factory=dict)
 
 
@@ -502,8 +503,12 @@ class MCPToolPolicy:
         return self.server_config(server).policy
 
     def is_tool_enabled(self, server: str, tool: str) -> bool:
-        enabled = self.server_config(server).enabled_tools
-        return enabled is None or tool in enabled
+        config = self.server_config(server)
+        enabled = config.enabled_tools
+        return (
+            (enabled is None or tool in enabled)
+            and tool not in config.disabled_tools
+        )
 
     def assess_tool(self, config: Any, identity: MCPToolIdentity) -> MCPToolAssessment:
         return self.profile_registry.assess(config, identity)
@@ -525,7 +530,13 @@ class MCPToolPolicy:
         tool_override = server_config.tools.get(identity.tool)
         approval = tool_override.approval if tool_override is not None else None
 
-        if not self.is_tool_enabled(identity.server, identity.tool):
+        if identity.tool in server_config.disabled_tools:
+            return MCPPolicyDecision("deny", "MCP tool is explicitly disabled")
+
+        if (
+            server_config.enabled_tools is not None
+            and identity.tool not in server_config.enabled_tools
+        ):
             return MCPPolicyDecision("deny", "MCP tool is not enabled")
 
         if approval == "deny":
