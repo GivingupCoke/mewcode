@@ -293,7 +293,7 @@ class TestHelpHandler:
         await handle_help(ctx)
         assert "未知命令" in ui.messages[0]
 
-class TestPlanHandlers:
+class TestPlanDoHandlers:
 
     @pytest.mark.asyncio
     async def test_plan_switches_mode(self) -> None:
@@ -314,6 +314,16 @@ class TestPlanHandlers:
         await handle_plan(ctx)
         assert ui._plan_mode is True
         assert "设计登录模块" in ui.sent_messages
+
+    @pytest.mark.asyncio
+    async def test_do_switches_back(self) -> None:
+        from mewcode.commands.handlers.do import handle_do
+
+        ui = MockUI()
+        ctx = _make_context(args="", ui=ui)
+        await handle_do(ctx)
+        assert ui._plan_mode is False
+        assert "执行模式" in ui.messages[0]
 
 class TestSkillHandler:
     @pytest.mark.asyncio
@@ -481,7 +491,7 @@ class TestRegisterAllCommands:
         cmds = registry.list_commands()
         names = {c.name for c in cmds}
         expected = {
-            "help", "compact", "clear", "plan",
+            "help", "compact", "clear", "plan", "do",
             "session", "mcp", "memory", "permission",
             "rewind", "status", "skill",
         }
@@ -502,6 +512,7 @@ class TestRegisterAllCommands:
         assert registry.find("h").name == "help"
         assert registry.find("c").name == "compact"
         assert registry.find("p").name == "plan"
+        assert registry.find("d").name == "do"
         assert registry.find("s").name == "status"
         assert registry.find("?").name == "help"
 class TestSessionHandler:
