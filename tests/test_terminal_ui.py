@@ -298,6 +298,41 @@ def test_prompt_application_layout_has_no_stock_completion_menu() -> None:
     assert app.full_screen is False
 
 
+def test_prompt_application_erases_only_the_live_surface_when_done() -> None:
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, _menu = _create_prompt_application([], {})
+
+    assert app.full_screen is False
+    assert app.erase_when_done is True
+
+
+@pytest.mark.asyncio
+async def test_prompt_application_shutdown_invokes_renderer_erase(monkeypatch) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application([], {})
+            erase_calls = []
+            original_erase = app.renderer.erase
+
+            def record_erase(*args, **kwargs):
+                erase_calls.append((args, kwargs))
+                return original_erase(*args, **kwargs)
+
+            monkeypatch.setattr(app.renderer, "erase", record_erase)
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_text("/quit\r")
+
+            assert await asyncio.wait_for(task, timeout=1) == "/quit"
+            assert erase_calls == [((), {})]
+
+
 def test_prompt_application_has_dark_multiline_composer_and_transparent_menu() -> None:
     from prompt_toolkit.layout import ConditionalContainer, VSplit, Window
     from mewcode.line_terminal import _create_prompt_application
