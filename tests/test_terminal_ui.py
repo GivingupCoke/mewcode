@@ -454,6 +454,27 @@ async def test_application_key_flow_submits_plain_text_with_default_enter() -> N
 
 
 @pytest.mark.asyncio
+async def test_application_key_flow_ignores_empty_submit_until_text_is_entered() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application([], {})
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_text("\r")
+            await asyncio.sleep(0.05)
+            assert task.done() is False
+            pipe.send_text("hello\r")
+            result = await asyncio.wait_for(task, timeout=1)
+
+    assert result == "hello"
+
+
+@pytest.mark.asyncio
 async def test_application_key_flow_supports_terminal_newline_compatibility_and_kitty_ctrl_shift_enter_when_emitted() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
