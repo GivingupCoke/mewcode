@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
+import pytest
 
 from mewcode.conversation import ConversationManager
 
@@ -63,7 +64,7 @@ def test_statusline_config_missing_or_corrupt_uses_defaults_but_empty_hides_stat
     empty_path.write_text("items: []\n", encoding="utf-8")
 
     assert missing.items == DEFAULT_ITEMS
-    assert missing.warnings
+    assert missing.warnings == []
     assert load_statusline_config(empty_path).items == []
 
 
@@ -220,6 +221,59 @@ def test_statusline_narrow_terminal_drops_low_priority_items_but_stays_one_line(
     assert "Context" in rendered
     assert "\n" not in rendered
     assert len(rendered) <= 32
+
+
+@pytest.mark.parametrize(
+    ("mode", "policy_mode", "approval"),
+    [
+        ("default", "workspace-write", "Ask for approval"),
+        ("acceptEdits", "workspace-write", "Accept edits"),
+        ("plan", "read-only", "Plan mode"),
+        ("bypassPermissions", "full-access", "No approval"),
+        ("custom", "workspace-write", "Ask for approval"),
+        ("dontAsk", "workspace-write", "Don't ask"),
+    ],
+)
+def test_statusline_uses_real_permission_mode_and_sandbox_policy(
+    mode: str, policy_mode: str, approval: str
+) -> None:
+    from mewcode.statusline import StatusLine
+
+    conversation = ConversationManager()
+    agent = type("Agent", (), {})()
+    agent.work_dir = "/workspace/project"
+    agent.permission_mode = type("Mode", (), {"value": mode})()
+    manager = type("Sandbox", (), {})()
+    manager.status = type("Status", (), {"enforced": True})()
+    manager.policy_for = lambda _mode, workspace_root: type(
+        "Policy", (), {"mode": policy_mode}
+    )()
+    agent.permission_checker = type("Checker", (), {"sandbox_manager": manager})()
+
+    rendered = StatusLine(
+        model="gpt-test", agent=agent, conversation=conversation, context_window=100
+    ).render()
+
+    assert approval in rendered
+    assert policy_mode in rendered
+
+    manager.status.enforced = False
+    assert "UNSANDBOXED" in StatusLine(agent=agent).render()
+
+
+def test_statusline_width_uses_display_cells_for_cjk_combining_and_zwj() -> None:
+    from prompt_toolkit.utils import get_cwidth
+    from mewcode.statusline import StatusLine
+
+    rendered = StatusLine(
+        model="模型👩‍💻",
+        current_dir="/项目/e\u0301",
+        permissions="Workspace",
+        approval_mode="Ask for approval",
+    ).render(width=18)
+
+    assert "\n" not in rendered
+    assert get_cwidth(rendered) <= 18
 
 
 def test_statusline_command_is_registered_and_visible_in_command_values() -> None:

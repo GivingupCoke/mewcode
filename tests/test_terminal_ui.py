@@ -687,6 +687,98 @@ async def test_line_input_keeps_one_application_alive_across_multiple_input_requ
 
 
 @pytest.mark.asyncio
+async def test_submit_clears_and_disables_composer_until_next_read() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import LineTranscript, _LineInput
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            line_input = _LineInput(LineTranscript(io.StringIO()))
+            first = asyncio.create_task(line_input.read("❯"))
+            await asyncio.sleep(0)
+            pipe.send_text("hello\r")
+            assert await asyncio.wait_for(first, timeout=1) == "hello"
+            assert line_input._buffer.text == ""
+            assert line_input._buffer.read_only() is True
+
+            line_input._buffer.insert_text("blocked")
+            assert line_input._buffer.text == ""
+
+            second = asyncio.create_task(line_input.read("Allow?"))
+            await asyncio.sleep(0)
+            assert line_input._buffer.read_only() is False
+            pipe.send_text("yes\r")
+            assert await asyncio.wait_for(second, timeout=1) == "yes"
+            await line_input.close()
+
+
+@pytest.mark.asyncio
+async def test_live_output_bridge_preserves_delayed_chunks_end_and_tool_record_fifo() -> None:
+    from mewcode.line_terminal import LineTerminalRunner, LineTranscript
+
+    class Agent(_FakeAgent):
+        async def run(self, conversation):
+            yield StreamText("first")
+            await asyncio.sleep(0.01)
+            yield StreamText(" second")
+            yield ToolUseEvent("Bash", "id", {"command": "true"})
+            yield ToolResultEvent("id", "Bash", "done", False, 0.1)
+            yield LoopComplete(total_turns=1)
+
+    output = io.StringIO()
+    runner = LineTerminalRunner(
+        Agent(), transcript=LineTranscript(output), input_fn=lambda _prompt: next(inputs)
+    )
+    inputs = iter(["hello", "/exit"])
+    await runner.run()
+
+    rendered = output.getvalue()
+    assert rendered.index("first second\n") < rendered.index("[tool] Bash")
+    assert rendered.index("[tool] Bash") < rendered.index("[tool] Bash [ok]")
+    assert rendered.count("first") == 1
+    await runner.drain_output()
+
+
+def test_picker_allows_toggling_model_and_uses_a_low_height_viewport() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+    from mewcode.statusline import DEFAULT_STATUS_ITEMS, StatusLinePicker
+
+    class FixedOutput(DummyOutput):
+        def get_size(self):
+            return Size(rows=6, columns=60)
+
+    picker = StatusLinePicker(items=list(DEFAULT_STATUS_ITEMS))
+    with create_app_session(output=FixedOutput()):
+        app, _buffer, _menu = _create_prompt_application(
+            ["/help"], {"/help": "Help"},
+            statusline=lambda: "status",
+            picker_getter=lambda: picker,
+        )
+        assert picker.handle_key("space") is True
+        assert picker.snapshot().rows[0].enabled is False
+        assert app.layout.container.children[1].height() <= 5
+
+
+def test_plan_mode_toggle_restores_the_actual_previous_permission_mode() -> None:
+    from mewcode.line_terminal import LineTerminalRunner
+
+    agent = _FakeAgent()
+    agent.permission_mode.value = "acceptEdits"
+    agent.set_permission_mode = lambda mode: setattr(agent.permission_mode, "value", mode.value)
+    runner = LineTerminalRunner(agent, input_fn=lambda _prompt: None)
+
+    runner.set_plan_mode(True)
+    assert agent.permission_mode.value == "plan"
+    runner.set_plan_mode(False)
+    assert agent.permission_mode.value == "acceptEdits"
+
+
+@pytest.mark.asyncio
 async def test_picker_is_rendered_inside_the_live_application_with_six_rows_and_preview() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.output import DummyOutput
