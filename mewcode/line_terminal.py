@@ -182,7 +182,19 @@ def _create_prompt_application(
         Window(menu_control, height=lambda: len(menu.visible_candidates), wrap_lines=False),
         Condition(lambda: menu.active),
     )
-    composer = VSplit((Window(prompt_control, dont_extend_width=True), Window(buffer_control)))
+    composer = VSplit(
+        (
+            Window(width=1, style="class:composer.surface"),
+            Window(
+                prompt_control,
+                dont_extend_width=True,
+                style="class:composer.surface class:composer.prompt",
+            ),
+            Window(buffer_control, style="class:composer.surface"),
+            Window(width=1, style="class:composer.surface"),
+        ),
+        height=1,
+    )
     layout = Layout(HSplit((composer, menu_window)), focused_element=buffer_control)
 
     menu_active = Condition(lambda: menu.active)
@@ -218,6 +230,8 @@ def _create_prompt_application(
     app_session = get_app_session()
     style = Style.from_dict(
         {
+            "composer.surface": "bg:#1f1f1f fg:#f2f2f2",
+            "composer.prompt": "fg:#a0a0a0 bold",
             "slash-command.name": "bold",
             "slash-command.description": "dim",
             "slash-command.selected-name": "fg:ansicyan bold",

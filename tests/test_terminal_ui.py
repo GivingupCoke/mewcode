@@ -286,14 +286,14 @@ def test_prompt_application_has_dark_single_line_composer_and_transparent_menu()
     assert composer.children[3].width == 1
 
     surface = app.style.get_attrs_for_style_str("class:composer.surface")
-    assert surface.bgcolor == "#1f1f1f"
-    assert surface.color == "#f2f2f2"
+    assert f"#{surface.bgcolor.lstrip('#')}" == "#1f1f1f"
+    assert f"#{surface.color.lstrip('#')}" == "#f2f2f2"
     prompt = app.style.get_attrs_for_style_str("class:composer.prompt")
-    assert prompt.color == "#a0a0a0"
+    assert f"#{prompt.color.lstrip('#')}" == "#a0a0a0"
     assert prompt.bold is True
 
     assert isinstance(menu_container, ConditionalContainer)
-    assert menu_container.style in (None, "")
+    assert getattr(menu_container, "style", None) in (None, "")
     menu_window = menu_container.content
     assert isinstance(menu_window, Window)
     assert menu_window.style in (None, "")
