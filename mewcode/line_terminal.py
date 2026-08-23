@@ -8,6 +8,7 @@ written as complete lines so the terminal's normal scrollback is usable.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 from contextlib import contextmanager
@@ -62,7 +63,7 @@ def _write_terminal_sequence(stream, sequence: str) -> None:
 
 @contextmanager
 def _keyboard_enhancement(stream) -> Iterator[None]:
-    """Temporarily enable Kitty keyboard reporting on a real terminal."""
+    """Temporarily enable modified-key reporting on a real terminal."""
     tty_stream = getattr(stream, "stdout", stream)
     isatty = getattr(tty_stream, "isatty", None)
     if not callable(isatty) or not isatty():
@@ -76,9 +77,21 @@ def _keyboard_enhancement(stream) -> Iterator[None]:
         # existing ANSI compatibility mappings.
         yield
         return
+    modify_other_keys_enabled = False
+    if os.environ.get("WT_SESSION"):
+        try:
+            _write_terminal_sequence(stream, "\x1b[>4;2m")
+            modify_other_keys_enabled = True
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
     try:
         yield
     finally:
+        if modify_other_keys_enabled:
+            try:
+                _write_terminal_sequence(stream, "\x1b[>4;0m")
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
         try:
             _write_terminal_sequence(stream, "\x1b[<u")
         except (AttributeError, OSError, TypeError, ValueError):
@@ -303,11 +316,14 @@ def _create_prompt_application(
         Window(FormattedTextControl(render_picker), height=picker_height, wrap_lines=False),
         picker_active,
     )
-    def composer_height() -> int:
+    def composer_content_height() -> int:
         width = get_app().output.get_size().columns
         return composer_display_rows(buffer.text, max(1, width - 4))
 
-    composer = VSplit(
+    def composer_height() -> int:
+        return composer_content_height() + 2
+
+    composer_content = VSplit(
         (
             Window(width=1, style="class:composer.surface"),
             Window(
@@ -318,6 +334,14 @@ def _create_prompt_application(
             ),
             Window(buffer_control, wrap_lines=True, style="class:composer.surface"),
             Window(width=1, style="class:composer.surface"),
+        ),
+        height=composer_content_height,
+    )
+    composer = HSplit(
+        (
+            Window(height=1, style="class:composer.surface"),
+            composer_content,
+            Window(height=1, style="class:composer.surface"),
         ),
         height=composer_height,
     )
