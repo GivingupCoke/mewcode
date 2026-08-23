@@ -276,6 +276,33 @@ def test_statusline_width_uses_display_cells_for_cjk_combining_and_zwj() -> None
     assert get_cwidth(rendered) <= 18
 
 
+@pytest.mark.parametrize("value", ["模型", "e\u0301", "👩‍💻"])
+def test_statusline_fast_path_respects_display_width(value: str) -> None:
+    from prompt_toolkit.utils import get_cwidth
+    from mewcode.statusline import StatusLine
+
+    rendered = StatusLine(model=value, items=["model"]).render(width=2)
+    assert get_cwidth(rendered) <= 2
+
+
+def test_statusline_narrow_priority_preserves_security_state_before_directory() -> None:
+    from mewcode.statusline import StatusLine
+
+    rendered = StatusLine(
+        model="gpt-test",
+        current_dir="/home/user/projects/mewcode-line-terminal-ui",
+        permissions="Workspace",
+        approval_mode="Ask for approval",
+        items=["current-dir", "model", "context-used", "run-state", "permissions", "approval-mode"],
+    ).render(width=111)
+
+    assert "Workspace" in rendered
+    assert "Ask for approval" in rendered
+    assert "Context" in rendered
+    assert "mewcode-line-terminal-ui" in rendered
+    assert "…" not in rendered or "mewcode-line-terminal-ui" in rendered
+
+
 def test_statusline_command_is_registered_and_visible_in_command_values() -> None:
     from mewcode.commands.handlers import register_all_commands
     from mewcode.commands.registry import CommandRegistry

@@ -831,3 +831,110 @@ async def test_picker_is_rendered_inside_the_live_application_with_six_rows_and_
     for item in picker.snapshot().rows:
         assert item.key in rendered
     assert "Preview: gpt-test · ~/project · Context 0% used · Ready" in rendered
+
+
+@pytest.mark.asyncio
+async def test_picker_dispatches_real_pipe_keys_and_escape_does_not_save(tmp_path) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+    from mewcode.statusline import StatusLinePicker
+
+    path = tmp_path / "statusline.yaml"
+    picker = StatusLinePicker(path)
+    results = []
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, buffer, _menu = _create_prompt_application(
+                [], {}, picker_getter=lambda: picker,
+                on_picker_result=results.append,
+            )
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_bytes(b"\x1b[B")       # Down
+            pipe.send_bytes(b" ")             # Space
+            pipe.send_bytes(b"\x1b[C")       # Right
+            pipe.send_bytes(b"\x1b[D")       # Left
+            pipe.send_bytes(b"\x1b[A")       # Up
+            pipe.send_bytes(b"\x1b")         # Escape
+            await asyncio.sleep(0.1)
+            assert task.done() is False
+            assert results == [False]
+            assert not path.exists()
+            assert buffer.text == ""
+            app.exit()
+            await task
+
+
+@pytest.mark.asyncio
+async def test_picker_enter_dispatches_real_pipe_key_and_saves(tmp_path) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+    from mewcode.statusline import StatusLinePicker
+
+    path = tmp_path / "statusline.yaml"
+    picker = StatusLinePicker(path)
+    results = []
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application(
+                [], {}, picker_getter=lambda: picker,
+                on_picker_result=results.append,
+            )
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_bytes(b"\r")
+            await asyncio.sleep(0.1)
+            assert results == [True]
+            assert path.exists()
+            app.exit()
+            await task
+
+
+@pytest.mark.asyncio
+async def test_runner_drains_output_before_closing_input() -> None:
+    from mewcode.line_terminal import LineTerminalRunner
+
+    order = []
+
+    class Input:
+        async def start(self):
+            pass
+
+        async def read(self, _label):
+            return "/quit"
+
+        async def close(self):
+            order.append("input.close")
+
+    runner = LineTerminalRunner.__new__(LineTerminalRunner)
+    runner.project_path = "/tmp"
+    runner.model = "gpt-test"
+    runner.permission_mode = "default"
+    runner.transcript = type("Transcript", (), {
+        "stream": type("Stream", (), {"write": lambda self, _value: None, "flush": lambda self: None})()
+    })()
+    runner.input = Input()
+    runner.add_system_message = lambda _text: None
+
+    async def stop_worker():
+        order.append("output.stop")
+
+    runner._stop_output_worker = stop_worker
+    await runner.run()
+    assert order == ["output.stop", "input.close"]
+
+
+def test_statusline_empty_items_do_not_reserve_a_layout_row() -> None:
+    from prompt_toolkit.layout import HSplit
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, _menu = _create_prompt_application([], {}, statusline=lambda: "")
+    root = app.layout.container
+    assert isinstance(root, HSplit)
+    status_window = root.children[-1]
+    status_window.content.text()
+    assert status_window.height == 0

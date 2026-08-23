@@ -512,3 +512,32 @@ class TestRegisterAllCommands:
         assert registry.find("p").name == "plan"
         assert registry.find("s").name == "status"
         assert registry.find("?").name == "help"
+@pytest.mark.asyncio
+async def test_line_entrypoint_rebinds_file_worker_with_dynamic_agent_boundary() -> None:
+    from mewcode.__main__ import _install_execution_boundary_sync
+
+    calls = []
+    class Sandbox:
+        def policy_for(self, mode, *, workspace_root):
+            calls.append((mode, workspace_root))
+            return (mode, workspace_root)
+
+    class Worker:
+        async def rebind(self, context):
+            calls.append(("file-worker", context.working_directory, context.sandbox_policy))
+
+    agent = type("Agent", (), {})()
+    agent.work_dir = "/restored/worktree"
+    agent.permission_mode = "plan"
+    tracker = _install_execution_boundary_sync(
+        agent, Sandbox(), file_worker=Worker(), mcp_manager=None
+    )
+
+    agent.execution_boundary_changed(agent.work_dir, agent.permission_mode)
+    await tracker.drain()
+
+    assert calls == [
+        ("plan", "/restored/worktree"),
+        ("file-worker", "/restored/worktree", ("plan", "/restored/worktree")),
+    ]
+    await tracker.close()
