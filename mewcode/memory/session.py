@@ -43,6 +43,23 @@ def build_time_gap_message(last_active: datetime) -> Message | None:
     )
 
 
+def build_time_gap_message(last_active: datetime) -> Message | None:
+    """Return the resume reminder used when a session was idle for a day."""
+    now = datetime.now(timezone.utc)
+    if last_active.tzinfo is None:
+        last_active = last_active.replace(tzinfo=timezone.utc)
+    if now - last_active < timedelta(hours=24):
+        return None
+    return Message(
+        role="user",
+        content=(
+            "<system-reminder>\n"
+            "这个会话已经中断了一段时间，代码可能有变更，请重新确认当前状态。\n"
+            "</system-reminder>"
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # RecordType & SessionRecord
 # ---------------------------------------------------------------------------
