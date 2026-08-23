@@ -222,7 +222,10 @@ def test_slash_menu_prefix_changes_reset_selection_and_slash_restores_all() -> N
 def test_slash_menu_render_has_two_truncated_columns_without_background_or_reverse() -> None:
     from mewcode.line_terminal import _SlashCommandMenu
 
-    menu = _SlashCommandMenu(["/very-long-command"], {"/very-long-command": "A very long description"})
+    menu = _SlashCommandMenu(
+        ["/very-long-command", "/other"],
+        {"/very-long-command": "A very long description", "/other": "Other"},
+    )
     menu.update("/")
 
     fragments = menu.render(18)
@@ -230,7 +233,7 @@ def test_slash_menu_render_has_two_truncated_columns_without_background_or_rever
     styles = [style for style, _text in fragments]
 
     assert "very-long-command" not in rendered
-    assert "\n" in rendered
+    assert "  " in rendered
     assert any(style == "bold" for style in styles)
     assert any(style == "dim" for style in styles)
     assert all("bg" not in style and "reverse" not in style for style in styles)
