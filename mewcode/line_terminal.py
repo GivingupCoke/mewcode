@@ -416,6 +416,7 @@ def _create_prompt_application(
         style=style,
         key_bindings=key_bindings,
         full_screen=False,
+        erase_when_done=True,
         cursor=CursorShape.BEAM,
         input=input or app_session.input,
         output=output or app_session.output,
