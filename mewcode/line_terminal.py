@@ -144,7 +144,7 @@ def _create_prompt_application(
     history=None,
     prompt: str = "",
 ):
-    """Construct the line editor without PromptSession's completion layout."""
+    """Construct the line editor with only the custom composer and menu layout."""
     from prompt_toolkit.application import Application, get_app
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.cursor_shapes import CursorShape
