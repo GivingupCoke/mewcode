@@ -339,8 +339,57 @@ def test_prompt_application_buffer_grows_with_logical_lines() -> None:
 
     assert buffer.multiline() is True
     assert app.layout.container.children[0].height() == 3
-    buffer.insert_text("one\ntwo\nthree\nfour")
-    assert app.layout.container.children[0].height() >= 4
+    buffer.insert_text("one\ntwo")
+    assert app.layout.container.children[0].height() == 4
+    buffer.insert_text("\nthree")
+    assert app.layout.container.children[0].height() == 5
+
+
+def test_keyboard_enhancement_pushes_and_pops_on_tty_even_when_input_fails() -> None:
+    from mewcode.line_terminal import _keyboard_enhancement
+
+    class FakeTTY:
+        def __init__(self) -> None:
+            self.writes: list[str] = []
+
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, value: str) -> None:
+            self.writes.append(value)
+
+        def flush(self) -> None:
+            pass
+
+    stream = FakeTTY()
+    with pytest.raises(RuntimeError):
+        with _keyboard_enhancement(stream):
+            raise RuntimeError("input failed")
+
+    assert stream.writes == ["\x1b[>7u", "\x1b[<u"]
+
+
+def test_keyboard_enhancement_does_not_write_to_non_tty() -> None:
+    from mewcode.line_terminal import _keyboard_enhancement
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.writes: list[str] = []
+
+        def isatty(self) -> bool:
+            return False
+
+        def write(self, value: str) -> None:
+            self.writes.append(value)
+
+        def flush(self) -> None:
+            pass
+
+    stream = FakePipe()
+    with _keyboard_enhancement(stream):
+        pass
+
+    assert stream.writes == []
 
 
 def test_prompt_application_hides_slash_menu_after_newline() -> None:
