@@ -253,3 +253,60 @@ def test_slash_menu_hides_for_non_slash_arguments_and_no_matches() -> None:
     assert menu.active is False
     assert menu.update("/unknown") is False
     assert menu.active is False
+
+
+def test_prompt_application_layout_has_no_stock_completion_menu() -> None:
+    from prompt_toolkit.layout.menus import CompletionsMenu, MultiColumnCompletionsMenu
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, _menu = _create_prompt_application([], {})
+
+    layout_nodes = list(app.layout.walk())
+    assert not any(isinstance(node, (CompletionsMenu, MultiColumnCompletionsMenu)) for node in layout_nodes)
+    assert app.full_screen is False
+
+
+def test_prompt_application_merged_styles_are_transparent_and_keep_base_emphasis() -> None:
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, _menu = _create_prompt_application(["/help"], {"/help": "Show help"})
+    name_attrs = app.style.get_attrs_for_style_str("class:slash-command.name")
+    description_attrs = app.style.get_attrs_for_style_str("class:slash-command.description")
+    selected_name_attrs = app.style.get_attrs_for_style_str("class:slash-command.selected-name")
+    selected_description_attrs = app.style.get_attrs_for_style_str("class:slash-command.selected-description")
+
+    assert name_attrs.bold is True and name_attrs.bgcolor == "" and name_attrs.reverse is False
+    assert description_attrs.dim is True and description_attrs.bgcolor == "" and description_attrs.reverse is False
+    assert selected_name_attrs.bold is True and selected_name_attrs.color == "ansicyan"
+    assert selected_description_attrs.dim is True and selected_description_attrs.color == "ansicyan"
+
+
+def test_prompt_application_uses_conditional_menu_bindings_and_default_bindings() -> None:
+    from prompt_toolkit.filters import Condition
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, _menu = _create_prompt_application([], {})
+    bindings = app.key_bindings.bindings
+
+    assert any(binding.key == ("up",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.key == ("down",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.key == ("tab",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.key == ("enter",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert len(bindings) > 4
+
+
+def test_buffer_text_changes_drive_slash_menu_and_backspace_restores_root_list() -> None:
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, buffer, menu = _create_prompt_application(
+        ["/status", "/session"],
+        {"/status": "Status", "/session": "Session"},
+    )
+
+    buffer.text = "/s"
+    assert menu.active is True
+    assert menu.candidates == ["/status", "/session"]
+    buffer.delete_before_cursor(1)
+    assert buffer.text == "/"
+    assert menu.active is True
+    assert menu.candidates == ["/status", "/session"]
