@@ -113,31 +113,293 @@ def main() -> None:
             sandbox_manager.close()
         return
 
-    from mewcode.app import MewCodeApp
-    from mewcode.driver import NoAltScreenDriver
-
-    app = MewCodeApp(
-        providers=config.providers,
-        permission_mode=permission_mode,
-        shell_dialect=config.shell_dialect,
-        mcp_servers=config.mcp_servers,
-        mcp_policy_config=config.mcp_policy,
-        hook_engine=hook_engine,
-        enable_fork=config.enable_fork,
-        enable_verification_agent=config.enable_verification_agent,
-        worktree_config=config.worktree,
-        teammate_mode=config.teammate_mode,
-        enable_coordinator_mode=config.enable_coordinator_mode,
-        driver_class=NoAltScreenDriver,
-        sandbox_manager=sandbox_manager,
-        file_worker=file_worker,
-    )
     try:
-        app.run()
+        asyncio.run(_run_line_terminal(
+            config, permission_mode, hook_engine, sandbox_manager, file_worker
+        ))
     finally:
         if file_worker is not None:
             file_worker.terminate_nowait()
         sandbox_manager.close()
+
+
+class _ExecutionBoundarySync:
+    def __init__(self, agent, sandbox_manager, *, file_worker=None, mcp_manager=None):
+        self.agent = agent
+        self.sandbox_manager = sandbox_manager
+        self.file_worker = file_worker
+        self.mcp_manager = mcp_manager
+        self._pending: tuple[object, object] | None = None
+        self._task: asyncio.Task | None = None
+
+    def callback(self, work_dir, permission_mode) -> None:
+        self._pending = (work_dir, permission_mode)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while self._pending is not None:
+            work_dir, permission_mode = self._pending
+            self._pending = None
+            policy = self.sandbox_manager.policy_for(
+                permission_mode, workspace_root=work_dir
+            )
+            if self.mcp_manager is not None:
+                await self.mcp_manager.rebind_sandbox(policy)
+            if self.file_worker is not None:
+                from mewcode.tools.base import ToolExecutionContext
+
+                await self.file_worker.rebind(
+                    ToolExecutionContext(
+                        working_directory=work_dir,
+                        sandbox_policy=policy,
+                    )
+                )
+
+    async def drain(self) -> None:
+        if self._task is not None:
+            await self._task
+
+    async def close(self) -> None:
+        await self.drain()
+        self._task = None
+
+
+def _install_execution_boundary_sync(
+    agent, sandbox_manager, *, file_worker=None, mcp_manager=None
+) -> _ExecutionBoundarySync:
+    tracker = _ExecutionBoundarySync(
+        agent,
+        sandbox_manager,
+        file_worker=file_worker,
+        mcp_manager=mcp_manager,
+    )
+    agent.execution_boundary_changed = tracker.callback
+    return tracker
+
+
+async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manager, file_worker) -> None:
+    """Build the normal Agent execution chain behind the append-only frontend."""
+    from mewcode.line_terminal import LineTerminalRunner
+
+    provider = config.providers[0]
+    from mewcode.agent import Agent
+    from mewcode.client import create_client, resolve_context_window
+    from mewcode.memory.instructions import load_instructions
+    from mewcode.memory.auto_memory import MemoryManager
+    from mewcode.memory import SessionManager
+    from mewcode.file_worker.history import RemoteFileHistory
+    from mewcode.skills import SkillLoader, SkillExecutor
+    from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
+    from mewcode.tools.exit_plan_mode import ExitPlanModeTool
+    from mewcode.commands import CommandRegistry
+    from mewcode.commands.handlers import register_all_commands
+    from mewcode.commands.handlers.skill_register import register_skill_commands
+    from mewcode.commands.handlers.worktree import create_worktree_command
+    from mewcode.commands.handlers.tasks import create_tasks_command
+    from mewcode.commands.handlers.trace import create_trace_command
+    from mewcode.permissions import DangerousCommandDetector, PathSandbox, PermissionChecker, RuleEngine, MCPToolPolicy
+    from mewcode.tools import create_default_registry
+    from mewcode.agents.loader import AgentLoader
+    from mewcode.agents.task_manager import TaskManager
+    from mewcode.agents.trace import TraceManager
+    from mewcode.tools.agent_tool import AgentTool
+    from mewcode.tools.impl.tool_search import ToolSearchTool
+    from mewcode.teams.manager import TeamManager
+    from mewcode.tools.team_create import TeamCreateTool
+    from mewcode.tools.team_delete import TeamDeleteTool
+    from mewcode.tools.enter_worktree import EnterWorktreeTool
+    from mewcode.tools.exit_worktree import ExitWorktreeTool
+    from mewcode.worktree import WorktreeManager
+    from mewcode.config import WorktreeConfig
+    from mewcode.mcp import MCPManager
+
+    client = create_client(provider)
+    await resolve_context_window(provider)
+    work_dir = os.getcwd()
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(), sandbox=PathSandbox(work_dir),
+        rule_engine=RuleEngine(
+            user_rules_path=Path.home() / ".mewcode" / "permissions.yaml",
+            project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
+            local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
+        ), mode=permission_mode, shell_dialect=config.shell_dialect,
+        mcp_policy=MCPToolPolicy(config.mcp_policy), sandbox_manager=sandbox_manager,
+    )
+    registry = create_default_registry(
+        shell_dialect=config.shell_dialect, process_executor=sandbox_manager.executor,
+        file_worker=file_worker,
+    )
+    # Keep the normal tool lifecycle complete in the line frontend.
+    skill_loader = SkillLoader(work_dir)
+    skill_loader.load_all()
+    load_skill = LoadSkill()
+    load_skill_tools = LoadSkillTools(project_root=work_dir)
+    registry.register(load_skill)
+    registry.register(load_skill_tools)
+    registry.register(ToolSearchTool(registry, protocol=provider.protocol))
+    from mewcode.tools.ask_user import AskUserTool
+    registry.register(AskUserTool())
+    exit_plan = ExitPlanModeTool()
+    registry.register(exit_plan)
+    memory_manager = MemoryManager(work_dir)
+    session_manager = SessionManager(work_dir)
+    session_manager.cleanup()
+    session = session_manager.create()
+    if file_worker is not None:
+        file_history = RemoteFileHistory(
+            file_worker,
+            context_provider=lambda: __import__(
+                "mewcode.tools.base", fromlist=["ToolExecutionContext"]
+            ).ToolExecutionContext(
+                working_directory=agent.work_dir,
+                sandbox_policy=sandbox_manager.policy_for(
+                    agent.permission_mode, workspace_root=agent.work_dir
+                ),
+            ),
+        )
+        file_history.configure(
+            workspace_root=work_dir,
+            session_id=session.session_id,
+            storage_root=sandbox_manager.session_tmp,
+        )
+    else:
+        from mewcode.filehistory import FileHistory
+        file_history = FileHistory(work_dir, session.session_id)
+    for tool in registry.list_tools():
+        if hasattr(tool, "file_history"):
+            tool.file_history = file_history
+    agent = Agent(
+        client=client, registry=registry, protocol=provider.protocol, work_dir=work_dir,
+        permission_checker=checker, context_window=provider.get_context_window(),
+        instructions_content=load_instructions(work_dir), hook_engine=hook_engine,
+        memory_manager=memory_manager,
+    )
+    agent.session_id = session.session_id
+    agent.file_history = file_history
+    load_skill.set_loader(skill_loader)
+    load_skill.set_agent(agent)
+    load_skill_tools.set_loader(skill_loader)
+    load_skill_tools.set_agent(agent)
+    exit_plan._is_plan_mode = lambda: agent.plan_mode
+    exit_plan._plan_exists = lambda: agent._get_plan_path().exists()
+    skill_executor = SkillExecutor(
+        agent=agent, client=client, protocol=provider.protocol
+    )
+    catalog = skill_loader.get_catalog()
+    if catalog:
+        agent.set_skill_catalog(
+            "You can use the following Skills:\n\n"
+            + "\n".join(f"- {name}: {desc}" for name, desc in catalog)
+        )
+    wt_cfg = config.worktree or WorktreeConfig()
+    wt_manager = WorktreeManager(repo_root=work_dir, symlink_directories=wt_cfg.symlink_directories)
+    restored = wt_manager.restore_session()
+    if restored:
+        agent.set_work_dir(restored.worktree_path)
+    registry.register(EnterWorktreeTool(worktree_manager=wt_manager, on_work_dir_changed=agent.set_work_dir))
+    registry.register(ExitWorktreeTool(worktree_manager=wt_manager, on_work_dir_changed=agent.set_work_dir))
+    task_manager, trace_manager = TaskManager(), TraceManager()
+    loader = AgentLoader(work_dir, enable_verification=config.enable_verification_agent)
+    loader.load_all()
+    team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
+    registry.register(AgentTool(agent_loader=loader, task_manager=task_manager, trace_manager=trace_manager,
+                                parent_agent=agent, enable_fork=config.enable_fork, provider_config=provider,
+                                worktree_manager=wt_manager, team_manager=team_manager))
+    registry.register(TeamCreateTool(team_manager=team_manager, parent_agent=agent,
+                                     teammate_mode="in-process", is_interactive=False,
+                                     enable_coordinator_mode=config.enable_coordinator_mode))
+    registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
+    agent._team_manager = team_manager
+    from mewcode.tools.synthetic_output import SyntheticOutputTool
+    registry.register(SyntheticOutputTool())
+    agent_catalog = loader.list_agents()
+    if agent_catalog:
+        agent.set_agent_catalog(
+            "## Available Sub-Agent Types\n\n"
+            + "\n".join(f"- {name}: {desc}" for name, desc in agent_catalog),
+            catalog_list=agent_catalog,
+        )
+    mcp_manager = None
+    boundary_sync: _ExecutionBoundarySync | None = None
+
+    if config.mcp_servers:
+        async def request_mcp_trust(name, _config, fingerprint):
+            from mewcode.line_terminal import LineTranscript, _LineInput
+
+            transcript = LineTranscript()
+            transcript.append("permission", f"Trust MCP server {name} ({fingerprint})?")
+            answer = await _LineInput(transcript).read("Trust? [y]es/[n]o")
+            return answer is not None and answer.strip().lower() in {"y", "yes"}
+
+        mcp_manager = MCPManager(
+            MCPToolPolicy(config.mcp_policy),
+            sandbox_backend=sandbox_manager.backend,
+            sandbox_policy=sandbox_manager.policy_for(
+                agent.permission_mode, workspace_root=agent.work_dir
+            ),
+        )
+        mcp_manager.load_configs(config.mcp_servers)
+        errors = await mcp_manager.register_all_tools(
+            registry, request_server_trust=request_mcp_trust
+        )
+        for error in errors:
+            print(f"[error] MCP: {error}", flush=True)
+    if mcp_manager is not None or file_worker is not None:
+        boundary_sync = _install_execution_boundary_sync(
+            agent,
+            sandbox_manager,
+            file_worker=file_worker,
+            mcp_manager=mcp_manager,
+        )
+    command_registry = CommandRegistry()
+    register_all_commands(command_registry)
+    command_registry.register_sync(create_worktree_command(wt_manager))
+    command_registry.register_sync(create_tasks_command(task_manager))
+    command_registry.register_sync(create_trace_command(trace_manager, agent.agent_id))
+    register_skill_commands(command_registry, skill_loader, skill_executor)
+    try:
+        if hook_engine is not None:
+            from mewcode.hooks import HookContext
+
+            await hook_engine.run_hooks("startup", HookContext(event_name="startup"))
+        await LineTerminalRunner(
+            agent,
+            session=session,
+            session_manager=session_manager,
+            memory_manager=memory_manager,
+            mcp_manager=mcp_manager,
+            file_worker=file_worker,
+            hook_engine=hook_engine,
+            command_registry=command_registry,
+            config={
+                "skill_loader": skill_loader,
+                "skill_executor": skill_executor,
+            },
+            project_path=work_dir,
+            model=provider.model,
+            permission_mode=permission_mode.value,
+        ).run()
+    finally:
+        if hook_engine is not None:
+            from mewcode.hooks import HookContext
+
+            await hook_engine.run_hooks("shutdown", HookContext(event_name="shutdown"))
+        for team_name in list(team_manager._teams):
+            try:
+                team = team_manager._teams[team_name]
+                for member in team.members:
+                    team.set_member_active(member.name, False)
+                team_manager.delete_team(team_name)
+            except Exception:
+                pass
+        session.close()
+        if boundary_sync is not None:
+            await boundary_sync.close()
+        if mcp_manager is not None:
+            await mcp_manager.shutdown()
+        if file_worker is not None:
+            await file_worker.close()
 
 
 async def _run_prompt(

@@ -26,6 +26,8 @@ async def handle_status(ctx: CommandContext) -> None:
         lines.append("会话: 无")
 
     input_tokens, output_tokens = ctx.ui.get_token_count()
+    if ctx.conversation is not None and hasattr(ctx.conversation, "current_tokens"):
+        input_tokens = ctx.conversation.current_tokens()
     context_window = ctx.agent.context_window if ctx.agent else 200_000
     pct = int(input_tokens / context_window * 100) if context_window else 0
     lines.append(f"Token: {input_tokens:,} / {context_window:,}（{pct}%）")
@@ -56,4 +58,3 @@ STATUS_COMMAND = Command(
     type=CommandType.LOCAL,
     handler=handle_status,
 )
-

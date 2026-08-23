@@ -375,6 +375,31 @@ class TestStatusHandler:
         assert "MewCode 状态" in ui.messages[0]
         assert "default" in ui.messages[0]
 
+    @pytest.mark.asyncio
+    async def test_status_context_usage_comes_from_conversation_current_tokens(self) -> None:
+        from mewcode.commands.handlers.status import handle_status
+        from mewcode.conversation import ConversationManager
+
+        ui = MockUI()
+        conversation = ConversationManager()
+        conversation.add_user_message("current prompt")
+        conversation.record_usage_anchor(input_tokens=120, output_tokens=30)
+
+        agent = MagicMock()
+        agent.permission_mode.value = "default"
+        agent.context_window = 1_000
+        agent.registry.list_tools.return_value = []
+        agent.work_dir = "/test"
+
+        ctx = _make_context(args="", ui=ui)
+        ctx.agent = agent
+        ctx.conversation = conversation
+
+        await handle_status(ctx)
+
+        assert "150 / 1,000（15%）" in ui.messages[0]
+        assert "10,000 / 1,000" not in ui.messages[0]
+
 class TestSessionHandler:
     @pytest.mark.asyncio
     async def test_session_no_manager(self) -> None:
@@ -479,8 +504,6 @@ class TestRegisterAllCommands:
         assert registry.find("p").name == "plan"
         assert registry.find("s").name == "status"
         assert registry.find("?").name == "help"
-
-
 class TestSessionHandler:
     @pytest.mark.asyncio
     async def test_resume_old_session_injects_time_gap_warning(self) -> None:
@@ -517,3 +540,34 @@ class TestSessionHandler:
             for message in restored_conversation.history
         )
         assert any("代码可能有变更" in message for message in ui.messages)
+
+
+@pytest.mark.asyncio
+async def test_line_entrypoint_rebinds_file_worker_with_dynamic_agent_boundary() -> None:
+    from mewcode.__main__ import _install_execution_boundary_sync
+
+    calls = []
+    class Sandbox:
+        def policy_for(self, mode, *, workspace_root):
+            calls.append((mode, workspace_root))
+            return (mode, workspace_root)
+
+    class Worker:
+        async def rebind(self, context):
+            calls.append(("file-worker", context.working_directory, context.sandbox_policy))
+
+    agent = type("Agent", (), {})()
+    agent.work_dir = "/restored/worktree"
+    agent.permission_mode = "plan"
+    tracker = _install_execution_boundary_sync(
+        agent, Sandbox(), file_worker=Worker(), mcp_manager=None
+    )
+
+    agent.execution_boundary_changed(agent.work_dir, agent.permission_mode)
+    await tracker.drain()
+
+    assert calls == [
+        ("plan", "/restored/worktree"),
+        ("file-worker", "/restored/worktree", ("plan", "/restored/worktree")),
+    ]
+    await tracker.close()
