@@ -163,13 +163,13 @@ def _create_prompt_application(
     history = history or InMemoryHistory()
 
     def on_text_changed(buffer) -> None:
-        menu.update(buffer.document.text_before_cursor)
+        menu.update(buffer.document.text)
         get_app().invalidate()
 
     def accept(buffer) -> None:
         get_app().exit(result=buffer.text)
 
-    buffer = Buffer(history=history, multiline=False, on_text_changed=on_text_changed, accept_handler=accept)
+    buffer = Buffer(history=history, multiline=True, on_text_changed=on_text_changed, accept_handler=accept)
     buffer_control = BufferControl(buffer=buffer)
     prompt_control = FormattedTextControl(lambda: prompt, focusable=False)
 
@@ -193,12 +193,23 @@ def _create_prompt_application(
             Window(buffer_control, style="class:composer.surface"),
             Window(width=1, style="class:composer.surface"),
         ),
-        height=1,
+        height=lambda: max(3, buffer.document.line_count),
     )
     layout = Layout(HSplit((composer, menu_window)), focused_element=buffer_control)
 
     menu_active = Condition(lambda: menu.active)
     menu_bindings = KeyBindings()
+
+    # prompt_toolkit does not expose a c-s-enter key token. Terminals commonly
+    # encode Ctrl+Shift+Enter as the newline control character, so c-j is the
+    # compatible binding that can also be exercised through PipeInput.
+    @menu_bindings.add("c-j", eager=True)
+    def _insert_newline(event) -> None:
+        event.current_buffer.insert_text("\n")
+
+    @menu_bindings.add("enter", filter=~menu_active, eager=True)
+    def _submit_composer(event) -> None:
+        event.current_buffer.validate_and_handle()
 
     @menu_bindings.add("up", filter=menu_active, eager=True)
     def _menu_up(event) -> None:
@@ -407,22 +418,27 @@ class LineTerminalRunner:
         self._cancel_turn_requested = False
 
     def _command_values(self) -> list[str]:
-        return [
+        values = [
             "/" + name
             for command in self.command_registry.list_commands()
             for name in [command.name]
         ]
+        if "/quit" not in values:
+            values.append("/quit")
+        return values
 
     def _command_descriptions(self) -> dict[str, str]:
-        return {
+        descriptions = {
             "/" + command.name: command.description
             for command in self.command_registry.list_commands()
         }
+        descriptions.setdefault("/quit", "退出 MewCode")
+        return descriptions
 
     # Minimal UIController adapter used by the existing command handlers.
     def add_system_message(self, text: str) -> None:
         self._finish_stream()
-        self.transcript.append("system", text)
+        self.transcript.append(None, text)
 
     def send_user_message(self, text: str) -> None:
         self._pending_user_message = text
@@ -511,13 +527,13 @@ class LineTerminalRunner:
         while True:
             text = await self.input.read("❯")
             if text is None:
-                self.transcript.append("system", "Input closed; exiting")
+                self.transcript.append(None, "Input closed; exiting")
                 return
             text = text.strip()
             if not text:
                 continue
             if text in {"/exit", "/quit", "/q"}:
-                self.transcript.append("system", "Goodbye")
+                self.transcript.append(None, "Goodbye")
                 return
             if await self._dispatch_command(text, conversation):
                 conversation = getattr(self, "_conversation", conversation)
@@ -561,7 +577,7 @@ class LineTerminalRunner:
                     self.transcript.append("hook", f"{event.hook_id} [{status}] {event.output}")
                 elif isinstance(event, RetryEvent):
                     self._finish_stream()
-                    self.transcript.append("system", f"retry: {event.reason}")
+                    self.transcript.append(None, f"retry: {event.reason}")
                 elif isinstance(event, ErrorEvent):
                     self._finish_stream()
                     self.transcript.append("error", event.message)
@@ -576,7 +592,7 @@ class LineTerminalRunner:
                     self._persist_new_messages(conversation, persisted_ids)
         except asyncio.CancelledError:
             self._finish_stream()
-            self.transcript.append("system", "Turn cancelled")
+            self.transcript.append(None, "Turn cancelled")
         except Exception as exc:
             self._finish_stream()
             self.transcript.append("error", str(exc))

@@ -337,7 +337,7 @@ def test_prompt_application_buffer_grows_with_logical_lines() -> None:
 
     app, buffer, _menu = _create_prompt_application([], {})
 
-    assert buffer.multiline is True
+    assert buffer.multiline() is True
     assert app.layout.container.children[0].height() == 3
     buffer.insert_text("one\ntwo\nthree\nfour")
     assert app.layout.container.children[0].height() >= 4
