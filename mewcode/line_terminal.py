@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import Iterator, TextIO
 
 from mewcode.agent import (
     Agent,
@@ -36,6 +37,40 @@ from mewcode.tools.ask_user import AskUserEvent, AskUserTool
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+
+
+def _write_terminal_sequence(stream, sequence: str) -> None:
+    writer = getattr(stream, "write_raw", None) or stream.write
+    try:
+        writer(sequence)
+    except TypeError:
+        writer(sequence.encode())
+    stream.flush()
+
+
+@contextmanager
+def _keyboard_enhancement(stream) -> Iterator[None]:
+    """Temporarily enable Kitty keyboard reporting on a real terminal."""
+    tty_stream = getattr(stream, "stdout", stream)
+    isatty = getattr(tty_stream, "isatty", None)
+    if not callable(isatty) or not isatty():
+        yield
+        return
+
+    try:
+        _write_terminal_sequence(stream, "\x1b[>7u")
+    except (AttributeError, OSError, TypeError, ValueError):
+        # A terminal that rejects Kitty reporting remains usable with the
+        # existing ANSI compatibility mappings.
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            _write_terminal_sequence(stream, "\x1b[<u")
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
 
 
 def _truncate_display(text: str, width: int) -> str:
@@ -195,7 +230,7 @@ def _create_prompt_application(
             Window(buffer_control, style="class:composer.surface"),
             Window(width=1, style="class:composer.surface"),
         ),
-        height=lambda: max(3, buffer.document.line_count),
+        height=lambda: buffer.document.line_count + 2,
     )
     layout = Layout(HSplit((composer, menu_window)), focused_element=buffer_control)
 
@@ -347,7 +382,8 @@ class _LineInput:
                     prompt=prompt,
                 )
                 try:
-                    return await application.run_async()
+                    with _keyboard_enhancement(application.output):
+                        return await application.run_async()
                 finally:
                     try:
                         get_app().exit()
