@@ -466,7 +466,7 @@ class TestRegisterAllCommands:
         expected = {
             "help", "compact", "clear", "plan", "do",
             "session", "mcp", "memory", "permission",
-            "rewind", "status", "skill",
+            "rewind", "status", "statusline", "skill",
         }
         assert names == expected
 

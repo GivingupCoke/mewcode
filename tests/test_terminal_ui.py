@@ -308,7 +308,7 @@ def test_prompt_application_has_dark_multiline_composer_and_transparent_menu() -
 
     assert isinstance(composer, VSplit)
     assert callable(composer.height)
-    assert composer.height() >= 3
+    assert composer.height() == 1
     assert len(composer.children) == 4
     assert all(isinstance(window, Window) for window in composer.children)
     assert all("class:composer.surface" in window.style for window in composer.children)
@@ -338,11 +338,47 @@ def test_prompt_application_buffer_grows_with_logical_lines() -> None:
     app, buffer, _menu = _create_prompt_application([], {})
 
     assert buffer.multiline() is True
-    assert app.layout.container.children[0].height() == 3
+    assert app.layout.container.children[0].height() == 1
     buffer.insert_text("one\ntwo")
-    assert app.layout.container.children[0].height() == 4
+    assert app.layout.container.children[0].height() == 2
     buffer.insert_text("\nthree")
-    assert app.layout.container.children[0].height() == 5
+    assert app.layout.container.children[0].height() == 3
+
+
+@pytest.mark.asyncio
+async def test_prompt_application_empty_composer_shows_the_user_facing_placeholder() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_app_session(output=DummyOutput()):
+        app, buffer, _menu = _create_prompt_application([], {})
+        buffer_control = app.layout.container.children[0].children[2].content
+
+        assert buffer.text == ""
+        line = "".join(text for _style, text in buffer_control.create_content(80, 1).get_line(0))
+        assert "Ask MewCode to do anything" in line
+        assert app.layout.container.children[0].height() == 1
+
+
+def test_prompt_application_grows_for_soft_wraps_and_shrinks_after_deletion() -> None:
+    from mewcode.line_terminal import composer_display_rows
+
+    assert composer_display_rows("", terminal_width=4) == 1
+    assert composer_display_rows("abcdefgh", terminal_width=4) == 2
+    assert composer_display_rows("abcdefgh\nsecond", terminal_width=4) == 4
+    assert composer_display_rows("", terminal_width=4) == 1
+
+
+def test_prompt_application_keeps_prompt_only_on_the_first_composer_row() -> None:
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, buffer, _menu = _create_prompt_application([], {}, prompt="❯ ")
+    prompt_window = app.layout.container.children[0].children[1]
+
+    buffer.insert_text("first\nsecond")
+
+    assert prompt_window.content.text() == "❯ "
 
 
 def test_keyboard_enhancement_matches_prompt_parser_without_event_types() -> None:
@@ -370,7 +406,7 @@ def test_keyboard_enhancement_matches_prompt_parser_without_event_types() -> Non
 
     _register_terminal_newline_sequences()
     assert stream.writes == ["\x1b[>5u", "\x1b[<u"]
-    assert ANSI_SEQUENCES["\x1b[13;6u"] == Keys.ControlJ
+    assert ANSI_SEQUENCES["\x1b[13;2u"] == Keys.ControlJ
 
 
 def test_keyboard_enhancement_does_not_write_to_non_tty() -> None:
@@ -444,7 +480,8 @@ def test_terminal_newline_compatibility_registers_kitty_sequence_without_overwri
 
     _create_prompt_application([], {})
 
-    assert ANSI_SEQUENCES["\x1b[13;6u"] == Keys.ControlJ
+    assert ANSI_SEQUENCES["\x1b[13;2u"] == Keys.ControlJ
+    assert "\x1b[13;6u" not in ANSI_SEQUENCES
     assert ANSI_SEQUENCES["\x1b[27;6;13~"] == Keys.ControlM
 
 
@@ -528,7 +565,7 @@ async def test_application_key_flow_ignores_empty_submit_until_text_is_entered()
 
 
 @pytest.mark.asyncio
-async def test_application_key_flow_supports_terminal_newline_compatibility_and_kitty_ctrl_shift_enter_when_emitted() -> None:
+async def test_application_key_flow_supports_kitty_shift_enter_without_submitting() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -540,7 +577,7 @@ async def test_application_key_flow_supports_terminal_newline_compatibility_and_
             task = asyncio.create_task(app.run_async())
             await asyncio.sleep(0)
             pipe.send_text("first")
-            pipe.send_bytes(b"\x1b[13;6u")
+            pipe.send_bytes(b"\x1b[13;2u")
             await asyncio.sleep(0.05)
             assert task.done() is False
             pipe.send_text("second\r")
