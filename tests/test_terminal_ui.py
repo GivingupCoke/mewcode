@@ -703,7 +703,9 @@ async def test_submit_clears_and_disables_composer_until_next_read() -> None:
             assert line_input._buffer.text == ""
             assert line_input._buffer.read_only() is True
 
-            line_input._buffer.insert_text("blocked")
+            from prompt_toolkit.buffer import EditReadOnlyBuffer
+            with pytest.raises(EditReadOnlyBuffer):
+                line_input._buffer.insert_text("blocked")
             assert line_input._buffer.text == ""
 
             second = asyncio.create_task(line_input.read("Allow?"))
@@ -741,6 +743,35 @@ async def test_live_output_bridge_preserves_delayed_chunks_end_and_tool_record_f
     await runner.drain_output()
 
 
+@pytest.mark.asyncio
+async def test_live_output_queue_worker_serializes_delayed_records_in_application_context(
+    monkeypatch,
+) -> None:
+    import prompt_toolkit.application as application_module
+
+    output = io.StringIO()
+    runner = LineTerminalRunner.__new__(LineTerminalRunner)
+    runner.transcript = LineTranscript(output)
+    runner._output_queue = asyncio.Queue()
+    runner._output_worker_task = None
+    runner.input = type("LiveInput", (), {"application_running": True})()
+
+    async def delayed_run_in_terminal(operation):
+        await asyncio.sleep(0.01)
+        operation()
+
+    monkeypatch.setattr(application_module, "run_in_terminal", delayed_run_in_terminal)
+    runner._start_output_worker()
+    runner._stream_active = True
+    runner._stream_transcript("chunk")
+    runner._finish_stream()
+    runner._append_transcript("tool", "record")
+    await runner.drain_output()
+    await runner._stop_output_worker()
+
+    assert output.getvalue() == "chunk\n[tool] record\n"
+
+
 def test_picker_allows_toggling_model_and_uses_a_low_height_viewport() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.data_structures import Size
@@ -758,10 +789,11 @@ def test_picker_allows_toggling_model_and_uses_a_low_height_viewport() -> None:
             ["/help"], {"/help": "Help"},
             statusline=lambda: "status",
             picker_getter=lambda: picker,
+            output=FixedOutput(),
         )
         assert picker.handle_key("space") is True
         assert picker.snapshot().rows[0].enabled is False
-        assert app.layout.container.children[1].height() <= 5
+        assert app.layout.container.children[1].content.height() <= 5
 
 
 def test_plan_mode_toggle_restores_the_actual_previous_permission_mode() -> None:

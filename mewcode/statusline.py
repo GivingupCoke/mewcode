@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,7 +52,7 @@ def load_statusline_config(path: str | Path | None = None) -> StatusLineConfig:
     try:
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return StatusLineConfig(warnings=["statusline config missing; using defaults"])
+        return StatusLineConfig()
     except PermissionError:
         return StatusLineConfig(warnings=["statusline config unreadable; using defaults"])
     except (OSError, UnicodeError) as exc:
@@ -131,11 +132,10 @@ class StatusLinePicker:
             return True
         if key == "space":
             key_name = self._order[self.cursor]
-            if key_name != "model":
-                if key_name in self._enabled:
-                    self._enabled.remove(key_name)
-                else:
-                    self._enabled.add(key_name)
+            if key_name in self._enabled:
+                self._enabled.remove(key_name)
+            else:
+                self._enabled.add(key_name)
             return True
         if key in {"left", "right"}:
             delta = -1 if key == "left" else 1
@@ -167,7 +167,28 @@ StatusLineConfigSession = StatusLinePicker
 def _truncate(value: str, width: int) -> str:
     if width <= 0:
         return ""
-    return value if len(value) <= width else value[: max(0, width - 1)] + "…"
+    from prompt_toolkit.utils import get_cwidth
+
+    if get_cwidth(value) <= width:
+        return value
+
+    clusters: list[str] = []
+    for char in value:
+        if clusters and (
+            unicodedata.combining(char)
+            or char == "\u200d"
+            or clusters[-1].endswith("\u200d")
+        ):
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+    ellipsis = "…"
+    result = ""
+    for cluster in clusters:
+        if get_cwidth(result + cluster + ellipsis) > width:
+            break
+        result += cluster
+    return result + ellipsis if get_cwidth(ellipsis) <= width else ""
 
 
 class StatusLine:
@@ -189,14 +210,27 @@ class StatusLine:
         permissions, approval = self.permissions, self.approval_mode
         if agent is not None:
             mode = getattr(getattr(agent, "permission_mode", None), "value", "default")
-            approval = {"bypass": "No approval", "plan": "Plan mode"}.get(mode, "Ask for approval")
+            approval = {
+                "default": "Ask for approval",
+                "acceptEdits": "Accept edits",
+                "plan": "Plan mode",
+                "bypassPermissions": "No approval",
+                "bypass": "No approval",
+                "custom": "Ask for approval",
+                "dontAsk": "Don't ask",
+            }.get(mode, "Ask for approval")
             manager = getattr(getattr(agent, "permission_checker", None), "sandbox_manager", None)
             if manager is None:
                 permissions = "UNSANDBOXED"
             else:
                 try:
-                    manager.policy_for(mode, workspace_root=current_dir)
-                    permissions = "Workspace" if manager.status.enforced else "UNSANDBOXED"
+                    policy = manager.policy_for(mode, workspace_root=current_dir)
+                    policy_mode = getattr(policy, "mode", None)
+                    permissions = (
+                        getattr(policy_mode, "value", policy_mode) or "Workspace"
+                        if manager.status.enforced
+                        else "UNSANDBOXED"
+                    )
                 except (AttributeError, RuntimeError, ValueError):
                     permissions = "UNSANDBOXED"
         current = self.conversation.current_tokens() if self.conversation is not None else 0
