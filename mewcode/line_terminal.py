@@ -126,8 +126,8 @@ class _SlashCommandMenu:
         for row, value in enumerate(self.visible_candidates):
             index = self.scroll_offset + row
             selected = index == self.selected_index
-            style = "cyan bold" if selected else "bold"
-            description_style = "cyan bold" if selected else "dim"
+            style = "fg:ansicyan bold" if selected else "bold"
+            description_style = "fg:ansicyan dim" if selected else "dim"
             name = _truncate_display(value, names_width)
             name += " " * max(0, names_width - get_cwidth(name))
             description = _truncate_display(self._descriptions.get(value, ""), description_width)
@@ -135,6 +135,99 @@ class _SlashCommandMenu:
             if row != len(self.visible_candidates) - 1:
                 fragments.append(("", "\n"))
         return fragments
+
+
+def _create_prompt_application(
+    command_values: list[str] | tuple[str, ...],
+    command_descriptions: dict[str, str],
+    *,
+    history=None,
+    prompt: str = "",
+):
+    """Construct the line editor without PromptSession's completion layout."""
+    from prompt_toolkit.application import Application, get_app
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.cursor_shapes import CursorShape
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.history import InMemoryHistory
+    from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
+    from prompt_toolkit.layout import BufferControl, HSplit, Layout, VSplit, Window
+    from prompt_toolkit.layout.containers import ConditionalContainer
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.styles import Style
+
+    menu = _SlashCommandMenu(command_values, command_descriptions)
+    history = history or InMemoryHistory()
+
+    def on_text_changed(buffer) -> None:
+        menu.update(buffer.document.text_before_cursor)
+        get_app().invalidate()
+
+    def accept(buffer) -> None:
+        get_app().exit(result=buffer.text)
+
+    buffer = Buffer(history=history, multiline=False, on_text_changed=on_text_changed, accept_handler=accept)
+    buffer_control = BufferControl(buffer=buffer)
+    prompt_control = FormattedTextControl(lambda: prompt, focusable=False)
+
+    def render_menu():
+        width = get_app().output.get_size().columns
+        return menu.render(width)
+
+    menu_control = FormattedTextControl(render_menu, focusable=False)
+    menu_window = ConditionalContainer(
+        Window(menu_control, height=lambda: len(menu.visible_candidates), wrap_lines=False),
+        Condition(lambda: menu.active),
+    )
+    composer = VSplit((Window(prompt_control, dont_extend_width=True), Window(buffer_control)))
+    layout = Layout(HSplit((composer, menu_window)), focused_element=buffer_control)
+
+    menu_active = Condition(lambda: menu.active)
+    menu_bindings = KeyBindings()
+
+    @menu_bindings.add("up", filter=menu_active, eager=True)
+    def _menu_up(event) -> None:
+        menu.move(-1)
+        event.app.invalidate()
+
+    @menu_bindings.add("down", filter=menu_active, eager=True)
+    def _menu_down(event) -> None:
+        menu.move(1)
+        event.app.invalidate()
+
+    @menu_bindings.add("tab", filter=menu_active, eager=True)
+    def _menu_complete(event) -> None:
+        value = menu.complete()
+        if value is not None:
+            event.current_buffer.text = value
+            event.current_buffer.cursor_position = len(value)
+
+    @menu_bindings.add("enter", filter=menu_active, eager=True)
+    def _menu_accept(event) -> None:
+        value = menu.complete()
+        if value is not None:
+            event.current_buffer.text = value
+        event.current_buffer.validate_and_handle()
+
+    from prompt_toolkit.key_binding.defaults import load_key_bindings
+
+    key_bindings = merge_key_bindings([load_key_bindings(), menu_bindings])
+    style = Style.from_dict(
+        {
+            "slash-command.name": "bold",
+            "slash-command.description": "dim",
+            "slash-command.selected-name": "fg:ansicyan bold",
+            "slash-command.selected-description": "fg:ansicyan dim",
+        }
+    )
+    application = Application(
+        layout=layout,
+        style=style,
+        key_bindings=key_bindings,
+        full_screen=False,
+        cursor=CursorShape.BEAM,
+    )
+    return application, buffer, menu
 
 
 @dataclass
@@ -175,65 +268,9 @@ class _LineInput:
         self.command_values = command_values or []
         self.command_descriptions = command_descriptions or {}
         self._readline_configured = False
-        self._prompt_session = None
+        from prompt_toolkit.history import InMemoryHistory
 
-    def _prompt_toolkit_session(self):
-        from prompt_toolkit import PromptSession
-        from prompt_toolkit.key_binding import KeyBindings
-
-        menu = _SlashCommandMenu(self.command_values, self.command_descriptions)
-
-        bindings = KeyBindings()
-
-        @bindings.add("up", eager=True)
-        def _menu_up(event) -> None:
-            if menu.active:
-                menu.move(-1)
-                event.app.invalidate()
-
-        @bindings.add("down", eager=True)
-        def _menu_down(event) -> None:
-            if menu.active:
-                menu.move(1)
-                event.app.invalidate()
-
-        @bindings.add("tab", eager=True)
-        def _menu_complete(event) -> None:
-            value = menu.complete()
-            if value is not None:
-                event.current_buffer.text = value
-                event.current_buffer.cursor_position = len(value)
-                menu.update(value)
-                event.app.invalidate()
-
-        @bindings.add("enter", eager=True)
-        def _menu_accept(event) -> None:
-            value = menu.complete()
-            if value is not None:
-                event.current_buffer.text = value
-                event.current_buffer.cursor_position = len(value)
-            event.current_buffer.validate_and_handle()
-
-        def bottom_toolbar() -> list[tuple[str, str]]:
-            from prompt_toolkit.application.current import get_app
-
-            document = get_app().current_buffer.document
-            menu.update(document.text_before_cursor)
-            width = get_app().output.get_size().columns
-            return menu.render(width)
-
-        if self._prompt_session is None:
-            self._prompt_session = PromptSession(
-                key_bindings=bindings,
-                bottom_toolbar=bottom_toolbar,
-            )
-            try:
-                from prompt_toolkit.cursor_shapes import CursorShape
-
-                self._prompt_session.app.output.set_cursor_shape(CursorShape.BEAM)
-            except Exception:
-                pass
-        return self._prompt_session
+        self._history = InMemoryHistory()
 
     def _configure_completion(self) -> None:
         if self._readline_configured or self.input_fn is not input:
@@ -265,8 +302,21 @@ class _LineInput:
             sys.stdout.write("\x1b[5 q")
             sys.stdout.flush()
             if self.input_fn is input:
-                session = self._prompt_toolkit_session()
-                return await session.prompt_async(prompt)
+                from prompt_toolkit.application.current import get_app
+
+                application, buffer, _menu = _create_prompt_application(
+                    self.command_values,
+                    self.command_descriptions,
+                    history=self._history,
+                    prompt=prompt,
+                )
+                try:
+                    return await application.run_async()
+                finally:
+                    try:
+                        get_app().exit()
+                    except Exception:
+                        pass
             self._configure_completion()
             return await asyncio.to_thread(self.input_fn, prompt)
         except (EOFError, KeyboardInterrupt):

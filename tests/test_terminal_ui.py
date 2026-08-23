@@ -239,7 +239,7 @@ def test_slash_menu_render_has_two_truncated_columns_without_background_or_rever
     assert all("bg" not in style and "reverse" not in style for style in styles)
     menu.move(1)
     selected_styles = [style for style, _text in menu.render(18)]
-    assert "cyan bold" in selected_styles
+    assert "fg:ansicyan bold" in selected_styles
 
 
 def test_slash_menu_hides_for_non_slash_arguments_and_no_matches() -> None:
@@ -288,10 +288,10 @@ def test_prompt_application_uses_conditional_menu_bindings_and_default_bindings(
     app, _buffer, _menu = _create_prompt_application([], {})
     bindings = app.key_bindings.bindings
 
-    assert any(binding.key == ("up",) and isinstance(binding.filter, Condition) for binding in bindings)
-    assert any(binding.key == ("down",) and isinstance(binding.filter, Condition) for binding in bindings)
-    assert any(binding.key == ("tab",) and isinstance(binding.filter, Condition) for binding in bindings)
-    assert any(binding.key == ("enter",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.keys == ("up",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.keys == ("down",) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.keys in (("tab",), ("c-i",)) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.keys in (("enter",), ("c-m",)) and isinstance(binding.filter, Condition) for binding in bindings)
     assert len(bindings) > 4
 
 
@@ -303,7 +303,7 @@ def test_buffer_text_changes_drive_slash_menu_and_backspace_restores_root_list()
         {"/status": "Status", "/session": "Session"},
     )
 
-    buffer.text = "/s"
+    buffer.insert_text("/s")
     assert menu.active is True
     assert menu.candidates == ["/status", "/session"]
     buffer.delete_before_cursor(1)
