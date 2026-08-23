@@ -1,0 +1,252 @@
+from __future__ import annotations
+
+import asyncio
+import io
+
+from mewcode.agent import LoopComplete, StreamText, ToolResultEvent, ToolUseEvent
+from mewcode.commands import CommandRegistry
+from mewcode.commands.handlers import register_all_commands
+from mewcode.conversation import ConversationManager
+from mewcode.line_terminal import LineTerminalRunner, LineTranscript, render_welcome
+
+
+def test_transcript_is_append_only_and_strips_terminal_control_codes() -> None:
+    output = io.StringIO()
+    transcript = LineTranscript(output)
+
+    transcript.append("assistant", "hello\x1b[2J\x1b[?1049h\nworld\r")
+
+    assert output.getvalue() == "[assistant] hello\n[assistant] world\n"
+    assert "\x1b[?1049h" not in output.getvalue()
+    assert "\x1b[?1049l" not in output.getvalue()
+
+
+def test_transcript_does_not_create_a_fixed_canvas() -> None:
+    output = io.StringIO()
+    transcript = LineTranscript(output)
+
+    transcript.append("system", "ready")
+
+    rendered = output.getvalue()
+    assert rendered == "[system] ready\n"
+    assert "\n" * 24 not in rendered
+
+
+def test_conversation_text_can_be_written_without_log_field_prefix() -> None:
+    output = io.StringIO()
+    transcript = LineTranscript(output)
+
+    transcript.append(None, "你好！")
+
+    assert output.getvalue() == "你好！\n"
+    assert "[user]" not in output.getvalue()
+    assert "[assistant]" not in output.getvalue()
+
+
+def test_streaming_text_is_written_before_the_turn_finishes() -> None:
+    output = io.StringIO()
+    transcript = LineTranscript(output)
+
+    transcript.stream_text("正在")
+    assert output.getvalue() == "正在"
+    transcript.stream_text("处理")
+    transcript.end_stream()
+
+    assert output.getvalue() == "正在处理\n"
+
+
+def test_welcome_card_has_compact_project_and_model_lines() -> None:
+    rendered = render_welcome(
+        "/home/user/projects/mewcode-line-terminal-ui",
+        "deepseek-v4-flash",
+        "default",
+    )
+
+    assert rendered.startswith("╭─ MewCode")
+    assert "│ ~/projects/mewcode-line-terminal-ui" in rendered
+    assert "deepseek-v4-flash · default permissions" in rendered
+    assert rendered.endswith("╯")
+
+
+def test_command_menu_uses_canonical_names_and_descriptions() -> None:
+    from mewcode.commands.registry import Command, CommandRegistry, CommandType
+    from mewcode.line_terminal import LineTerminalRunner
+
+    async def handler(_ctx):
+        return None
+
+    registry = CommandRegistry()
+    registry.register_sync(
+        Command(
+            name="session",
+            description="Manage sessions",
+            type=CommandType.LOCAL,
+            handler=handler,
+            aliases=["s"],
+        )
+    )
+
+    runner = LineTerminalRunner.__new__(LineTerminalRunner)
+    runner.command_registry = registry
+
+    assert runner._command_values() == ["/session"]
+    assert runner._command_descriptions() == {"/session": "Manage sessions"}
+
+
+class _FakeAgent:
+    def __init__(self) -> None:
+        self.registry = type("Registry", (), {"get": lambda self, name: None})()
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.permission_mode = type("Mode", (), {"value": "default"})()
+        self.permission_checker = None
+        self.session_id = ""
+        self.file_history = None
+
+    async def run(self, conversation):
+        conversation.add_assistant_message("answer")
+        yield StreamText("answer")
+        yield LoopComplete(total_turns=1)
+
+
+def test_line_runner_dispatches_registered_command_handler() -> None:
+    async def run() -> str:
+        output = io.StringIO()
+        registry = CommandRegistry()
+        register_all_commands(registry)
+        runner = LineTerminalRunner(
+            _FakeAgent(),
+            transcript=LineTranscript(output),
+            input_fn=lambda _prompt: next(inputs),
+            command_registry=registry,
+        )
+        await runner.run()
+        return output.getvalue()
+
+    inputs = iter(["/help", "/exit"])
+    rendered = asyncio.run(run())
+    assert "可用命令：" in rendered
+    assert "/compact" in rendered
+    assert "Goodbye" in rendered
+
+
+def test_line_runner_persists_user_and_agent_messages_once() -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.messages = []
+            self.meta = type("Meta", (), {"total_tokens": 0})()
+
+        def append(self, message) -> None:
+            self.messages.append(message)
+
+    async def run() -> Session:
+        session = Session()
+        runner = LineTerminalRunner(
+            _FakeAgent(),
+            transcript=LineTranscript(io.StringIO()),
+            input_fn=lambda _prompt: next(inputs),
+            session=session,
+        )
+        await runner.run()
+        return session
+
+    inputs = iter(["hello", "/exit"])
+    session = asyncio.run(run())
+    assert [(m.role, m.content) for m in session.messages] == [
+        ("user", "hello"),
+        ("assistant", "answer"),
+    ]
+
+
+def test_line_runner_ends_stream_before_tool_and_error_records() -> None:
+    class Agent(_FakeAgent):
+        async def run(self, conversation):
+            conversation.add_assistant_message("partial")
+            yield StreamText("partial")
+            yield ToolUseEvent("Bash", "id", {"command": "true"})
+            yield ToolResultEvent("id", "Bash", "done", False, 0.1)
+            yield StreamText("tail")
+            yield LoopComplete(total_turns=1)
+
+    async def run() -> str:
+        output = io.StringIO()
+        runner = LineTerminalRunner(
+            Agent(),
+            transcript=LineTranscript(output),
+            input_fn=lambda _prompt: next(inputs),
+        )
+        await runner.run()
+        return output.getvalue()
+
+    inputs = iter(["hello", "/exit"])
+    rendered = asyncio.run(run())
+    assert "partial\n[tool] Bash" in rendered
+    assert "[tool] Bash [ok]" in rendered
+
+
+def test_slash_menu_is_pure_state_with_full_candidates_and_eight_row_viewport() -> None:
+    from mewcode.line_terminal import _SlashCommandMenu
+
+    values = [f"/command-{index}" for index in range(10)]
+    menu = _SlashCommandMenu(values, {value: f"Description {value}" for value in values})
+
+    assert menu.update("/") is True
+    assert menu.candidates == values
+    assert len(menu.visible_candidates) == 8
+    assert menu.selected_index == 0
+    assert menu.move(1) is True
+    assert menu.selected_index == 1
+    for _ in range(8):
+        menu.move(1)
+    assert menu.selected_index == 9
+    assert menu.visible_candidates[-1] == "/command-9"
+    assert menu.complete() == "/command-9"
+
+
+def test_slash_menu_prefix_changes_reset_selection_and_slash_restores_all() -> None:
+    from mewcode.line_terminal import _SlashCommandMenu
+
+    values = ["/status", "/session", "/shell"]
+    menu = _SlashCommandMenu(values, {value: value[1:] for value in values})
+
+    menu.update("/")
+    menu.move(2)
+    assert menu.update("/s") is True
+    assert menu.candidates == ["/status", "/session", "/shell"]
+    assert menu.selected_index == 0
+    assert menu.update("/") is True
+    assert menu.candidates == values
+    assert menu.selected_index == 0
+
+
+def test_slash_menu_render_has_two_truncated_columns_without_background_or_reverse() -> None:
+    from mewcode.line_terminal import _SlashCommandMenu
+
+    menu = _SlashCommandMenu(["/very-long-command"], {"/very-long-command": "A very long description"})
+    menu.update("/")
+
+    fragments = menu.render(18)
+    rendered = "".join(text for _style, text in fragments)
+    styles = [style for style, _text in fragments]
+
+    assert "very-long-command" not in rendered
+    assert "\n" in rendered
+    assert any(style == "bold" for style in styles)
+    assert any(style == "dim" for style in styles)
+    assert all("bg" not in style and "reverse" not in style for style in styles)
+    menu.move(1)
+    selected_styles = [style for style, _text in menu.render(18)]
+    assert "cyan bold" in selected_styles
+
+
+def test_slash_menu_hides_for_non_slash_arguments_and_no_matches() -> None:
+    from mewcode.line_terminal import _SlashCommandMenu
+
+    menu = _SlashCommandMenu(["/help"], {"/help": "Show help"})
+
+    assert menu.update("hello") is False
+    assert menu.active is False
+    assert menu.update("/help now") is False
+    assert menu.active is False
+    assert menu.update("/unknown") is False
+    assert menu.active is False
