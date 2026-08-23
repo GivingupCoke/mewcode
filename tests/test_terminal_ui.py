@@ -345,8 +345,10 @@ def test_prompt_application_buffer_grows_with_logical_lines() -> None:
     assert app.layout.container.children[0].height() == 5
 
 
-def test_keyboard_enhancement_pushes_and_pops_on_tty_even_when_input_fails() -> None:
-    from mewcode.line_terminal import _keyboard_enhancement
+def test_keyboard_enhancement_matches_prompt_parser_without_event_types() -> None:
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.keys import Keys
+    from mewcode.line_terminal import _keyboard_enhancement, _register_terminal_newline_sequences
 
     class FakeTTY:
         def __init__(self) -> None:
@@ -366,7 +368,9 @@ def test_keyboard_enhancement_pushes_and_pops_on_tty_even_when_input_fails() -> 
         with _keyboard_enhancement(stream):
             raise RuntimeError("input failed")
 
-    assert stream.writes == ["\x1b[>7u", "\x1b[<u"]
+    _register_terminal_newline_sequences()
+    assert stream.writes == ["\x1b[>5u", "\x1b[<u"]
+    assert ANSI_SEQUENCES["\x1b[13;6u"] == Keys.ControlJ
 
 
 def test_keyboard_enhancement_does_not_write_to_non_tty() -> None:

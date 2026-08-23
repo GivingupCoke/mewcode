@@ -58,7 +58,7 @@ def _keyboard_enhancement(stream) -> Iterator[None]:
         return
 
     try:
-        _write_terminal_sequence(stream, "\x1b[>7u")
+        _write_terminal_sequence(stream, "\x1b[>5u")
     except (AttributeError, OSError, TypeError, ValueError):
         # A terminal that rejects Kitty reporting remains usable with the
         # existing ANSI compatibility mappings.
