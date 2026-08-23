@@ -365,6 +365,56 @@ def test_prompt_application_grows_for_soft_wraps_and_shrinks_after_deletion() ->
     from mewcode.line_terminal import composer_display_rows
 
     assert composer_display_rows("", terminal_width=4) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "expected_rows"),
+    [("abcd", 1), ("abcde", 2), ("中文", 1), ("e\u0301e\u0301e\u0301", 1), ("abcd\nxy", 2)],
+)
+async def test_composer_window_renders_real_ascii_cjk_combining_and_hard_wrap_rows(
+    text: str, expected_rows: int
+) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.layout.screen import Screen, WritePosition
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    class FixedOutput(DummyOutput):
+        def get_size(self):
+            return Size(rows=8, columns=8)
+
+    with create_app_session(output=FixedOutput()):
+        app, buffer, _menu = _create_prompt_application([], {})
+        composer = app.layout.container.children[0]
+        input_window = composer.children[2]
+        assert input_window.wrap_lines is True
+        buffer.text = text
+
+        screen = Screen()
+        input_window.write_to_screen(
+            screen,
+            WritePosition(xpos=0, ypos=0, width=4, height=8),
+            parent_style="",
+        )
+
+        rendered_rows = [
+            y for y, row in screen.data_buffer.items()
+            if any(cell.char.strip() for cell in row.values())
+        ]
+        assert len(rendered_rows) == expected_rows
+
+
+def test_terminal_newline_sequences_cover_kitty_and_modify_other_keys() -> None:
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.keys import Keys
+    from mewcode.line_terminal import _register_terminal_newline_sequences
+
+    _register_terminal_newline_sequences()
+
+    assert ANSI_SEQUENCES["\x1b[13;2u"] == Keys.ControlJ
+    assert ANSI_SEQUENCES["\x1b[27;2;13~"] == Keys.ControlJ
     assert composer_display_rows("abcdefgh", terminal_width=4) == 2
     assert composer_display_rows("abcdefgh\nsecond", terminal_width=4) == 4
     assert composer_display_rows("", terminal_width=4) == 1
@@ -471,6 +521,27 @@ def test_prompt_application_uses_conditional_menu_bindings_and_default_bindings(
     assert any(binding.keys in (("enter",), ("c-m",)) and isinstance(binding.filter, Condition) for binding in bindings)
     assert any(binding.keys == ("c-j",) for binding in bindings)
     assert len(bindings) > 4
+
+
+def test_slash_menu_reserves_composer_and_statusline_rows_on_short_terminals() -> None:
+    from mewcode.line_terminal import _SlashCommandMenu
+
+    menu = _SlashCommandMenu([f"/command-{i}" for i in range(8)], {})
+    menu.update("/")
+    rendered = menu.render(40, available_rows=3)
+
+    assert len(menu.visible_candidates) <= 3
+    assert sum(fragment == "\n" for _style, fragment in rendered) <= 2
+
+
+def test_line_entrypoint_is_reachable_and_prompt_toolkit_is_declared() -> None:
+    from pathlib import Path
+    import mewcode.__main__ as entrypoint
+
+    project_root = Path(__file__).parents[1]
+    pyproject = (project_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert hasattr(entrypoint, "_run_line_terminal")
+    assert "prompt-toolkit" in pyproject
 
 
 def test_terminal_newline_compatibility_registers_kitty_sequence_without_overwriting_existing_sequence() -> None:

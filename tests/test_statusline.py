@@ -63,6 +63,7 @@ def test_statusline_config_missing_or_corrupt_uses_defaults_but_empty_hides_stat
     empty_path.write_text("items: []\n", encoding="utf-8")
 
     assert missing.items == DEFAULT_ITEMS
+    assert missing.warnings
     assert load_statusline_config(empty_path).items == []
 
 
@@ -80,7 +81,9 @@ def test_statusline_config_preserves_first_seen_valid_order_and_deduplicates(
         encoding="utf-8",
     )
 
-    assert load_statusline_config(path).items == ["run-state", "model", "context-used"]
+    loaded = load_statusline_config(path)
+    assert loaded.items == ["run-state", "model", "context-used"]
+    assert any("unknown" in warning and "duplicate" in warning for warning in loaded.warnings)
 
 
 def test_statusline_config_corrupt_yaml_falls_back_to_defaults(tmp_path: Path) -> None:
@@ -89,7 +92,9 @@ def test_statusline_config_corrupt_yaml_falls_back_to_defaults(tmp_path: Path) -
     path = tmp_path / "statusline.yaml"
     path.write_text("items: [model, :broken\n", encoding="utf-8")
 
-    assert load_statusline_config(path).items == DEFAULT_ITEMS
+    loaded = load_statusline_config(path)
+    assert loaded.items == DEFAULT_ITEMS
+    assert loaded.warnings
 
 
 def test_statusline_config_persistence_replaces_the_file_as_one_valid_document(tmp_path: Path) -> None:
@@ -104,60 +109,117 @@ def test_statusline_config_persistence_replaces_the_file_as_one_valid_document(t
     assert not list(tmp_path.glob(".statusline.yaml.*"))
 
 
-def test_statusline_config_session_space_toggles_and_preview_updates_realtime(tmp_path: Path) -> None:
-    from mewcode.statusline import StatusLineConfigSession
+def test_statusline_picker_keeps_all_six_rows_and_supports_live_single_key_editing(
+    tmp_path: Path,
+) -> None:
+    from mewcode.statusline import DEFAULT_STATUS_ITEMS, StatusLinePicker
 
-    session = StatusLineConfigSession(
-        tmp_path / "statusline.yaml",
-        items=["model", "current-dir", "context-used"],
-    )
-    session.cursor = 1
+    picker = StatusLinePicker(tmp_path / "statusline.yaml")
+    assert [row.key for row in picker.snapshot().rows] == DEFAULT_STATUS_ITEMS
+    assert all(row.enabled for row in picker.snapshot().rows)
 
-    assert session.preview() == "model · current-dir · context-used"
-    session.handle_key("space")
+    picker.handle_key("down")
+    assert picker.snapshot().selected_key == "current-dir"
+    before = picker.snapshot()
+    picker.handle_key("space")
+    disabled = picker.snapshot()
+    assert [row.key for row in disabled.rows] == DEFAULT_STATUS_ITEMS
+    assert disabled.rows[1].enabled is False
+    assert disabled.preview != before.preview
+    picker.handle_key("space")
+    assert picker.snapshot().rows[1].enabled is True
 
-    assert session.items == ["model", "context-used"]
-    assert session.preview() == "model · context-used"
-
-
-def test_statusline_config_session_left_right_reorders_items(tmp_path: Path) -> None:
-    from mewcode.statusline import StatusLineConfigSession
-
-    session = StatusLineConfigSession(
-        tmp_path / "statusline.yaml",
-        items=["model", "current-dir", "context-used"],
-    )
-    session.cursor = 1
-
-    session.handle_key("right")
-    assert session.items == ["model", "context-used", "current-dir"]
-    session.handle_key("left")
-    assert session.items == ["model", "current-dir", "context-used"]
+    picker.handle_key("right")
+    assert [row.key for row in picker.snapshot().rows if row.enabled][:3] == [
+        "model", "context-used", "current-dir"
+    ]
+    picker.handle_key("left")
+    assert picker.snapshot().preview == picker.preview()
 
 
-def test_statusline_config_session_escape_cancels_without_persisting(tmp_path: Path) -> None:
-    from mewcode.statusline import StatusLineConfig, StatusLineConfigSession, save_statusline_config
+def test_statusline_picker_enter_saves_and_escape_performs_zero_writes(tmp_path: Path) -> None:
+    from mewcode.statusline import StatusLineConfig, StatusLinePicker, save_statusline_config
 
     path = tmp_path / "statusline.yaml"
-    save_statusline_config(path, StatusLineConfig(items=["model"]))
-    session = StatusLineConfigSession(path)
-    session.handle_key("space")
+    save_statusline_config(path, StatusLineConfig(items=["model", "current-dir"]))
+    original = path.read_bytes()
 
-    assert session.handle_key("escape") is False
+    cancelled = StatusLinePicker(path)
+    cancelled.handle_key("down")
+    cancelled.handle_key("space")
+    assert cancelled.handle_key("escape") is False
+    assert path.read_bytes() == original
+
+    saved = StatusLinePicker(path)
+    saved.handle_key("down")
+    saved.handle_key("space")
+    assert saved.handle_key("enter") is True
     assert yaml.safe_load(path.read_text(encoding="utf-8"))["items"] == ["model"]
 
 
-def test_statusline_config_session_enter_saves_current_selection(tmp_path: Path) -> None:
-    from mewcode.statusline import StatusLineConfigSession
+def test_statusline_picker_save_failure_keeps_old_value_and_picker_open(tmp_path: Path, monkeypatch) -> None:
+    import mewcode.statusline as statusline_module
+    from mewcode.statusline import StatusLineConfig, StatusLinePicker, save_statusline_config
 
     path = tmp_path / "statusline.yaml"
-    session = StatusLineConfigSession(path, items=["run-state", "model"])
+    save_statusline_config(path, StatusLineConfig(items=["model", "current-dir"]))
+    original = path.read_bytes()
+    monkeypatch.setattr(statusline_module.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("disk full")))
 
-    assert session.handle_key("enter") is True
-    assert yaml.safe_load(path.read_text(encoding="utf-8"))["items"] == [
-        "run-state",
-        "model",
-    ]
+    picker = StatusLinePicker(path)
+    picker.handle_key("down")
+    picker.handle_key("space")
+    assert picker.handle_key("enter") is False
+    assert picker.error == "disk full"
+    assert picker.snapshot().open is True
+    assert path.read_bytes() == original
+
+
+def test_statusline_runtime_follows_agent_workspace_run_state_sandbox_mode_and_clamps_context() -> None:
+    from mewcode.statusline import StatusLine
+
+    conversation = ConversationManager()
+    agent = type("Agent", (), {})()
+    agent.work_dir = "/workspace/one"
+    agent.permission_mode = type("Mode", (), {"value": "default"})()
+    manager = type("Sandbox", (), {})()
+    manager.status = type("Status", (), {"enforced": True})()
+    manager.policy_for = lambda mode, workspace_root: object()
+    agent.permission_checker = type("Checker", (), {"sandbox_manager": manager})()
+
+    statusline = StatusLine(agent=agent, conversation=conversation, model="gpt-test", context_window=100)
+    conversation.current_tokens = lambda: 150
+    statusline.run_state = "Working"
+    assert "/workspace/one" in statusline.render()
+    assert "Context 100% used" in statusline.render()
+    assert "Working" in statusline.render()
+    assert "Workspace" in statusline.render()
+
+    agent.work_dir = "/workspace/two"
+    agent.permission_mode.value = "bypass"
+    manager.status.enforced = False
+    conversation.current_tokens = lambda: -20
+    rendered = statusline.render()
+    assert "/workspace/two" in rendered
+    assert "Context 0% used" in rendered
+    assert "UNSANDBOXED" in rendered
+    assert "No approval" in rendered
+
+
+def test_statusline_narrow_terminal_drops_low_priority_items_but_stays_one_line() -> None:
+    from mewcode.statusline import StatusLine
+
+    rendered = StatusLine(
+        model="gpt-test",
+        current_dir="/a/very/long/project/path",
+        permissions="Workspace",
+        approval_mode="Ask for approval",
+    ).render(width=32)
+
+    assert "gpt-test" in rendered
+    assert "Context" in rendered
+    assert "\n" not in rendered
+    assert len(rendered) <= 32
 
 
 def test_statusline_command_is_registered_and_visible_in_command_values() -> None:
@@ -165,12 +227,27 @@ def test_statusline_command_is_registered_and_visible_in_command_values() -> Non
     from mewcode.commands.registry import CommandRegistry
     from mewcode.line_terminal import LineTerminalRunner
 
+    agent = type(
+        "Agent",
+        (),
+        {
+            "registry": type("Registry", (), {"get": lambda self, _name: None})(),
+            "permission_mode": type("Mode", (), {"value": "default"})(),
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "permission_checker": None,
+            "context_window": 1000,
+        },
+    )()
+
     registry = CommandRegistry()
     register_all_commands(registry)
-    runner = LineTerminalRunner.__new__(LineTerminalRunner)
-    runner.command_registry = registry
+    assert registry.find("statusline") is None
 
-    assert registry.find("statusline") is not None
+    runner = LineTerminalRunner(
+        agent, command_registry=registry, input_fn=lambda _prompt: None
+    )
+    assert runner.command_registry.find("statusline") is not None
     assert "/statusline" in runner._command_values()
 
 
