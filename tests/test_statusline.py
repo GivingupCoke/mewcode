@@ -207,7 +207,7 @@ def test_statusline_runtime_follows_agent_workspace_run_state_sandbox_mode_and_c
     assert "No approval" in rendered
 
 
-def test_statusline_narrow_terminal_drops_low_priority_items_but_stays_one_line() -> None:
+def test_statusline_narrow_terminal_keeps_safety_items_and_stays_one_line() -> None:
     from mewcode.statusline import StatusLine
 
     rendered = StatusLine(
@@ -217,8 +217,8 @@ def test_statusline_narrow_terminal_drops_low_priority_items_but_stays_one_line(
         approval_mode="Ask for approval",
     ).render(width=32)
 
-    assert "gpt-test" in rendered
-    assert "Context" in rendered
+    assert "Workspace" in rendered
+    assert "Ask approval" in rendered
     assert "\n" not in rendered
     assert len(rendered) <= 32
 
@@ -301,6 +301,36 @@ def test_statusline_narrow_priority_preserves_security_state_before_directory() 
     assert "Context" in rendered
     assert "mewcode-line-terminal-ui" in rendered
     assert "…" not in rendered or "mewcode-line-terminal-ui" in rendered
+
+
+@pytest.mark.parametrize("width", [28, 32, 40, 48])
+def test_statusline_true_narrow_width_keeps_complete_safety_fields(width: int) -> None:
+    from prompt_toolkit.utils import get_cwidth
+    from mewcode.statusline import StatusLine
+
+    rendered = StatusLine(
+        model="gpt-test",
+        current_dir="/home/user/projects/mewcode-line-terminal-ui",
+        permissions="Workspace",
+        approval_mode="Ask for approval",
+    ).render(width=width)
+
+    assert "Workspace" in rendered
+    assert "Ask approval" in rendered
+    assert "Ask appro…" not in rendered
+    assert get_cwidth(rendered) <= width
+
+
+def test_statusline_narrow_selection_keeps_user_item_order() -> None:
+    from mewcode.statusline import StatusLine
+
+    rendered = StatusLine(
+        permissions="Workspace",
+        approval_mode="Ask for approval",
+        items=["approval-mode", "permissions", "model", "current-dir"],
+    ).render(width=28)
+
+    assert rendered.index("Ask approval") < rendered.index("Workspace")
 
 
 def test_statusline_command_is_registered_and_visible_in_command_values() -> None:

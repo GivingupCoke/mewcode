@@ -687,6 +687,71 @@ async def test_line_input_keeps_one_application_alive_across_multiple_input_requ
 
 
 @pytest.mark.asyncio
+async def test_line_input_picker_escape_result_never_becomes_next_composer_input(tmp_path) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import LineTranscript, _LineInput
+    from mewcode.statusline import StatusLinePicker
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            line_input = _LineInput(LineTranscript(io.StringIO()))
+
+            command = asyncio.create_task(line_input.read("❯"))
+            await asyncio.sleep(0)
+            pipe.send_text("/statusline\r")
+            assert await asyncio.wait_for(command, timeout=1) == "/statusline"
+
+            picker = StatusLinePicker(tmp_path / "statusline.yaml")
+            picker_result = asyncio.create_task(line_input.run_picker(picker))
+            await asyncio.sleep(0)
+            pipe.send_text("\x1b")
+            assert await asyncio.wait_for(picker_result, timeout=1) is False
+
+            next_input = asyncio.create_task(line_input.read("❯"))
+            await asyncio.sleep(0.05)
+            assert next_input.done() is False
+            pipe.send_text("/quit\r")
+            assert await asyncio.wait_for(next_input, timeout=1) == "/quit"
+            await line_input.close()
+
+
+@pytest.mark.asyncio
+async def test_line_input_picker_enter_result_never_becomes_next_composer_input(tmp_path) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import LineTranscript, _LineInput
+    from mewcode.statusline import StatusLinePicker
+
+    path = tmp_path / "statusline.yaml"
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            line_input = _LineInput(LineTranscript(io.StringIO()))
+
+            command = asyncio.create_task(line_input.read("❯"))
+            await asyncio.sleep(0)
+            pipe.send_text("/statusline\r")
+            assert await asyncio.wait_for(command, timeout=1) == "/statusline"
+
+            picker_result = asyncio.create_task(
+                line_input.run_picker(StatusLinePicker(path))
+            )
+            await asyncio.sleep(0)
+            pipe.send_text("\r")
+            assert await asyncio.wait_for(picker_result, timeout=1) is True
+            assert path.exists()
+
+            next_input = asyncio.create_task(line_input.read("❯"))
+            await asyncio.sleep(0.05)
+            assert next_input.done() is False
+            pipe.send_text("/quit\r")
+            assert await asyncio.wait_for(next_input, timeout=1) == "/quit"
+            await line_input.close()
+
+
+@pytest.mark.asyncio
 async def test_submit_clears_and_disables_composer_until_next_read() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
@@ -935,3 +1000,47 @@ def test_statusline_empty_items_do_not_reserve_a_layout_row() -> None:
     assert isinstance(root, HSplit)
     status_window = root.children[-1]
     assert status_window.content.height() == 0
+
+
+def test_empty_statusline_does_not_reduce_short_terminal_slash_menu_rows() -> None:
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    class FixedOutput(DummyOutput):
+        def get_size(self):
+            return Size(rows=4, columns=60)
+
+    app, buffer, _menu = _create_prompt_application(
+        [f"/command-{index}" for index in range(6)],
+        {},
+        statusline=lambda: "",
+        output=FixedOutput(),
+    )
+    buffer.text = "/"
+    menu_window = app.layout.container.children[1].content
+    rendered = menu_window.content.text()
+
+    assert sum(text == "\n" for _style, text in rendered) == 2
+
+
+def test_empty_statusline_does_not_reduce_short_terminal_picker_rows() -> None:
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+    from mewcode.statusline import StatusLinePicker
+
+    class FixedOutput(DummyOutput):
+        def get_size(self):
+            return Size(rows=6, columns=60)
+
+    picker = StatusLinePicker(items=[])
+    app, _buffer, _menu = _create_prompt_application(
+        [], {},
+        statusline=lambda: "",
+        picker_getter=lambda: picker,
+        output=FixedOutput(),
+    )
+
+    picker_window = app.layout.container.children[1].content
+    assert picker_window.height() == 6
