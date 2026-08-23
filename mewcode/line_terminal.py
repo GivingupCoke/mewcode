@@ -161,16 +161,19 @@ class _SlashCommandMenu:
             return None
         return self.candidates[self.selected_index]
 
-    def render(self, width: int) -> list[tuple[str, str]]:
+    def render(self, width: int, available_rows: int | None = None) -> list[tuple[str, str]]:
         if not self.active:
             return []
         from prompt_toolkit.utils import get_cwidth
 
-        names_width = max((get_cwidth(value) for value in self.visible_candidates), default=1)
+        visible_candidates = self.candidates[
+            self.scroll_offset : self.scroll_offset + max(1, available_rows or self.max_visible)
+        ]
+        names_width = max((get_cwidth(value) for value in visible_candidates), default=1)
         names_width = min(names_width, max(1, width // 2))
         description_width = max(0, width - names_width - 2)
         fragments: list[tuple[str, str]] = []
-        for row, value in enumerate(self.visible_candidates):
+        for row, value in enumerate(visible_candidates):
             index = self.scroll_offset + row
             selected = index == self.selected_index
             style = "fg:ansicyan bold" if selected else "bold"
@@ -179,7 +182,7 @@ class _SlashCommandMenu:
             name += " " * max(0, names_width - get_cwidth(name))
             description = _truncate_display(self._descriptions.get(value, ""), description_width)
             fragments.extend(((style, name), ("", "  "), (description_style, description)))
-            if row != len(self.visible_candidates) - 1:
+            if row != len(visible_candidates) - 1:
                 fragments.append(("", "\n"))
         return fragments
 
@@ -193,6 +196,10 @@ def _create_prompt_application(
     input=None,
     output=None,
     statusline: Callable[[], str] | None = None,
+    picker_getter: Callable[[], object | None] | None = None,
+    picker_preview: Callable[[object], str] | None = None,
+    on_submit: Callable[[str], None] | None = None,
+    on_picker_result: Callable[[object], None] | None = None,
 ):
     """Construct the line editor with only the custom composer and menu layout."""
     _register_terminal_newline_sequences()
@@ -218,7 +225,10 @@ def _create_prompt_application(
 
     def accept(buffer) -> None:
         if buffer.text.strip():
-            get_app().exit(result=buffer.text)
+            if on_submit is not None:
+                on_submit(buffer.text)
+            else:
+                get_app().exit(result=buffer.text)
 
     buffer = Buffer(history=history, multiline=True, on_text_changed=on_text_changed, accept_handler=accept)
 
@@ -229,16 +239,46 @@ def _create_prompt_application(
             return Transformation([("class:composer.placeholder", "Ask MewCode to do anything")])
 
     buffer_control = BufferControl(buffer=buffer, input_processors=[PlaceholderProcessor()])
-    prompt_control = FormattedTextControl(lambda: prompt, focusable=False)
+    prompt_control = FormattedTextControl(
+        lambda: prompt() if callable(prompt) else prompt,
+        focusable=False,
+    )
 
     def render_menu():
-        width = get_app().output.get_size().columns
-        return menu.render(width)
+        size = get_app().output.get_size()
+        reserved = composer_height() + (1 if statusline is not None else 0)
+        if picker_getter is not None and picker_getter() is not None:
+            reserved += 7
+        return menu.render(size.columns, available_rows=max(1, size.rows - reserved))
 
     menu_control = FormattedTextControl(render_menu, focusable=False)
     menu_window = ConditionalContainer(
         Window(menu_control, height=lambda: len(menu.visible_candidates), wrap_lines=False),
         Condition(lambda: menu.active),
+    )
+
+    def render_picker():
+        picker = picker_getter() if picker_getter is not None else None
+        if picker is None:
+            return []
+        snapshot = picker.snapshot()
+        fragments: list[tuple[str, str]] = []
+        for index, row in enumerate(snapshot.rows):
+            marker = "❯ " if row.key == snapshot.selected_key else "  "
+            checked = "[x]" if row.enabled else "[ ]"
+            fragments.append(("bold" if row.key == snapshot.selected_key else "", f"{marker}{checked} {row.key}"))
+            fragments.append(("", "\n" if index < len(snapshot.rows) - 1 else "\n"))
+        preview = picker_preview(picker) if picker_preview is not None else snapshot.preview
+        fragments.append(("dim", "Preview: " + preview))
+        return fragments
+
+    picker_window = ConditionalContainer(
+        Window(FormattedTextControl(render_picker), height=7, wrap_lines=False),
+        Condition(
+            lambda: picker_getter is not None
+            and picker_getter() is not None
+            and getattr(picker_getter(), "open", False)
+        ),
     )
     def composer_height() -> int:
         width = get_app().output.get_size().columns
@@ -253,12 +293,14 @@ def _create_prompt_application(
                 dont_extend_width=True,
                 style="class:composer.surface class:composer.prompt",
             ),
-            Window(buffer_control, style="class:composer.surface"),
+            Window(buffer_control, wrap_lines=True, style="class:composer.surface"),
             Window(width=1, style="class:composer.surface"),
         ),
         height=composer_height,
     )
     layout_children = [composer, menu_window]
+    if picker_getter is not None:
+        layout_children.insert(1, picker_window)
     if statusline is not None:
         layout_children.append(
             Window(FormattedTextControl(statusline), height=1, style="class:statusline")
@@ -266,7 +308,29 @@ def _create_prompt_application(
     layout = Layout(HSplit(tuple(layout_children)), focused_element=buffer_control)
 
     menu_active = Condition(lambda: menu.active)
+    picker_active = Condition(
+        lambda: picker_getter is not None
+        and picker_getter() is not None
+        and getattr(picker_getter(), "open", False)
+    )
     menu_bindings = KeyBindings()
+
+    def _picker_key(key: str, event) -> None:
+        picker = picker_getter() if picker_getter is not None else None
+        if picker is None:
+            return
+        result = picker.handle_key(key)
+        event.app.invalidate()
+        if key == "escape" or (key == "enter" and not getattr(picker, "open", True)):
+            if on_picker_result is not None:
+                on_picker_result(result)
+            else:
+                event.app.exit(result=result)
+
+    for key_name, picker_key in (("up", "up"), ("down", "down"), ("left", "left"), ("right", "right"), ("space", "space"), ("escape", "escape"), ("enter", "enter")):
+        @menu_bindings.add(key_name, filter=picker_active, eager=True)
+        def _picker_binding(event, _picker_key=picker_key) -> None:
+            _picker_key(_picker_key, event)
 
     # Keep c-j/LF as a terminal newline compatibility fallback. Kitty keyboard
     # protocol Ctrl+Shift+Enter is mapped to the same handler when emitted.
@@ -333,10 +397,15 @@ def _register_terminal_newline_sequences() -> None:
     from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
     from prompt_toolkit.keys import Keys
 
-    for sequence in ("\x1b[13;2u", "\x1b[27;6;13~"):
+    for sequence in ("\x1b[13;2u", "\x1b[27;2;13~", "\x1b[27;6;13~"):
         # Do not replace prompt_toolkit's existing mapping. In terminals that
         # emit no distinct sequence, ordinary Enter cannot be distinguished.
-        ANSI_SEQUENCES.setdefault(sequence, Keys.ControlJ)
+        if sequence == "\x1b[27;2;13~":
+            ANSI_SEQUENCES[sequence] = Keys.ControlJ
+        else:
+            ANSI_SEQUENCES.setdefault(
+                sequence, Keys.ControlJ if sequence != "\x1b[27;6;13~" else Keys.ControlM
+            )
 
 
 @dataclass
@@ -372,13 +441,20 @@ class _LineInput:
         command_values: list[str] | None = None,
         command_descriptions: dict[str, str] | None = None,
         statusline: Callable[[], str] | None = None,
+        picker_preview: Callable[[object], str] | None = None,
     ) -> None:
         self.transcript = transcript
         self.input_fn = input_fn
         self.command_values = command_values or []
         self.command_descriptions = command_descriptions or {}
         self.statusline = statusline
+        self.picker_preview = picker_preview
         self._readline_configured = False
+        self._application = None
+        self._application_task = None
+        self._buffer = None
+        self._picker = None
+        self._pending_future = None
         from prompt_toolkit.history import InMemoryHistory
 
         self._history = InMemoryHistory()
@@ -408,25 +484,75 @@ class _LineInput:
         prompt = f"{label} "
         try:
             if self.input_fn is input:
-                application, buffer, _menu = _create_prompt_application(
-                    self.command_values,
-                    self.command_descriptions,
-                    history=self._history,
-                    prompt=prompt,
-                    statusline=self.statusline,
-                )
-                try:
-                    with _keyboard_enhancement(application.output):
-                        return await application.run_async()
-                finally:
-                    try:
-                        get_app().exit()
-                    except Exception:
-                        pass
+                application, buffer = self._get_application(prompt)
+                buffer.text = ""
+                self._current_label = label
+                loop = asyncio.get_running_loop()
+                self._pending_future = loop.create_future()
+                application.invalidate()
+                return await self._pending_future
             self._configure_completion()
             return await asyncio.to_thread(self.input_fn, prompt)
         except (EOFError, KeyboardInterrupt):
             return None
+
+    def _get_application(self, prompt: str):
+        if self._application is None:
+            self._application, self._buffer, _menu = _create_prompt_application(
+                self.command_values,
+                self.command_descriptions,
+                history=self._history,
+                prompt=lambda: f"{self._current_label} ",
+                statusline=self.statusline,
+                picker_getter=lambda: self._picker,
+                picker_preview=self.picker_preview,
+                on_submit=self._resolve_input,
+                on_picker_result=self._resolve_picker,
+            )
+        self._current_label = prompt.rstrip()
+        if self._application_task is None:
+            self._application_task = asyncio.create_task(self._run_application())
+        return self._application, self._buffer
+
+    async def _run_application(self) -> None:
+        with _keyboard_enhancement(self._application.output):
+            await self._application.run_async()
+
+    def _resolve_input(self, value: str) -> None:
+        if self._pending_future is not None and not self._pending_future.done():
+            self._pending_future.set_result(value)
+
+    def _resolve_picker(self, value: object) -> None:
+        if self._pending_future is not None and not self._pending_future.done():
+            self._pending_future.set_result(value)
+
+    async def start(self) -> None:
+        if self.input_fn is input:
+            self._get_application("❯")
+
+    @property
+    def application_running(self) -> bool:
+        return self._application_task is not None and not self._application_task.done()
+
+    async def run_picker(self, picker) -> object:
+        if self.input_fn is not input:
+            return picker.handle_key("enter")
+        application, buffer = self._get_application("statusline")
+        self._picker = picker
+        buffer.text = ""
+        loop = asyncio.get_running_loop()
+        self._pending_future = loop.create_future()
+        application.invalidate()
+        try:
+            return await self._pending_future
+        finally:
+            self._picker = None
+
+    async def close(self) -> None:
+        if self._application is not None and self._application_task is not None:
+            self._application.exit()
+            await self._application_task
+            self._application_task = None
 
 
 def _compact_path(path: str) -> str:
@@ -477,6 +603,9 @@ class LineTerminalRunner:
         self.command_registry = command_registry or CommandRegistry()
         if command_registry is None:
             register_all_commands(self.command_registry)
+        if self.command_registry.find("statusline") is None:
+            from mewcode.commands.handlers.statusline import STATUSLINE_COMMAND
+            self.command_registry.register_sync(STATUSLINE_COMMAND)
         values = command_values or self._command_values()
         self.input = _LineInput(
             self.transcript,
@@ -484,6 +613,7 @@ class LineTerminalRunner:
             command_values=values,
             command_descriptions=self._command_descriptions(),
             statusline=self._render_statusline,
+            picker_preview=self._render_picker_preview,
         )
         self.session = session
         self.session_manager = session_manager
@@ -492,6 +622,8 @@ class LineTerminalRunner:
         self.file_worker = file_worker
         self.hook_engine = hook_engine
         self.config = config or {}
+        from mewcode.statusline import load_statusline_config
+        self._statusline_config = load_statusline_config(self.config.get("statusline_path"))
         self.project_path = project_path
         self.model = model
         self.permission_mode = permission_mode
@@ -499,9 +631,36 @@ class LineTerminalRunner:
         self._turn_active = False
         self._stream_active = False
         self._cancel_turn_requested = False
+        self._run_state = "Ready"
+        self._statusline_warning_shown = bool(self._statusline_config.warnings)
+        if self._statusline_config.warnings:
+            self.transcript.append(None, "状态栏配置提示: " + "; ".join(self._statusline_config.warnings))
+
+    @property
+    def _live_surface_active(self) -> bool:
+        return getattr(self, "input", None) is not None and self.input.application_running
+
+    def _append_transcript(self, kind: str | None, text: str = "") -> None:
+        if not self._live_surface_active:
+            self.transcript.append(kind, text)
+            return
+        from prompt_toolkit.application import run_in_terminal
+        asyncio.create_task(run_in_terminal(lambda: self.transcript.append(kind, text)))
+
+    def _stream_transcript(self, text: str) -> None:
+        if not self._live_surface_active:
+            self.transcript.stream_text(text)
+            return
+        from prompt_toolkit.application import run_in_terminal
+        asyncio.create_task(run_in_terminal(lambda: self.transcript.stream_text(text)))
+
+    def _set_run_state(self, state: str) -> None:
+        self._run_state = state
+        if self.input._application is not None:
+            self.input._application.invalidate()
 
     def _render_statusline(self) -> str:
-        from mewcode.statusline import StatusLine, load_statusline_config
+        from mewcode.statusline import StatusLine
 
         checker = getattr(self.agent, "permission_checker", None)
         manager = getattr(checker, "sandbox_manager", None)
@@ -512,16 +671,37 @@ class LineTerminalRunner:
             except (AttributeError, RuntimeError):
                 enforced = False
         conversation = getattr(self, "_conversation", None)
-        config = load_statusline_config(self.config.get("statusline_path"))
+        config = self._statusline_config
+        picker = self.input._picker
+        items = picker.enabled_items() if picker is not None else config.items
+        from prompt_toolkit.application import get_app
+        width = get_app().output.get_size().columns
         return StatusLine(
             model=self.model,
-            current_dir=self.project_path,
+            current_dir=getattr(self.agent, "work_dir", self.project_path),
             conversation=conversation,
             context_window=getattr(self.agent, "context_window", 0),
             permissions="Workspace" if enforced else "No sandbox",
             approval_mode="Ask for approval",
-            items=config.items,
-        ).render()
+            run_state=self._run_state,
+            items=items,
+            agent=self.agent,
+        ).render(width=width)
+
+    def _render_picker_preview(self, picker: object) -> str:
+        from mewcode.statusline import StatusLine
+
+        from prompt_toolkit.application import get_app
+        width = get_app().output.get_size().columns
+        return StatusLine(
+            model=self.model,
+            current_dir=getattr(self.agent, "work_dir", self.project_path),
+            conversation=getattr(self, "_conversation", None),
+            context_window=getattr(self.agent, "context_window", 0),
+            run_state=self._run_state,
+            agent=self.agent,
+            items=picker.enabled_items(),
+        ).render(width=width)
 
     def _command_values(self) -> list[str]:
         values = [
@@ -544,7 +724,7 @@ class LineTerminalRunner:
     # Minimal UIController adapter used by the existing command handlers.
     def add_system_message(self, text: str) -> None:
         self._finish_stream()
-        self.transcript.append(None, text)
+        self._append_transcript(None, text)
 
     def send_user_message(self, text: str) -> None:
         self._pending_user_message = text
@@ -561,29 +741,18 @@ class LineTerminalRunner:
         return None
 
     async def configure_statusline(self) -> None:
-        from mewcode.statusline import StatusLineConfigSession
+        from mewcode.statusline import StatusLinePicker
 
-        session = StatusLineConfigSession(self.config.get("statusline_path"))
-        self.add_system_message(
-            "状态栏配置：输入 space 切换当前项，left/right 调序，enter 保存，esc 取消。"
-        )
-        while True:
-            self.add_system_message(f"预览: {session.preview() or '(hidden)'}")
-            key = await self.input.read("statusline key")
-            if key is None:
-                return
-            normalized = key.strip().lower()
-            if normalized in {"esc", "escape"}:
-                session.handle_key("escape")
-                self.add_system_message("状态栏配置已取消")
-                return
-            if normalized in {"space", "left", "right"}:
-                session.handle_key(normalized)
-                continue
-            if normalized in {"enter", "return", ""}:
-                session.handle_key("enter")
-                self.add_system_message("状态栏配置已保存")
-                return
+        picker = StatusLinePicker(self.config.get("statusline_path"))
+        result = await self.input.run_picker(picker)
+        if picker.error:
+            self.add_system_message(f"状态栏配置保存失败: {picker.error}")
+        elif result is False:
+            self.add_system_message("状态栏配置已取消")
+        else:
+            from mewcode.statusline import load_statusline_config
+            self._statusline_config = load_statusline_config(self.config.get("statusline_path"))
+            self.add_system_message("状态栏配置已保存")
 
     @property
     def _mcp_server_info(self) -> str:
@@ -623,7 +792,11 @@ class LineTerminalRunner:
 
     def _finish_stream(self) -> None:
         if self._stream_active:
-            self.transcript.end_stream()
+            if not self._live_surface_active:
+                self.transcript.end_stream()
+            else:
+                from prompt_toolkit.application import run_in_terminal
+                asyncio.create_task(run_in_terminal(self.transcript.end_stream))
             self._stream_active = False
 
     async def _dispatch_command(self, text: str, conversation: ConversationManager) -> bool:
@@ -655,21 +828,25 @@ class LineTerminalRunner:
         self.transcript.stream.flush()
         conversation = ConversationManager()
         self._conversation = conversation
-        while True:
-            text = await self.input.read("❯")
-            if text is None:
-                self.transcript.append(None, "Input closed; exiting")
-                return
-            text = text.strip()
-            if not text:
-                continue
-            if text in {"/exit", "/quit", "/q"}:
-                self.transcript.append(None, "Goodbye")
-                return
-            if await self._dispatch_command(text, conversation):
-                conversation = getattr(self, "_conversation", conversation)
-                continue
-            await self._run_turn(text, conversation)
+        await self.input.start()
+        try:
+            while True:
+                text = await self.input.read("❯")
+                if text is None:
+                    self.add_system_message("Input closed; exiting")
+                    return
+                text = text.strip()
+                if not text:
+                    continue
+                if text in {"/exit", "/quit", "/q"}:
+                    self.add_system_message("Goodbye")
+                    return
+                if await self._dispatch_command(text, conversation):
+                    conversation = getattr(self, "_conversation", conversation)
+                    continue
+                await self._run_turn(text, conversation)
+        finally:
+            await self.input.close()
 
     async def _run_turn(self, text: str, conversation: ConversationManager) -> None:
         from mewcode.conversation import Message
@@ -683,15 +860,16 @@ class LineTerminalRunner:
         persisted_ids.add(id(conversation.history[-1]))
 
         self._turn_active = True
+        self._set_run_state("Working")
         try:
             self._cancel_turn_requested = False
             async for event in self.agent.run(conversation):
                 if isinstance(event, StreamText):
-                    self.transcript.stream_text(event.text)
+                    self._stream_transcript(event.text)
                     self._stream_active = True
                 elif isinstance(event, ToolUseEvent):
                     self._finish_stream()
-                    self.transcript.append("tool", f"{event.tool_name} {event.arguments}")
+                    self._append_transcript("tool", f"{event.tool_name} {event.arguments}")
                 elif isinstance(event, PermissionRequest):
                     if not event.future.done():
                         event.future.set_result(await self._permission(event))
@@ -700,18 +878,18 @@ class LineTerminalRunner:
                 elif isinstance(event, ToolResultEvent):
                     self._finish_stream()
                     status = "error" if event.is_error else "ok"
-                    self.transcript.append("tool", self._format_tool_result(event, status))
+                    self._append_transcript("tool", self._format_tool_result(event, status))
                     await self._ask_user_if_needed()
                 elif isinstance(event, HookEvent):
                     self._finish_stream()
                     status = "ok" if event.success else "error"
-                    self.transcript.append("hook", f"{event.hook_id} [{status}] {event.output}")
+                    self._append_transcript("hook", f"{event.hook_id} [{status}] {event.output}")
                 elif isinstance(event, RetryEvent):
                     self._finish_stream()
-                    self.transcript.append(None, f"retry: {event.reason}")
+                    self._append_transcript(None, f"retry: {event.reason}")
                 elif isinstance(event, ErrorEvent):
                     self._finish_stream()
-                    self.transcript.append("error", event.message)
+                    self._append_transcript("error", event.message)
                 elif isinstance(event, CompactNotification):
                     self._finish_stream()
                     if self.session is not None and event.boundary is not None:
@@ -723,10 +901,10 @@ class LineTerminalRunner:
                     self._persist_new_messages(conversation, persisted_ids)
         except asyncio.CancelledError:
             self._finish_stream()
-            self.transcript.append(None, "Turn cancelled")
+            self._append_transcript(None, "Turn cancelled")
         except Exception as exc:
             self._finish_stream()
-            self.transcript.append("error", str(exc))
+            self._append_transcript("error", str(exc))
         finally:
             self._persist_new_messages(conversation, persisted_ids)
             if self.session is not None:
@@ -734,6 +912,7 @@ class LineTerminalRunner:
                     self.agent.total_input_tokens + self.agent.total_output_tokens
                 )
             self._turn_active = False
+            self._set_run_state("Ready")
 
     def _persist_new_messages(self, conversation, persisted_ids: set[int]) -> None:
         if self.session is None:
@@ -756,10 +935,12 @@ class LineTerminalRunner:
         return f"{event.tool_name} [{status}]\n{indented}" if indented else f"{event.tool_name} [{status}]"
 
     async def _permission(self, request: PermissionRequest) -> PermissionResponse:
-        self.transcript.append("permission", request.description)
+        self._set_run_state("Approval required")
+        self._append_transcript("permission", request.description)
         answer = await self.input.read("Allow? [y]es/[s]ession/[a]lways/[n]o")
+        self._set_run_state("Working")
         if answer is None:
-            self.transcript.append("permission", "denied (input closed)")
+            self._append_transcript("permission", "denied (input closed)")
             self._cancel_turn_requested = True
             return PermissionResponse.DENY
         choice = answer.strip().lower()
@@ -776,11 +957,14 @@ class LineTerminalRunner:
         if not isinstance(tool, AskUserTool) or tool._pending_event is None:
             return
         event: AskUserEvent = tool._pending_event
+        self._set_run_state("Input required")
         answers: dict[str, str] = {}
         for question in event.questions:
             answer = await self.input.read(question.get("message", question.get("name", "Answer:")))
             if answer is None:
                 event.future.set_result(answers)
+                self._set_run_state("Working")
                 return
             answers[question.get("name", "answer")] = answer
         event.future.set_result(answers)
+        self._set_run_state("Working")

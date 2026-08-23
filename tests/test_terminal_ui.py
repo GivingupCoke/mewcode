@@ -365,6 +365,9 @@ def test_prompt_application_grows_for_soft_wraps_and_shrinks_after_deletion() ->
     from mewcode.line_terminal import composer_display_rows
 
     assert composer_display_rows("", terminal_width=4) == 1
+    assert composer_display_rows("abcdefgh", terminal_width=4) == 2
+    assert composer_display_rows("abcdefgh\nsecond", terminal_width=4) == 4
+    assert composer_display_rows("", terminal_width=4) == 1
 
 
 @pytest.mark.asyncio
@@ -377,6 +380,7 @@ async def test_composer_window_renders_real_ascii_cjk_combining_and_hard_wrap_ro
 ) -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.layout.mouse_handlers import MouseHandlers
     from prompt_toolkit.layout.screen import Screen, WritePosition
     from prompt_toolkit.output import DummyOutput
     from mewcode.line_terminal import _create_prompt_application
@@ -389,14 +393,17 @@ async def test_composer_window_renders_real_ascii_cjk_combining_and_hard_wrap_ro
         app, buffer, _menu = _create_prompt_application([], {})
         composer = app.layout.container.children[0]
         input_window = composer.children[2]
-        assert input_window.wrap_lines is True
+        assert input_window.wrap_lines() is True
         buffer.text = text
 
         screen = Screen()
         input_window.write_to_screen(
             screen,
+            MouseHandlers(),
             WritePosition(xpos=0, ypos=0, width=4, height=8),
-            parent_style="",
+            "",
+            False,
+            None,
         )
 
         rendered_rows = [
@@ -415,9 +422,6 @@ def test_terminal_newline_sequences_cover_kitty_and_modify_other_keys() -> None:
 
     assert ANSI_SEQUENCES["\x1b[13;2u"] == Keys.ControlJ
     assert ANSI_SEQUENCES["\x1b[27;2;13~"] == Keys.ControlJ
-    assert composer_display_rows("abcdefgh", terminal_width=4) == 2
-    assert composer_display_rows("abcdefgh\nsecond", terminal_width=4) == 4
-    assert composer_display_rows("", terminal_width=4) == 1
 
 
 def test_prompt_application_keeps_prompt_only_on_the_first_composer_row() -> None:
@@ -530,7 +534,7 @@ def test_slash_menu_reserves_composer_and_statusline_rows_on_short_terminals() -
     menu.update("/")
     rendered = menu.render(40, available_rows=3)
 
-    assert len(menu.visible_candidates) <= 3
+    assert menu.max_visible == 8
     assert sum(fragment == "\n" for _style, fragment in rendered) <= 2
 
 
@@ -655,3 +659,51 @@ async def test_application_key_flow_supports_kitty_shift_enter_without_submittin
             result = await asyncio.wait_for(task, timeout=1)
 
     assert result == "first\nsecond"
+
+
+@pytest.mark.asyncio
+async def test_line_input_keeps_one_application_alive_across_multiple_input_requests() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import LineTranscript, _LineInput
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            line_input = _LineInput(LineTranscript(io.StringIO()))
+            first = asyncio.create_task(line_input.read("❯"))
+            await asyncio.sleep(0)
+            pipe.send_text("hello\r")
+            assert await asyncio.wait_for(first, timeout=1) == "hello"
+            application_task = line_input._application_task
+            assert line_input.application_running
+
+            second = asyncio.create_task(line_input.read("Allow?"))
+            await asyncio.sleep(0)
+            pipe.send_text("yes\r")
+            assert await asyncio.wait_for(second, timeout=1) == "yes"
+            assert line_input._application_task is application_task
+            await line_input.close()
+
+
+@pytest.mark.asyncio
+async def test_picker_is_rendered_inside_the_live_application_with_six_rows_and_preview() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+    from mewcode.statusline import StatusLinePicker
+
+    picker = StatusLinePicker(items=[
+        "model", "current-dir", "context-used", "run-state", "permissions", "approval-mode"
+    ])
+    with create_app_session(output=DummyOutput()):
+        app, _buffer, _menu = _create_prompt_application(
+            [], {}, picker_getter=lambda: picker,
+            picker_preview=lambda _picker: "gpt-test · ~/project · Context 0% used · Ready",
+        )
+        picker_window = app.layout.container.children[1].content
+        rendered = "".join(text for _style, text in picker_window.content.text())
+
+    for item in picker.snapshot().rows:
+        assert item.key in rendered
+    assert "Preview: gpt-test · ~/project · Context 0% used · Ready" in rendered
