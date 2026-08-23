@@ -384,6 +384,17 @@ def test_prompt_application_uses_conditional_menu_bindings_and_default_bindings(
     assert len(bindings) > 4
 
 
+def test_terminal_newline_compatibility_registers_kitty_sequence_without_overwriting_existing_sequence() -> None:
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.keys import Keys
+    from mewcode.line_terminal import _create_prompt_application
+
+    _create_prompt_application([], {})
+
+    assert ANSI_SEQUENCES["\x1b[13;6u"] == Keys.ControlJ
+    assert ANSI_SEQUENCES["\x1b[27;6;13~"] == Keys.ControlM
+
+
 def test_buffer_text_changes_drive_slash_menu_and_backspace_restores_root_list() -> None:
     from mewcode.line_terminal import _create_prompt_application
 
@@ -443,7 +454,7 @@ async def test_application_key_flow_submits_plain_text_with_default_enter() -> N
 
 
 @pytest.mark.asyncio
-async def test_application_key_flow_uses_ctrl_j_as_ctrl_shift_enter_compatibility_newline() -> None:
+async def test_application_key_flow_supports_terminal_newline_compatibility_and_kitty_ctrl_shift_enter_when_emitted() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -455,7 +466,7 @@ async def test_application_key_flow_uses_ctrl_j_as_ctrl_shift_enter_compatibilit
             task = asyncio.create_task(app.run_async())
             await asyncio.sleep(0)
             pipe.send_text("first")
-            pipe.send_bytes(b"\n")
+            pipe.send_bytes(b"\x1b[13;6u")
             await asyncio.sleep(0.05)
             assert task.done() is False
             pipe.send_text("second\r")

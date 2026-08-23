@@ -147,6 +147,7 @@ def _create_prompt_application(
     output=None,
 ):
     """Construct the line editor with only the custom composer and menu layout."""
+    _register_terminal_newline_sequences()
     from prompt_toolkit.application import Application, get_app
     from prompt_toolkit.application.current import get_app_session
     from prompt_toolkit.buffer import Buffer
@@ -200,9 +201,8 @@ def _create_prompt_application(
     menu_active = Condition(lambda: menu.active)
     menu_bindings = KeyBindings()
 
-    # prompt_toolkit does not expose a c-s-enter key token. Terminals commonly
-    # encode Ctrl+Shift+Enter as the newline control character, so c-j is the
-    # compatible binding that can also be exercised through PipeInput.
+    # Keep c-j/LF as a terminal newline compatibility fallback. Kitty keyboard
+    # protocol Ctrl+Shift+Enter is mapped to the same handler when emitted.
     @menu_bindings.add("c-j", eager=True)
     def _insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
@@ -259,6 +259,17 @@ def _create_prompt_application(
         output=output or app_session.output,
     )
     return application, buffer, menu
+
+
+def _register_terminal_newline_sequences() -> None:
+    """Register unclaimed modified-Enter sequences before input parsing starts."""
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.keys import Keys
+
+    for sequence in ("\x1b[13;6u", "\x1b[27;6;13~"):
+        # Do not replace prompt_toolkit's existing mapping. In terminals that
+        # emit no distinct sequence, ordinary Enter cannot be distinguished.
+        ANSI_SEQUENCES.setdefault(sequence, Keys.ControlJ)
 
 
 @dataclass
