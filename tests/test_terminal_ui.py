@@ -91,8 +91,11 @@ def test_command_menu_uses_canonical_names_and_descriptions() -> None:
     runner = LineTerminalRunner.__new__(LineTerminalRunner)
     runner.command_registry = registry
 
-    assert runner._command_values() == ["/session"]
-    assert runner._command_descriptions() == {"/session": "Manage sessions"}
+    assert runner._command_values() == ["/session", "/quit"]
+    assert runner._command_descriptions() == {
+        "/session": "Manage sessions",
+        "/quit": "退出 MewCode",
+    }
 
 
 class _FakeAgent:
@@ -130,6 +133,33 @@ def test_line_runner_dispatches_registered_command_handler() -> None:
     assert "可用命令：" in rendered
     assert "/compact" in rendered
     assert "Goodbye" in rendered
+    assert "[system] Goodbye" not in rendered
+
+
+def test_system_messages_and_input_closed_are_unprefixed() -> None:
+    output = io.StringIO()
+    runner = LineTerminalRunner.__new__(LineTerminalRunner)
+    runner.transcript = LineTranscript(output)
+    runner._stream_active = False
+
+    runner.add_system_message("ready")
+
+    assert output.getvalue() == "ready\n"
+
+
+@pytest.mark.asyncio
+async def test_line_runner_reports_input_closed_without_system_prefix() -> None:
+    output = io.StringIO()
+    runner = LineTerminalRunner(
+        _FakeAgent(),
+        transcript=LineTranscript(output),
+        input_fn=lambda _prompt: None,
+    )
+
+    await runner.run()
+
+    assert "Input closed; exiting\n" in output.getvalue()
+    assert "[system] Input closed" not in output.getvalue()
 
 
 def test_line_runner_persists_user_and_agent_messages_once() -> None:
@@ -268,7 +298,7 @@ def test_prompt_application_layout_has_no_stock_completion_menu() -> None:
     assert app.full_screen is False
 
 
-def test_prompt_application_has_dark_single_line_composer_and_transparent_menu() -> None:
+def test_prompt_application_has_dark_multiline_composer_and_transparent_menu() -> None:
     from prompt_toolkit.layout import ConditionalContainer, VSplit, Window
     from mewcode.line_terminal import _create_prompt_application
 
@@ -277,7 +307,8 @@ def test_prompt_application_has_dark_single_line_composer_and_transparent_menu()
     composer, menu_container = root.children
 
     assert isinstance(composer, VSplit)
-    assert composer.height == 1
+    assert callable(composer.height)
+    assert composer.height() >= 3
     assert len(composer.children) == 4
     assert all(isinstance(window, Window) for window in composer.children)
     assert all("class:composer.surface" in window.style for window in composer.children)
@@ -299,6 +330,28 @@ def test_prompt_application_has_dark_single_line_composer_and_transparent_menu()
     assert menu_window.style in (None, "")
     menu.update("/")
     assert menu_window.height() == 1
+
+
+def test_prompt_application_buffer_grows_with_logical_lines() -> None:
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, buffer, _menu = _create_prompt_application([], {})
+
+    assert buffer.multiline is True
+    assert app.layout.container.children[0].height() == 3
+    buffer.insert_text("one\ntwo\nthree\nfour")
+    assert app.layout.container.children[0].height() >= 4
+
+
+def test_prompt_application_hides_slash_menu_after_newline() -> None:
+    from mewcode.line_terminal import _create_prompt_application
+
+    _app, buffer, menu = _create_prompt_application(["/help"], {"/help": "Help"})
+
+    buffer.insert_text("/")
+    assert menu.active is True
+    buffer.insert_text("\n")
+    assert menu.active is False
 
 
 def test_prompt_application_merged_styles_are_transparent_and_keep_base_emphasis() -> None:
@@ -327,6 +380,7 @@ def test_prompt_application_uses_conditional_menu_bindings_and_default_bindings(
     assert any(binding.keys == ("down",) and isinstance(binding.filter, Condition) for binding in bindings)
     assert any(binding.keys in (("tab",), ("c-i",)) and isinstance(binding.filter, Condition) for binding in bindings)
     assert any(binding.keys in (("enter",), ("c-m",)) and isinstance(binding.filter, Condition) for binding in bindings)
+    assert any(binding.keys == ("c-j",) for binding in bindings)
     assert len(bindings) > 4
 
 
@@ -386,3 +440,25 @@ async def test_application_key_flow_submits_plain_text_with_default_enter() -> N
             result = await asyncio.wait_for(task, timeout=1)
 
     assert result == "hello"
+
+
+@pytest.mark.asyncio
+async def test_application_key_flow_uses_ctrl_j_as_ctrl_shift_enter_compatibility_newline() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application([], {})
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_text("first")
+            pipe.send_bytes(b"\n")
+            await asyncio.sleep(0.05)
+            assert task.done() is False
+            pipe.send_text("second\r")
+            result = await asyncio.wait_for(task, timeout=1)
+
+    assert result == "first\nsecond"
