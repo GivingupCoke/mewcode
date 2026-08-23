@@ -457,7 +457,7 @@ async def test_composer_window_renders_real_ascii_cjk_combining_and_hard_wrap_ro
         assert len(rendered_rows) == expected_rows
 
 
-def test_terminal_newline_sequences_cover_kitty_and_modify_other_keys() -> None:
+def test_terminal_newline_parser_accepts_csi_u_and_modify_other_keys_sequences() -> None:
     from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
     from prompt_toolkit.keys import Keys
     from mewcode.line_terminal import _register_terminal_newline_sequences
@@ -479,7 +479,7 @@ def test_prompt_application_keeps_prompt_only_on_the_first_composer_row() -> Non
     assert prompt_window.content.text() == "❯ "
 
 
-def test_keyboard_enhancement_enables_windows_terminal_protocol_and_restores_after_error(
+def test_keyboard_enhancement_uses_only_kitty_and_restores_after_error(
     monkeypatch,
 ) -> None:
     from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
@@ -506,13 +506,34 @@ def test_keyboard_enhancement_enables_windows_terminal_protocol_and_restores_aft
             raise RuntimeError("input failed")
 
     _register_terminal_newline_sequences()
-    assert stream.writes == [
-        "\x1b[>5u",
-        "\x1b[>4;2m",
-        "\x1b[>4;0m",
-        "\x1b[<u",
-    ]
+    assert stream.writes == ["\x1b[>5u", "\x1b[<u"]
     assert ANSI_SEQUENCES["\x1b[13;2u"] == Keys.ControlJ
+
+
+def test_keyboard_enhancement_attempts_kitty_restore_when_enable_flush_fails() -> None:
+    from mewcode.line_terminal import _keyboard_enhancement
+
+    class FlushFailsOnceTTY:
+        def __init__(self) -> None:
+            self.writes: list[str] = []
+            self.flush_calls = 0
+
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, value: str) -> None:
+            self.writes.append(value)
+
+        def flush(self) -> None:
+            self.flush_calls += 1
+            if self.flush_calls == 1:
+                raise OSError("flush failed after write")
+
+    stream = FlushFailsOnceTTY()
+    with _keyboard_enhancement(stream):
+        pass
+
+    assert stream.writes == ["\x1b[>5u", "\x1b[<u"]
 
 
 def test_keyboard_enhancement_does_not_write_to_non_tty() -> None:
@@ -714,7 +735,7 @@ async def test_application_key_flow_supports_kitty_shift_enter_without_submittin
 
 
 @pytest.mark.asyncio
-async def test_application_key_flow_supports_windows_terminal_modify_other_keys_shift_enter() -> None:
+async def test_application_key_flow_accepts_modify_other_keys_shift_enter_parser_sequence() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -1095,7 +1116,51 @@ def test_padded_composer_leaves_only_available_rows_for_menu_on_short_terminal()
     menu_window = app.layout.container.children[1].content
     rendered = menu_window.content.text()
 
+    assert menu_window.height() == 1
     assert sum(text == "\n" for _style, text in rendered) == 0
+
+
+def test_four_row_root_layout_renders_three_composer_rows_and_one_slash_row() -> None:
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+    from prompt_toolkit.layout.screen import Screen, WritePosition
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    class FixedOutput(DummyOutput):
+        def get_size(self):
+            return Size(rows=4, columns=60)
+
+    app, buffer, _menu = _create_prompt_application(
+        [f"/command-{index}" for index in range(6)],
+        {},
+        output=FixedOutput(),
+    )
+    buffer.text = "/"
+    screen = Screen()
+    app.layout.container.write_to_screen(
+        screen,
+        MouseHandlers(),
+        WritePosition(xpos=0, ypos=0, width=60, height=4),
+        "",
+        False,
+        None,
+    )
+
+    rendered_rows = [
+        "".join(screen.data_buffer[y][x].char for x in range(60)).rstrip()
+        for y in range(4)
+    ]
+    assert "Window too small" not in "\n".join(rendered_rows)
+    assert rendered_rows[0] == ""
+    assert rendered_rows[1].strip() == "/"
+    assert rendered_rows[2] == ""
+    assert "/command-0" in rendered_rows[3]
+    assert all(
+        "class:composer.surface" in screen.data_buffer[y][0].style
+        for y in range(3)
+    )
+    assert "class:composer.surface" not in screen.data_buffer[3][0].style
 
 
 def test_empty_statusline_does_not_reduce_short_terminal_picker_rows() -> None:
