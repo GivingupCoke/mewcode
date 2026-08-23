@@ -16,6 +16,7 @@ from mewcode.commands.handlers.session import SESSION_COMMAND
 from mewcode.commands.handlers.skill import SKILL_COMMAND
 from mewcode.commands.handlers.rewind import REWIND_COMMAND
 from mewcode.commands.handlers.status import STATUS_COMMAND
+from mewcode.commands.handlers.statusline import STATUSLINE_COMMAND
 from mewcode.commands.registry import CommandRegistry
 
 
@@ -30,6 +31,7 @@ ALL_COMMANDS = [
     PERMISSION_COMMAND,
     REWIND_COMMAND,
     STATUS_COMMAND,
+    STATUSLINE_COMMAND,
     SKILL_COMMAND,
 ]
 

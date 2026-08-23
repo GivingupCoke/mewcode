@@ -189,5 +189,5 @@ def test_slash_menu_and_statusline_occupy_separate_non_overlapping_layout_rows()
     assert isinstance(root.children[1], ConditionalContainer)
 
     menu.update("/")
-    assert root.children[1].height() == 1
-    assert root.children[2].height() == 1
+    assert root.children[1].content.height() == 1
+    assert root.children[2].height == 1

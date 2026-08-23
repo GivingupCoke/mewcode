@@ -13,7 +13,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, TextIO
+from typing import Callable, Iterator, TextIO
 
 from mewcode.agent import (
     Agent,
@@ -37,6 +37,18 @@ from mewcode.tools.ask_user import AskUserEvent, AskUserTool
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+
+
+def composer_display_rows(text: str, terminal_width: int) -> int:
+    """Return the number of visual composer rows at a fixed terminal width."""
+    from prompt_toolkit.utils import get_cwidth
+
+    width = max(1, terminal_width)
+    rows = 0
+    for logical_line in text.split("\n"):
+        display_width = sum(max(0, get_cwidth(char)) for char in logical_line)
+        rows += max(1, (display_width + width - 1) // width)
+    return max(1, rows)
 
 
 def _write_terminal_sequence(stream, sequence: str) -> None:
@@ -180,6 +192,7 @@ def _create_prompt_application(
     prompt: str = "",
     input=None,
     output=None,
+    statusline: Callable[[], str] | None = None,
 ):
     """Construct the line editor with only the custom composer and menu layout."""
     _register_terminal_newline_sequences()
@@ -193,6 +206,7 @@ def _create_prompt_application(
     from prompt_toolkit.layout import BufferControl, HSplit, Layout, VSplit, Window
     from prompt_toolkit.layout.containers import ConditionalContainer
     from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.layout.processors import Processor, Transformation
     from prompt_toolkit.styles import Style
 
     menu = _SlashCommandMenu(command_values, command_descriptions)
@@ -207,7 +221,14 @@ def _create_prompt_application(
             get_app().exit(result=buffer.text)
 
     buffer = Buffer(history=history, multiline=True, on_text_changed=on_text_changed, accept_handler=accept)
-    buffer_control = BufferControl(buffer=buffer)
+
+    class PlaceholderProcessor(Processor):
+        def apply_transformation(self, ti):
+            if ti.document.text:
+                return Transformation(ti.fragments)
+            return Transformation([("class:composer.placeholder", "Ask MewCode to do anything")])
+
+    buffer_control = BufferControl(buffer=buffer, input_processors=[PlaceholderProcessor()])
     prompt_control = FormattedTextControl(lambda: prompt, focusable=False)
 
     def render_menu():
@@ -219,20 +240,30 @@ def _create_prompt_application(
         Window(menu_control, height=lambda: len(menu.visible_candidates), wrap_lines=False),
         Condition(lambda: menu.active),
     )
+    def composer_height() -> int:
+        width = get_app().output.get_size().columns
+        return composer_display_rows(buffer.text, max(1, width - 4))
+
     composer = VSplit(
         (
             Window(width=1, style="class:composer.surface"),
             Window(
                 prompt_control,
+                height=1,
                 dont_extend_width=True,
                 style="class:composer.surface class:composer.prompt",
             ),
             Window(buffer_control, style="class:composer.surface"),
             Window(width=1, style="class:composer.surface"),
         ),
-        height=lambda: buffer.document.line_count + 2,
+        height=composer_height,
     )
-    layout = Layout(HSplit((composer, menu_window)), focused_element=buffer_control)
+    layout_children = [composer, menu_window]
+    if statusline is not None:
+        layout_children.append(
+            Window(FormattedTextControl(statusline), height=1, style="class:statusline")
+        )
+    layout = Layout(HSplit(tuple(layout_children)), focused_element=buffer_control)
 
     menu_active = Condition(lambda: menu.active)
     menu_bindings = KeyBindings()
@@ -302,7 +333,7 @@ def _register_terminal_newline_sequences() -> None:
     from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
     from prompt_toolkit.keys import Keys
 
-    for sequence in ("\x1b[13;6u", "\x1b[27;6;13~"):
+    for sequence in ("\x1b[13;2u", "\x1b[27;6;13~"):
         # Do not replace prompt_toolkit's existing mapping. In terminals that
         # emit no distinct sequence, ordinary Enter cannot be distinguished.
         ANSI_SEQUENCES.setdefault(sequence, Keys.ControlJ)
@@ -340,11 +371,13 @@ class _LineInput:
         input_fn=input,
         command_values: list[str] | None = None,
         command_descriptions: dict[str, str] | None = None,
+        statusline: Callable[[], str] | None = None,
     ) -> None:
         self.transcript = transcript
         self.input_fn = input_fn
         self.command_values = command_values or []
         self.command_descriptions = command_descriptions or {}
+        self.statusline = statusline
         self._readline_configured = False
         from prompt_toolkit.history import InMemoryHistory
 
@@ -380,6 +413,7 @@ class _LineInput:
                     self.command_descriptions,
                     history=self._history,
                     prompt=prompt,
+                    statusline=self.statusline,
                 )
                 try:
                     with _keyboard_enhancement(application.output):
@@ -449,6 +483,7 @@ class LineTerminalRunner:
             input_fn,
             command_values=values,
             command_descriptions=self._command_descriptions(),
+            statusline=self._render_statusline,
         )
         self.session = session
         self.session_manager = session_manager
@@ -464,6 +499,29 @@ class LineTerminalRunner:
         self._turn_active = False
         self._stream_active = False
         self._cancel_turn_requested = False
+
+    def _render_statusline(self) -> str:
+        from mewcode.statusline import StatusLine, load_statusline_config
+
+        checker = getattr(self.agent, "permission_checker", None)
+        manager = getattr(checker, "sandbox_manager", None)
+        enforced = False
+        if manager is not None:
+            try:
+                enforced = bool(manager.status.enforced)
+            except (AttributeError, RuntimeError):
+                enforced = False
+        conversation = getattr(self, "_conversation", None)
+        config = load_statusline_config(self.config.get("statusline_path"))
+        return StatusLine(
+            model=self.model,
+            current_dir=self.project_path,
+            conversation=conversation,
+            context_window=getattr(self.agent, "context_window", 0),
+            permissions="Workspace" if enforced else "No sandbox",
+            approval_mode="Ask for approval",
+            items=config.items,
+        ).render()
 
     def _command_values(self) -> list[str]:
         values = [
@@ -501,6 +559,31 @@ class LineTerminalRunner:
 
     def refresh_status(self) -> None:
         return None
+
+    async def configure_statusline(self) -> None:
+        from mewcode.statusline import StatusLineConfigSession
+
+        session = StatusLineConfigSession(self.config.get("statusline_path"))
+        self.add_system_message(
+            "状态栏配置：输入 space 切换当前项，left/right 调序，enter 保存，esc 取消。"
+        )
+        while True:
+            self.add_system_message(f"预览: {session.preview() or '(hidden)'}")
+            key = await self.input.read("statusline key")
+            if key is None:
+                return
+            normalized = key.strip().lower()
+            if normalized in {"esc", "escape"}:
+                session.handle_key("escape")
+                self.add_system_message("状态栏配置已取消")
+                return
+            if normalized in {"space", "left", "right"}:
+                session.handle_key(normalized)
+                continue
+            if normalized in {"enter", "return", ""}:
+                session.handle_key("enter")
+                self.add_system_message("状态栏配置已保存")
+                return
 
     @property
     def _mcp_server_info(self) -> str:
