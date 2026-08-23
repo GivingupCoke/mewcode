@@ -268,6 +268,39 @@ def test_prompt_application_layout_has_no_stock_completion_menu() -> None:
     assert app.full_screen is False
 
 
+def test_prompt_application_has_dark_single_line_composer_and_transparent_menu() -> None:
+    from prompt_toolkit.layout import ConditionalContainer, VSplit, Window
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, menu = _create_prompt_application(["/help"], {"/help": "Show help"})
+    root = app.layout.container
+    composer, menu_container = root.children
+
+    assert isinstance(composer, VSplit)
+    assert composer.height == 1
+    assert len(composer.children) == 4
+    assert all(isinstance(window, Window) for window in composer.children)
+    assert all("class:composer.surface" in window.style for window in composer.children)
+    assert "class:composer.prompt" in composer.children[1].style
+    assert composer.children[0].width == 1
+    assert composer.children[3].width == 1
+
+    surface = app.style.get_attrs_for_style_str("class:composer.surface")
+    assert surface.bgcolor == "#1f1f1f"
+    assert surface.color == "#f2f2f2"
+    prompt = app.style.get_attrs_for_style_str("class:composer.prompt")
+    assert prompt.color == "#a0a0a0"
+    assert prompt.bold is True
+
+    assert isinstance(menu_container, ConditionalContainer)
+    assert menu_container.style in (None, "")
+    menu_window = menu_container.content
+    assert isinstance(menu_window, Window)
+    assert menu_window.style in (None, "")
+    menu.update("/")
+    assert menu_window.height() == 1
+
+
 def test_prompt_application_merged_styles_are_transparent_and_keep_base_emphasis() -> None:
     from mewcode.line_terminal import _create_prompt_application
 
