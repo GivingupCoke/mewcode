@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import io
 
+import pytest
+
 from mewcode.agent import LoopComplete, StreamText, ToolResultEvent, ToolUseEvent
 from mewcode.commands import CommandRegistry
 from mewcode.commands.handlers import register_all_commands
@@ -310,3 +312,44 @@ def test_buffer_text_changes_drive_slash_menu_and_backspace_restores_root_list()
     assert buffer.text == "/"
     assert menu.active is True
     assert menu.candidates == ["/status", "/session"]
+
+
+@pytest.mark.asyncio
+async def test_application_key_flow_backspaces_prefix_moves_and_submits_selected_command() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application(
+                ["/status", "/session", "/shell"],
+                {"/status": "Status", "/session": "Session", "/shell": "Shell"},
+            )
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_text("/s")
+            pipe.send_bytes(b"\x7f")
+            pipe.send_bytes(b"\x1b[B\r")
+            result = await asyncio.wait_for(task, timeout=1)
+
+    assert result == "/session"
+
+
+@pytest.mark.asyncio
+async def test_application_key_flow_submits_plain_text_with_default_enter() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application([], {})
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_text("hello\r")
+            result = await asyncio.wait_for(task, timeout=1)
+
+    assert result == "hello"
