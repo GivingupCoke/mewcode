@@ -20,16 +20,17 @@ DEFAULT_ITEMS = [
 def test_statusline_defaults_are_stable_and_show_all_user_facing_items() -> None:
     from mewcode.statusline import StatusLine
 
-    statusline = StatusLine(model="gpt-test", current_dir="~/project")
+    statusline = StatusLine(
+        model="gpt-test",
+        current_dir="~/project",
+        permissions="Workspace",
+        approval_mode="Ask for approval",
+    )
 
     assert statusline.items == DEFAULT_ITEMS
-    rendered = statusline.render()
-    assert "Model: gpt-test" in rendered
-    assert "Directory: ~/project" in rendered
-    assert "Context: 0%" in rendered
-    assert "Ready" in rendered
-    assert "Permissions: default" in rendered
-    assert "Approval: ask" in rendered
+    assert statusline.render() == (
+        "gpt-test · ~/project · Context 0% used · Ready · Workspace · Ask for approval"
+    )
 
 
 def test_statusline_context_used_uses_conversation_current_tokens_not_cumulative_api_tokens() -> None:
@@ -101,6 +102,62 @@ def test_statusline_config_persistence_replaces_the_file_as_one_valid_document(t
         "items": ["model", "run-state"]
     }
     assert not list(tmp_path.glob(".statusline.yaml.*"))
+
+
+def test_statusline_config_session_space_toggles_and_preview_updates_realtime(tmp_path: Path) -> None:
+    from mewcode.statusline import StatusLineConfigSession
+
+    session = StatusLineConfigSession(
+        tmp_path / "statusline.yaml",
+        items=["model", "current-dir", "context-used"],
+    )
+    session.cursor = 1
+
+    assert session.preview() == "model · current-dir · context-used"
+    session.handle_key("space")
+
+    assert session.items == ["model", "context-used"]
+    assert session.preview() == "model · context-used"
+
+
+def test_statusline_config_session_left_right_reorders_items(tmp_path: Path) -> None:
+    from mewcode.statusline import StatusLineConfigSession
+
+    session = StatusLineConfigSession(
+        tmp_path / "statusline.yaml",
+        items=["model", "current-dir", "context-used"],
+    )
+    session.cursor = 1
+
+    session.handle_key("right")
+    assert session.items == ["model", "context-used", "current-dir"]
+    session.handle_key("left")
+    assert session.items == ["model", "current-dir", "context-used"]
+
+
+def test_statusline_config_session_escape_cancels_without_persisting(tmp_path: Path) -> None:
+    from mewcode.statusline import StatusLineConfig, StatusLineConfigSession, save_statusline_config
+
+    path = tmp_path / "statusline.yaml"
+    save_statusline_config(path, StatusLineConfig(items=["model"]))
+    session = StatusLineConfigSession(path)
+    session.handle_key("space")
+
+    assert session.handle_key("escape") is False
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["items"] == ["model"]
+
+
+def test_statusline_config_session_enter_saves_current_selection(tmp_path: Path) -> None:
+    from mewcode.statusline import StatusLineConfigSession
+
+    path = tmp_path / "statusline.yaml"
+    session = StatusLineConfigSession(path, items=["run-state", "model"])
+
+    assert session.handle_key("enter") is True
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["items"] == [
+        "run-state",
+        "model",
+    ]
 
 
 def test_statusline_command_is_registered_and_visible_in_command_values() -> None:

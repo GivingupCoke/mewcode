@@ -383,6 +383,31 @@ class TestStatusHandler:
         assert "MewCode 状态" in ui.messages[0]
         assert "default" in ui.messages[0]
 
+    @pytest.mark.asyncio
+    async def test_status_context_usage_comes_from_conversation_current_tokens(self) -> None:
+        from mewcode.commands.handlers.status import handle_status
+        from mewcode.conversation import ConversationManager
+
+        ui = MockUI()
+        conversation = ConversationManager()
+        conversation.add_user_message("current prompt")
+        conversation.record_usage_anchor(input_tokens=120, output_tokens=30)
+
+        agent = MagicMock()
+        agent.permission_mode.value = "default"
+        agent.context_window = 1_000
+        agent.registry.list_tools.return_value = []
+        agent.work_dir = "/test"
+
+        ctx = _make_context(args="", ui=ui)
+        ctx.agent = agent
+        ctx.conversation = conversation
+
+        await handle_status(ctx)
+
+        assert "150 / 1,000（15%）" in ui.messages[0]
+        assert "10,000 / 1,000" not in ui.messages[0]
+
 class TestSessionHandler:
     @pytest.mark.asyncio
     async def test_session_no_manager(self) -> None:
