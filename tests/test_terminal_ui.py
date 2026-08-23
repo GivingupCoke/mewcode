@@ -334,22 +334,31 @@ async def test_prompt_application_shutdown_invokes_renderer_erase(monkeypatch) -
 
 
 def test_prompt_application_has_dark_multiline_composer_and_transparent_menu() -> None:
-    from prompt_toolkit.layout import ConditionalContainer, VSplit, Window
+    from prompt_toolkit.layout import ConditionalContainer, HSplit, VSplit, Window
     from mewcode.line_terminal import _create_prompt_application
 
     app, _buffer, menu = _create_prompt_application(["/help"], {"/help": "Show help"})
     root = app.layout.container
     composer, menu_container = root.children
 
-    assert isinstance(composer, VSplit)
+    assert isinstance(composer, HSplit)
     assert callable(composer.height)
-    assert composer.height() == 1
-    assert len(composer.children) == 4
-    assert all(isinstance(window, Window) for window in composer.children)
-    assert all("class:composer.surface" in window.style for window in composer.children)
-    assert "class:composer.prompt" in composer.children[1].style
-    assert composer.children[0].width == 1
-    assert composer.children[3].width == 1
+    assert composer.height() == 3
+    assert len(composer.children) == 3
+    top_padding, content_row, bottom_padding = composer.children
+    assert isinstance(top_padding, Window)
+    assert isinstance(content_row, VSplit)
+    assert isinstance(bottom_padding, Window)
+    assert top_padding.height == 1
+    assert bottom_padding.height == 1
+    assert top_padding.style == "class:composer.surface"
+    assert bottom_padding.style == "class:composer.surface"
+    assert len(content_row.children) == 4
+    assert all(isinstance(window, Window) for window in content_row.children)
+    assert all("class:composer.surface" in window.style for window in content_row.children)
+    assert "class:composer.prompt" in content_row.children[1].style
+    assert content_row.children[0].width == 1
+    assert content_row.children[3].width == 1
 
     surface = app.style.get_attrs_for_style_str("class:composer.surface")
     assert f"#{surface.bgcolor.lstrip('#')}" == "#1f1f1f"
@@ -373,11 +382,11 @@ def test_prompt_application_buffer_grows_with_logical_lines() -> None:
     app, buffer, _menu = _create_prompt_application([], {})
 
     assert buffer.multiline() is True
-    assert app.layout.container.children[0].height() == 1
-    buffer.insert_text("one\ntwo")
-    assert app.layout.container.children[0].height() == 2
-    buffer.insert_text("\nthree")
     assert app.layout.container.children[0].height() == 3
+    buffer.insert_text("one\ntwo")
+    assert app.layout.container.children[0].height() == 4
+    buffer.insert_text("\nthree")
+    assert app.layout.container.children[0].height() == 5
 
 
 @pytest.mark.asyncio
@@ -388,12 +397,12 @@ async def test_prompt_application_empty_composer_shows_the_user_facing_placehold
 
     with create_app_session(output=DummyOutput()):
         app, buffer, _menu = _create_prompt_application([], {})
-        buffer_control = app.layout.container.children[0].children[2].content
+        buffer_control = app.layout.container.children[0].children[1].children[2].content
 
         assert buffer.text == ""
         line = "".join(text for _style, text in buffer_control.create_content(80, 1).get_line(0))
         assert "Ask MewCode to do anything" in line
-        assert app.layout.container.children[0].height() == 1
+        assert app.layout.container.children[0].height() == 3
 
 
 def test_prompt_application_grows_for_soft_wraps_and_shrinks_after_deletion() -> None:
@@ -427,7 +436,7 @@ async def test_composer_window_renders_real_ascii_cjk_combining_and_hard_wrap_ro
     with create_app_session(output=FixedOutput()):
         app, buffer, _menu = _create_prompt_application([], {})
         composer = app.layout.container.children[0]
-        input_window = composer.children[2]
+        input_window = composer.children[1].children[2]
         assert input_window.wrap_lines() is True
         buffer.text = text
 
@@ -463,14 +472,16 @@ def test_prompt_application_keeps_prompt_only_on_the_first_composer_row() -> Non
     from mewcode.line_terminal import _create_prompt_application
 
     app, buffer, _menu = _create_prompt_application([], {}, prompt="❯ ")
-    prompt_window = app.layout.container.children[0].children[1]
+    prompt_window = app.layout.container.children[0].children[1].children[1]
 
     buffer.insert_text("first\nsecond")
 
     assert prompt_window.content.text() == "❯ "
 
 
-def test_keyboard_enhancement_matches_prompt_parser_without_event_types() -> None:
+def test_keyboard_enhancement_enables_windows_terminal_protocol_and_restores_after_error(
+    monkeypatch,
+) -> None:
     from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
     from prompt_toolkit.keys import Keys
     from mewcode.line_terminal import _keyboard_enhancement, _register_terminal_newline_sequences
@@ -489,12 +500,18 @@ def test_keyboard_enhancement_matches_prompt_parser_without_event_types() -> Non
             pass
 
     stream = FakeTTY()
+    monkeypatch.setenv("WT_SESSION", "test-session")
     with pytest.raises(RuntimeError):
         with _keyboard_enhancement(stream):
             raise RuntimeError("input failed")
 
     _register_terminal_newline_sequences()
-    assert stream.writes == ["\x1b[>5u", "\x1b[<u"]
+    assert stream.writes == [
+        "\x1b[>5u",
+        "\x1b[>4;2m",
+        "\x1b[>4;0m",
+        "\x1b[<u",
+    ]
     assert ANSI_SEQUENCES["\x1b[13;2u"] == Keys.ControlJ
 
 
@@ -688,6 +705,28 @@ async def test_application_key_flow_supports_kitty_shift_enter_without_submittin
             await asyncio.sleep(0)
             pipe.send_text("first")
             pipe.send_bytes(b"\x1b[13;2u")
+            await asyncio.sleep(0.05)
+            assert task.done() is False
+            pipe.send_text("second\r")
+            result = await asyncio.wait_for(task, timeout=1)
+
+    assert result == "first\nsecond"
+
+
+@pytest.mark.asyncio
+async def test_application_key_flow_supports_windows_terminal_modify_other_keys_shift_enter() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _create_prompt_application
+
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            app, _buffer, _menu = _create_prompt_application([], {})
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0)
+            pipe.send_text("first")
+            pipe.send_bytes(b"\x1b[27;2;13~")
             await asyncio.sleep(0.05)
             assert task.done() is False
             pipe.send_text("second\r")
@@ -1037,7 +1076,7 @@ def test_statusline_empty_items_do_not_reserve_a_layout_row() -> None:
     assert status_window.content.height() == 0
 
 
-def test_empty_statusline_does_not_reduce_short_terminal_slash_menu_rows() -> None:
+def test_padded_composer_leaves_only_available_rows_for_menu_on_short_terminal() -> None:
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.output import DummyOutput
     from mewcode.line_terminal import _create_prompt_application
@@ -1056,7 +1095,7 @@ def test_empty_statusline_does_not_reduce_short_terminal_slash_menu_rows() -> No
     menu_window = app.layout.container.children[1].content
     rendered = menu_window.content.text()
 
-    assert sum(text == "\n" for _style, text in rendered) == 2
+    assert sum(text == "\n" for _style, text in rendered) == 0
 
 
 def test_empty_statusline_does_not_reduce_short_terminal_picker_rows() -> None:
