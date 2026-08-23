@@ -120,6 +120,61 @@ def main() -> None:
         sandbox_manager.close()
 
 
+class _ExecutionBoundarySync:
+    def __init__(self, agent, sandbox_manager, *, file_worker=None, mcp_manager=None):
+        self.agent = agent
+        self.sandbox_manager = sandbox_manager
+        self.file_worker = file_worker
+        self.mcp_manager = mcp_manager
+        self._pending: tuple[object, object] | None = None
+        self._task: asyncio.Task | None = None
+
+    def callback(self, work_dir, permission_mode) -> None:
+        self._pending = (work_dir, permission_mode)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while self._pending is not None:
+            work_dir, permission_mode = self._pending
+            self._pending = None
+            policy = self.sandbox_manager.policy_for(
+                permission_mode, workspace_root=work_dir
+            )
+            if self.mcp_manager is not None:
+                await self.mcp_manager.rebind_sandbox(policy)
+            if self.file_worker is not None:
+                from mewcode.tools.base import ToolExecutionContext
+
+                await self.file_worker.rebind(
+                    ToolExecutionContext(
+                        working_directory=work_dir,
+                        sandbox_policy=policy,
+                    )
+                )
+
+    async def drain(self) -> None:
+        if self._task is not None:
+            await self._task
+
+    async def close(self) -> None:
+        await self.drain()
+        self._task = None
+
+
+def _install_execution_boundary_sync(
+    agent, sandbox_manager, *, file_worker=None, mcp_manager=None
+) -> _ExecutionBoundarySync:
+    tracker = _ExecutionBoundarySync(
+        agent,
+        sandbox_manager,
+        file_worker=file_worker,
+        mcp_manager=mcp_manager,
+    )
+    agent.execution_boundary_changed = tracker.callback
+    return tracker
+
+
 async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manager, file_worker) -> None:
     """Build the normal Agent execution chain behind the append-only frontend."""
     from mewcode.line_terminal import LineTerminalRunner
@@ -194,9 +249,9 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             context_provider=lambda: __import__(
                 "mewcode.tools.base", fromlist=["ToolExecutionContext"]
             ).ToolExecutionContext(
-                working_directory=agent.work_dir if "agent" in locals() else work_dir,
+                working_directory=agent.work_dir,
                 sandbox_policy=sandbox_manager.policy_for(
-                    permission_mode, workspace_root=work_dir
+                    agent.permission_mode, workspace_root=agent.work_dir
                 ),
             ),
         )
@@ -263,34 +318,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             catalog_list=agent_catalog,
         )
     mcp_manager = None
-    pending_boundary: tuple[str, object] | None = None
-    boundary_task: asyncio.Task | None = None
-
-    async def sync_boundary() -> None:
-        nonlocal pending_boundary
-        while pending_boundary is not None:
-            boundary_work_dir, boundary_mode = pending_boundary
-            pending_boundary = None
-            policy = sandbox_manager.policy_for(
-                boundary_mode, workspace_root=boundary_work_dir
-            )
-            if mcp_manager is not None:
-                await mcp_manager.rebind_sandbox(policy)
-            if file_worker is not None:
-                from mewcode.tools.base import ToolExecutionContext
-
-                await file_worker.rebind(
-                    ToolExecutionContext(
-                        working_directory=boundary_work_dir,
-                        sandbox_policy=policy,
-                    )
-                )
-
-    def schedule_boundary(work_dir: str, mode) -> None:
-        nonlocal pending_boundary, boundary_task
-        pending_boundary = (work_dir, mode)
-        if boundary_task is None or boundary_task.done():
-            boundary_task = asyncio.create_task(sync_boundary())
+    boundary_sync: _ExecutionBoundarySync | None = None
 
     if config.mcp_servers:
         async def request_mcp_trust(name, _config, fingerprint):
@@ -305,7 +333,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             MCPToolPolicy(config.mcp_policy),
             sandbox_backend=sandbox_manager.backend,
             sandbox_policy=sandbox_manager.policy_for(
-                permission_mode, workspace_root=work_dir
+                agent.permission_mode, workspace_root=agent.work_dir
             ),
         )
         mcp_manager.load_configs(config.mcp_servers)
@@ -314,7 +342,13 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         )
         for error in errors:
             print(f"[error] MCP: {error}", flush=True)
-        agent.execution_boundary_changed = schedule_boundary
+    if mcp_manager is not None or file_worker is not None:
+        boundary_sync = _install_execution_boundary_sync(
+            agent,
+            sandbox_manager,
+            file_worker=file_worker,
+            mcp_manager=mcp_manager,
+        )
     command_registry = CommandRegistry()
     register_all_commands(command_registry)
     command_registry.register_sync(create_worktree_command(wt_manager))
@@ -357,8 +391,8 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             except Exception:
                 pass
         session.close()
-        if boundary_task is not None:
-            await boundary_task
+        if boundary_sync is not None:
+            await boundary_sync.close()
         if mcp_manager is not None:
             await mcp_manager.shutdown()
         if file_worker is not None:

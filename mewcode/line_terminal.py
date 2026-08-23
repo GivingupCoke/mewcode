@@ -329,7 +329,10 @@ def _create_prompt_application(
         layout_children.insert(1, picker_window)
     if statusline is not None:
         layout_children.append(
-            Window(FormattedTextControl(statusline), height=1, style="class:statusline")
+            ConditionalContainer(
+                Window(FormattedTextControl(statusline), height=lambda: 1 if statusline() else 0, style="class:statusline"),
+                Condition(lambda: bool(statusline())),
+            )
         )
     layout = Layout(HSplit(tuple(layout_children)), focused_element=buffer_control)
 
@@ -348,10 +351,26 @@ def _create_prompt_application(
             else:
                 event.app.exit(result=result)
 
+    def dispatch_picker_key(key: str, event) -> None:
+        picker = picker_getter() if picker_getter is not None else None
+        if picker is None:
+            return
+        result = picker.handle_key(key)
+        event.app.invalidate()
+        if key == "escape" or (key == "enter" and not getattr(picker, "open", True)):
+            if on_picker_result is not None:
+                on_picker_result(result)
+            else:
+                event.app.exit(result=result)
+
     for key_name, picker_key in (("up", "up"), ("down", "down"), ("left", "left"), ("right", "right"), ("space", "space"), ("escape", "escape"), ("enter", "enter")):
         @menu_bindings.add(key_name, filter=picker_active, eager=True)
-        def _picker_binding(event, _picker_key=picker_key) -> None:
-            _picker_key(_picker_key, event)
+        def _picker_binding(event, bound_key=picker_key) -> None:
+            dispatch_picker_key(bound_key, event)
+
+    @menu_bindings.add("c-m", filter=picker_active, eager=True)
+    def _picker_return(event) -> None:
+        dispatch_picker_key("enter", event)
 
     # Keep c-j/LF as a terminal newline compatibility fallback. Kitty keyboard
     # protocol Ctrl+Shift+Enter is mapped to the same handler when emitted.
@@ -359,7 +378,7 @@ def _create_prompt_application(
     def _insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
 
-    @menu_bindings.add("enter", filter=~menu_active, eager=True)
+    @menu_bindings.add("enter", filter=~menu_active & ~picker_active, eager=True)
     def _submit_composer(event) -> None:
         event.current_buffer.validate_and_handle()
 
@@ -380,7 +399,7 @@ def _create_prompt_application(
             event.current_buffer.text = value
             event.current_buffer.cursor_position = len(value)
 
-    @menu_bindings.add("enter", filter=menu_active, eager=True)
+    @menu_bindings.add("enter", filter=menu_active & ~picker_active, eager=True)
     def _menu_accept(event) -> None:
         value = menu.complete()
         if value is not None:
@@ -918,8 +937,10 @@ class LineTerminalRunner:
                     continue
                 await self._run_turn(text, conversation)
         finally:
-            await self.input.close()
-            await self._stop_output_worker()
+            try:
+                await self._stop_output_worker()
+            finally:
+                await self.input.close()
 
     async def _run_turn(self, text: str, conversation: ConversationManager) -> None:
         from mewcode.conversation import Message

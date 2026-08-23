@@ -191,6 +191,12 @@ def _truncate(value: str, width: int) -> str:
     return result + ellipsis if get_cwidth(ellipsis) <= width else ""
 
 
+def _compact_directory(value: str) -> str:
+    path = Path(value)
+    name = path.name or value
+    return f"~/…/{name}" if value and value != name else value
+
+
 class StatusLine:
     def __init__(
         self, *, model: str = "", current_dir: str = "", conversation: Any = None,
@@ -246,8 +252,40 @@ class StatusLine:
         values = self._runtime_values()
         selected = [values[item] for item in self.items if item in values]
         rendered = " · ".join(selected)
-        if width is None or len(rendered) <= width:
+        from prompt_toolkit.utils import get_cwidth
+
+        if width is None or get_cwidth(rendered) <= width:
             return rendered
-        priority = ["model", "context-used", "run-state", "current-dir", "permissions", "approval-mode"]
-        rendered = " · ".join(values[item] for item in priority if item in self.items)
-        return _truncate(rendered, width)
+
+        compact = dict(values)
+        compact["current-dir"] = _compact_directory(compact["current-dir"])
+        compact_rendered = " · ".join(compact[item] for item in self.items if item in compact)
+        if get_cwidth(compact_rendered) <= width:
+            return compact_rendered
+
+        compact["context-used"] = compact["context-used"].replace(" used", "")
+        compact_rendered = " · ".join(compact[item] for item in self.items if item in compact)
+        if get_cwidth(compact_rendered) <= width:
+            return compact_rendered
+
+        priority = [
+            "run-state", "permissions", "approval-mode", "context-used", "model", "current-dir"
+        ]
+        chosen: list[str] = []
+        for item in priority:
+            if item not in self.items:
+                continue
+            candidate = chosen + [item]
+            candidate_rendered = " · ".join(compact[key] for key in self.items if key in candidate)
+            if get_cwidth(candidate_rendered) <= width:
+                chosen.append(item)
+
+        for item in ("context-used", "model"):
+            if item in self.items and item not in chosen:
+                chosen.append(item)
+
+        if not chosen:
+            return _truncate(compact["run-state"], width)
+        return _truncate(
+            " · ".join(compact[item] for item in self.items if item in chosen), width
+        )
