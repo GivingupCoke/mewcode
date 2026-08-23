@@ -235,6 +235,106 @@ class TestAgentLoader:
         loader.load_all()
         assert loader.get("nonexistent") is None
 
+    def test_get_discovers_agent_added_after_initial_load(self, tmp_path: Path):
+        loader = AgentLoader(str(tmp_path))
+        loader.load_all()
+        agents_dir = tmp_path / ".mewcode" / "agents"
+        agents_dir.mkdir(parents=True)
+        (agents_dir / "later.md").write_text(
+            make_agent_md(name="later", description="Added later")
+        )
+
+        agent = loader.get("later")
+
+        assert agent is not None
+        assert agent.when_to_use == "Added later"
+
+    def test_get_project_agent_added_later_overrides_user_and_deletion_falls_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        user_agents = tmp_path / "user-agents"
+        user_agents.mkdir()
+        user_agent = user_agents / "explore.md"
+        user_agent.write_text(
+            make_agent_md(name="Explore", description="User Explore")
+        )
+        monkeypatch.setattr("mewcode.agents.loader.USER_AGENTS_DIR", str(user_agents))
+        loader = AgentLoader(str(tmp_path))
+        loader.load_all()
+        original = loader.get("Explore")
+        assert original is not None
+        assert original.when_to_use == "User Explore"
+        assert original.source == "user"
+
+        agents_dir = tmp_path / ".mewcode" / "agents"
+        agents_dir.mkdir(parents=True)
+        project_agent = agents_dir / "explore.md"
+        project_agent.write_text(
+            make_agent_md(name="Explore", description="Project Explore")
+        )
+
+        overridden = loader.get("Explore")
+        assert overridden is not None
+        assert overridden.when_to_use == "Project Explore"
+        assert overridden.source == "project"
+
+        project_agent.unlink()
+        fallback = loader.get("Explore")
+        assert fallback is not None
+        assert fallback.when_to_use == original.when_to_use
+        assert fallback.source == "user"
+
+    def test_frontmatter_rename_at_same_path_overrides_user_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        user_agents = tmp_path / "user-agents"
+        user_agents.mkdir()
+        (user_agents / "explore.md").write_text(
+            make_agent_md(name="Explore", description="User Explore")
+        )
+        monkeypatch.setattr("mewcode.agents.loader.USER_AGENTS_DIR", str(user_agents))
+        project_agents = tmp_path / ".mewcode" / "agents"
+        project_agents.mkdir(parents=True)
+        project_file = project_agents / "unchanged.md"
+        project_file.write_text(
+            make_agent_md(name="project-old", description="Old project")
+        )
+        loader = AgentLoader(str(tmp_path))
+        loader.load_all()
+        assert loader.get("Explore").when_to_use == "User Explore"
+
+        project_file.write_text(
+            make_agent_md(name="Explore", description="Renamed project")
+        )
+
+        renamed = loader.get("Explore")
+        assert renamed.when_to_use == "Renamed project"
+        assert renamed.source == "project"
+
+    def test_get_drops_deleted_agent_from_cache(self, tmp_path: Path):
+        agents_dir = tmp_path / ".mewcode" / "agents"
+        agents_dir.mkdir(parents=True)
+        agent_file = agents_dir / "temporary.md"
+        agent_file.write_text(make_agent_md(name="temporary"))
+        loader = AgentLoader(str(tmp_path))
+        loader.load_all()
+        agent_file.unlink()
+
+        assert loader.get("temporary") is None
+
+    def test_get_reindexes_agent_after_file_and_frontmatter_rename(self, tmp_path: Path):
+        agents_dir = tmp_path / ".mewcode" / "agents"
+        agents_dir.mkdir(parents=True)
+        old_file = agents_dir / "old.md"
+        old_file.write_text(make_agent_md(name="old"))
+        loader = AgentLoader(str(tmp_path))
+        loader.load_all()
+        new_file = old_file.rename(agents_dir / "new.md")
+        new_file.write_text(make_agent_md(name="new"))
+
+        assert loader.get("old") is None
+        assert loader.get("new") is not None
+
     def test_list_agents(self, tmp_path: Path):
         loader = AgentLoader(str(tmp_path))
         loader.load_all()
@@ -256,6 +356,27 @@ class TestAgentLoader:
 
         f.write_text(make_agent_md(name="custom", description="v2"))
         assert loader.get("custom").when_to_use == "v2"
+
+    def test_hot_reload_falls_back_to_last_valid_agent_then_recovers(
+        self, tmp_path: Path
+    ):
+        agents_dir = tmp_path / ".mewcode" / "agents"
+        agents_dir.mkdir(parents=True)
+        agent_file = agents_dir / "custom.md"
+        agent_file.write_text(make_agent_md(name="custom", description="v1"))
+        loader = AgentLoader(str(tmp_path))
+        loader.load_all()
+        assert loader.get("custom").when_to_use == "v1"
+
+        agent_file.write_text("broken content without frontmatter", encoding="utf-8")
+        cached = loader.get("custom")
+        assert cached is not None
+        assert cached.when_to_use == "v1"
+
+        agent_file.write_text(make_agent_md(name="custom", description="v2"))
+        recovered = loader.get("custom")
+        assert recovered is not None
+        assert recovered.when_to_use == "v2"
 
     def test_bad_file_skipped(self, tmp_path: Path):
         agents_dir = tmp_path / ".mewcode" / "agents"

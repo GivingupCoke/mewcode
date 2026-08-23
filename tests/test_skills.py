@@ -225,6 +225,119 @@ class TestSkillLoader:
         loader.load_all()
         assert loader.get("nonexistent") is None
 
+    def test_get_discovers_skill_added_after_initial_load(self, tmp_path: Path) -> None:
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+        skills_dir = tmp_path / ".mewcode" / "skills"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "later.md").write_text(
+            "---\nname: later\ndescription: Added later\n---\nPrompt\n",
+            encoding="utf-8",
+        )
+
+        skill = loader.get("later")
+
+        assert skill is not None
+        assert skill.description == "Added later"
+
+    def test_get_project_skill_added_later_overrides_user_and_deletion_falls_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        user_skills = tmp_path / "user-skills"
+        user_skills.mkdir()
+        user_skill = user_skills / "commit.md"
+        user_skill.write_text(
+            "---\nname: commit\ndescription: User commit\n---\nUser prompt\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("mewcode.skills.loader.USER_SKILLS_DIR", str(user_skills))
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+        original = loader.get("commit")
+        assert original is not None
+        assert original.description == "User commit"
+
+        skills_dir = tmp_path / ".mewcode" / "skills"
+        skills_dir.mkdir(parents=True)
+        project_skill = skills_dir / "commit.md"
+        project_skill.write_text(
+            "---\nname: commit\ndescription: Project commit\n---\nProject prompt\n",
+            encoding="utf-8",
+        )
+
+        overridden = loader.get("commit")
+        assert overridden is not None
+        assert overridden.description == "Project commit"
+
+        project_skill.unlink()
+        fallback = loader.get("commit")
+        assert fallback is not None
+        assert fallback.description == original.description
+        assert fallback.source_path == original.source_path
+
+    def test_frontmatter_rename_at_same_path_overrides_user_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        user_skills = tmp_path / "user-skills"
+        user_skills.mkdir()
+        (user_skills / "commit.md").write_text(
+            "---\nname: commit\ndescription: User commit\n---\nUser prompt\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("mewcode.skills.loader.USER_SKILLS_DIR", str(user_skills))
+        project_skills = tmp_path / ".mewcode" / "skills"
+        project_skills.mkdir(parents=True)
+        project_file = project_skills / "unchanged.md"
+        project_file.write_text(
+            "---\nname: project-old\ndescription: Old project\n---\nOld\n",
+            encoding="utf-8",
+        )
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+        assert loader.get("commit").description == "User commit"
+
+        project_file.write_text(
+            "---\nname: commit\ndescription: Renamed project\n---\nNew\n",
+            encoding="utf-8",
+        )
+
+        assert loader.get("commit").description == "Renamed project"
+
+    def test_get_drops_deleted_skill_from_cache(self, tmp_path: Path) -> None:
+        skills_dir = tmp_path / ".mewcode" / "skills"
+        skills_dir.mkdir(parents=True)
+        skill_file = skills_dir / "temporary.md"
+        skill_file.write_text(
+            "---\nname: temporary\ndescription: Temporary\n---\nPrompt\n",
+            encoding="utf-8",
+        )
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+        skill_file.unlink()
+
+        assert loader.get("temporary") is None
+
+    def test_get_reindexes_skill_after_file_and_frontmatter_rename(
+        self, tmp_path: Path
+    ) -> None:
+        skills_dir = tmp_path / ".mewcode" / "skills"
+        skills_dir.mkdir(parents=True)
+        old_file = skills_dir / "old.md"
+        old_file.write_text(
+            "---\nname: old\ndescription: Old\n---\nPrompt\n",
+            encoding="utf-8",
+        )
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+        new_file = old_file.rename(skills_dir / "new.md")
+        new_file.write_text(
+            "---\nname: new\ndescription: New\n---\nPrompt\n",
+            encoding="utf-8",
+        )
+
+        assert loader.get("old") is None
+        assert loader.get("new") is not None
+
     def test_hot_reload(self, tmp_path: Path) -> None:
         skills_dir = tmp_path / ".mewcode" / "skills"
         skills_dir.mkdir(parents=True)
@@ -404,7 +517,9 @@ class TestDirectorySkill:
         registry = ToolRegistry()
         count = register_skill_tools(skill_dir, registry)
         assert count == 1
-        assert registry.get("my_tool") is not None
+        tool = registry.get("my_tool")
+        assert tool is not None
+        assert tool._impl is None
 
     def test_register_no_tool_json(self, tmp_path: Path) -> None:
         from mewcode.skills.directory import register_skill_tools
@@ -414,7 +529,7 @@ class TestDirectorySkill:
         assert count == 0
 
     @pytest.mark.asyncio
-    async def test_custom_tool_execution(self, tmp_path: Path) -> None:
+    async def test_custom_tool_execution_requires_sandbox(self, tmp_path: Path) -> None:
         from mewcode.skills.directory import register_skill_tools
 
         skill_dir = tmp_path / "skill"
@@ -447,7 +562,8 @@ class TestDirectorySkill:
 
         params = P(name="Alice")
         result = await tool.execute(params)
-        assert "Hello Alice!" in result.output
+        assert result.is_error is True
+        assert "sandbox" in result.output.lower()
 
 # ---------------------------------------------------------------------------
 # LoadSkill 工具

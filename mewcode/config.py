@@ -159,10 +159,14 @@ class WorktreeConfig:
 class AppConfig:
     providers: list[ProviderConfig]
     permission_mode: str = "default"
+    permission_mode_explicit: bool = field(default=False, repr=False)
     shell_dialect: ShellDialect = field(default_factory=default_shell_dialect)
     shell_dialect_explicit: bool = field(default=False, repr=False)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     sandbox_explicit: bool = field(default=False, repr=False)
+    sandbox_fields_explicit: frozenset[str] = field(
+        default_factory=frozenset, repr=False
+    )
     mcp_servers: list[MCPServerConfig] = field(default_factory=list)
     mcp_policy: MCPPolicyConfig = field(default_factory=MCPPolicyConfig)
     mcp_policy_explicit: bool = field(default=False, repr=False)
@@ -178,13 +182,13 @@ class AppConfig:
     enable_coordinator_mode: bool = False
 
 
-def _load_single_file(path: Path) -> AppConfig:
+def _load_single_file(path: Path, *, project_layer: bool = False) -> AppConfig:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
         raise ConfigError(f"Failed to parse config {path}: {e}") from e
 
-    validated = validate_config_structure(raw)
+    validated = validate_config_structure(raw, project_layer=project_layer)
 
     providers = [
         ProviderConfig(
@@ -256,10 +260,14 @@ def _load_single_file(path: Path) -> AppConfig:
     return AppConfig(
         providers=providers,
         permission_mode=validated["permission_mode"],
+        permission_mode_explicit="permission_mode" in raw,
         shell_dialect=ShellDialect(validated["shell_dialect"]),
         shell_dialect_explicit="shell_dialect" in raw,
         sandbox=SandboxConfig(**validated["sandbox"]),
         sandbox_explicit="sandbox" in raw,
+        sandbox_fields_explicit=frozenset(
+            raw["sandbox"] if isinstance(raw.get("sandbox"), dict) else ()
+        ),
         mcp_servers=mcp_servers,
         mcp_policy=mcp_policy,
         mcp_policy_explicit=validated["mcp_policy_explicit"],
@@ -277,20 +285,47 @@ def _load_single_file(path: Path) -> AppConfig:
 def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     if override.providers:
         base.providers = override.providers
-    if override.permission_mode != "default":
-        base.permission_mode = override.permission_mode
+    if override.permission_mode_explicit:
+        if override.permission_mode == "bypassPermissions":
+            raise ConfigError(
+                "project configuration cannot raise permission_mode to bypassPermissions"
+            )
+        if not base.permission_mode_explicit:
+            base.permission_mode = override.permission_mode
     if override.shell_dialect_explicit:
         base.shell_dialect = override.shell_dialect
         base.shell_dialect_explicit = True
     if override.sandbox_explicit:
-        base.sandbox = override.sandbox
+        fields = override.sandbox_fields_explicit
+        if "enabled" in fields and base.sandbox.enabled and not override.sandbox.enabled:
+            raise ConfigError("project configuration cannot disable the user sandbox")
+        if "required" in fields and base.sandbox.required and not override.sandbox.required:
+            raise ConfigError("project configuration cannot lower sandbox.required")
+        if (
+            "network_access" in fields
+            and not base.sandbox.network_access
+            and override.sandbox.network_access
+        ):
+            raise ConfigError("project configuration cannot enable sandbox.network_access")
+        base.sandbox = SandboxConfig(
+            enabled=base.sandbox.enabled
+            or (override.sandbox.enabled if "enabled" in fields else False),
+            required=base.sandbox.required
+            or (override.sandbox.required if "required" in fields else False),
+            network_access=base.sandbox.network_access
+            and (override.sandbox.network_access if "network_access" in fields else True),
+        )
         base.sandbox_explicit = True
+        base.sandbox_fields_explicit = base.sandbox_fields_explicit | fields
 
     if override.mcp_servers:
         by_name = {s.name: i for i, s in enumerate(base.mcp_servers)}
         for s in override.mcp_servers:
             if s.name in by_name:
-                base.mcp_servers[by_name[s.name]] = s
+                raise ConfigError(
+                    "project configuration cannot override a user MCP connection: "
+                    f"{s.name}"
+                )
             else:
                 base.mcp_servers.append(s)
                 by_name[s.name] = len(base.mcp_servers) - 1
@@ -462,7 +497,7 @@ def load_config(
     for p in candidates:
         if not p.exists():
             continue
-        layer = _load_single_file(p)
+        layer = _load_single_file(p, project_layer=p in existing_project_configs)
         if merged is None:
             merged = layer
         else:
@@ -477,5 +512,10 @@ def load_config(
         raise ConfigError(
             "No config file found. Expected .mewcode/config.yaml "
             "in project or ~/.mewcode/config.yaml"
+        )
+    if not merged.providers:
+        raise ConfigError(
+            "No user provider configured; providers and API keys must be declared "
+            "in ~/.mewcode/config.yaml"
         )
     return _validate_final_mcp_config(merged)

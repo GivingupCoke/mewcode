@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -291,7 +293,7 @@ class TestHelpHandler:
         await handle_help(ctx)
         assert "未知命令" in ui.messages[0]
 
-class TestPlanDoHandlers:
+class TestPlanHandlers:
 
     @pytest.mark.asyncio
     async def test_plan_switches_mode(self) -> None:
@@ -312,16 +314,6 @@ class TestPlanDoHandlers:
         await handle_plan(ctx)
         assert ui._plan_mode is True
         assert "设计登录模块" in ui.sent_messages
-
-    @pytest.mark.asyncio
-    async def test_do_switches_back(self) -> None:
-        from mewcode.commands.handlers.do import handle_do
-
-        ui = MockUI()
-        ctx = _make_context(args="", ui=ui)
-        await handle_do(ctx)
-        assert ui._plan_mode is False
-        assert "执行模式" in ui.messages[0]
 
 class TestSkillHandler:
     @pytest.mark.asyncio
@@ -464,7 +456,7 @@ class TestRegisterAllCommands:
         cmds = registry.list_commands()
         names = {c.name for c in cmds}
         expected = {
-            "help", "compact", "clear", "plan", "do",
+            "help", "compact", "clear", "plan",
             "session", "mcp", "memory", "permission",
             "rewind", "status", "skill",
         }
@@ -487,3 +479,41 @@ class TestRegisterAllCommands:
         assert registry.find("p").name == "plan"
         assert registry.find("s").name == "status"
         assert registry.find("?").name == "help"
+
+
+class TestSessionHandler:
+    @pytest.mark.asyncio
+    async def test_resume_old_session_injects_time_gap_warning(self) -> None:
+        from mewcode.commands.handlers.session import handle_session
+        from mewcode.conversation import Message
+
+        ui = MockUI()
+        old_session = MagicMock()
+        restored_session = MagicMock()
+        restored_session.meta.message_count = 2
+        session_manager = MagicMock()
+        session_manager.resume.return_value = SimpleNamespace(
+            session=restored_session,
+            messages=[Message(role="user", content="old question")],
+            last_active=datetime.now(timezone.utc) - timedelta(days=2),
+        )
+        set_conversation = MagicMock()
+        render_restored = AsyncMock()
+        ctx = _make_context(args="resume old-session", ui=ui)
+        ctx.session = old_session
+        ctx.session_manager = session_manager
+        ctx.agent = MagicMock()
+        ctx.config = {
+            "set_session": MagicMock(),
+            "set_conversation": set_conversation,
+            "render_restored": render_restored,
+        }
+
+        await handle_session(ctx)
+
+        restored_conversation = set_conversation.call_args.args[0]
+        assert any(
+            "代码可能有变更" in message.content
+            for message in restored_conversation.history
+        )
+        assert any("代码可能有变更" in message for message in ui.messages)

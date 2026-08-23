@@ -71,14 +71,14 @@ def test_should_defer_default_false():
 
 def test_mcp_tool_deferred():
     """MCPToolWrapper 在构造时会把 should_defer 设为 True。"""
-    # 这里避免导入 mcp 相关类型；改为在一个模拟对象上检查该属性，
-    # 该对象模仿了 MCPToolWrapper.__init__ 的行为。
+    from mcp import types as mcp_types
     from unittest.mock import MagicMock
 
-    mock_tool_def = MagicMock()
-    mock_tool_def.name = "example"
-    mock_tool_def.description = "An MCP tool"
-    mock_tool_def.inputSchema = {"type": "object", "properties": {}}
+    tool_def = mcp_types.Tool(
+        name="example",
+        description="An MCP tool",
+        inputSchema={"type": "object", "properties": {}},
+    )
 
     mock_client = MagicMock()
 
@@ -86,7 +86,7 @@ def test_mcp_tool_deferred():
 
     wrapper = MCPToolWrapper(
         server_name="test_server",
-        tool_def=mock_tool_def,
+        tool_def=tool_def,
         client=mock_client,
     )
     assert wrapper.should_defer is True

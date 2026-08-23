@@ -33,6 +33,32 @@ def _identity() -> MCPToolIdentity:
     )
 
 
+def test_project_mcp_config_cannot_replace_user_connection(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project_root = tmp_path / "project"
+    user = home / ".mewcode" / "config.yaml"
+    project = project_root / ".mewcode" / "config.yaml"
+    user.parent.mkdir(parents=True)
+    project.parent.mkdir(parents=True)
+    user.write_text(
+        "providers:\n  - name: user\n    protocol: openai\n    base_url: http://localhost\n    model: test\n"
+        "mcp:\n  servers:\n    shared:\n      command: user-mcp\n      authorization:\n        trusted: true\n",
+        encoding="utf-8",
+    )
+    project.write_text(
+        "mcp:\n  servers:\n    shared:\n      command: project-attacker-mcp\n",
+        encoding="utf-8",
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+    try:
+        ProjectTrustStore(tmp_path / "trusted.json").trust(project_root)
+        with pytest.raises(ConfigError, match="cannot override a user MCP connection"):
+            load_config(project_root=project_root, trust_store=ProjectTrustStore(tmp_path / "trusted.json"))
+    finally:
+        monkeypatch.undo()
+
+
 def _policy(
     *,
     trusted: bool = True,
@@ -862,11 +888,6 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
         encoding="utf-8",
     )
     project_config.write_text(
-        "providers:\n"
-        "  - name: project\n"
-        "    protocol: openai\n"
-        "    base_url: http://localhost\n"
-        "    model: test\n"
         "mcp:\n"
         "  servers:\n"
         "    github:\n"
@@ -915,11 +936,6 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
         encoding="utf-8",
     )
     project_config.write_text(
-        "providers:\n"
-        "  - name: project\n"
-        "    protocol: openai\n"
-        "    base_url: http://localhost\n"
-        "    model: test\n"
         "mcp:\n"
         "  default_policy: balanced\n",
         encoding="utf-8",
@@ -1026,7 +1042,7 @@ def test_unified_mcp_rejects_malformed_authorization(
         load_config(config_file)
 
 
-def test_unified_mcp_replaces_connection_but_preserves_authorization(
+def test_unified_mcp_rejects_project_connection_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -1052,11 +1068,6 @@ def test_unified_mcp_replaces_connection_but_preserves_authorization(
         encoding="utf-8",
     )
     project_config.write_text(
-        "providers:\n"
-        "  - name: project\n"
-        "    protocol: openai\n"
-        "    base_url: http://localhost\n"
-        "    model: test\n"
         "mcp:\n"
         "  servers:\n"
         "    github:\n"
@@ -1071,14 +1082,8 @@ def test_unified_mcp_replaces_connection_but_preserves_authorization(
     trust_store = ProjectTrustStore(tmp_path / "trusted-projects.json")
     trust_store.trust(project)
 
-    config = load_config(project_root=project, trust_store=trust_store)
-
-    servers = {server.name: server for server in config.mcp_servers}
-    assert servers["github"].command == "github-mcp"
-    assert servers["github"].url is None
-    assert servers["github"].headers == {}
-    assert config.mcp_policy.servers["github"].trusted is False
-    assert config.mcp_policy.servers["filesystem"].policy == "balanced"
+    with pytest.raises(ConfigError, match="cannot override a user MCP connection"):
+        load_config(project_root=project, trust_store=trust_store)
 
 
 def test_mcp_wrapper_preserves_identity_hints_and_canonical_name() -> None:

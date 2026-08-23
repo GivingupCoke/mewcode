@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import TYPE_CHECKING
 
@@ -63,6 +62,11 @@ def register_skill_commands(
                 if skill.mode == "fork":
                     ctx.ui.add_system_message(f"⏳ Running {name} skill...")
 
+                    task_supervisor = ctx.config.get("task_supervisor")
+                    if task_supervisor is None:
+                        ctx.ui.add_system_message("后台任务管理器未初始化")
+                        return
+
 
                     async def _run_fork() -> None:
                         try:
@@ -75,7 +79,14 @@ def register_skill_commands(
                                 f"Skill {name} failed: {e}"
                             )
 
-                    asyncio.create_task(_run_fork())
+                    from mewcode.runtime.background_tasks import TaskKind
+
+                    task_supervisor.start(
+                        _run_fork,
+                        kind=TaskKind.SUBAGENT,
+                        name=f"skill-fork:{name}",
+                        owner="skill",
+                    )
                 else:
                     exe.execute_inline(skill, ctx.args)
                     tools_info = ""

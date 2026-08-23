@@ -108,6 +108,30 @@ def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
     assert server.tools["delete_file"] == MCPToolOverride("deny")
 
 
+def test_load_config_defaults_to_dynamic_mcp_tool_discovery(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "providers:\n"
+        "  - name: test\n"
+        "    protocol: openai\n"
+        "    base_url: http://localhost\n"
+        "    model: test\n"
+        "mcp:\n"
+        "  servers:\n"
+        "    filesystem:\n"
+        "      command: filesystem-mcp\n"
+        "      authorization:\n"
+        "        policy: cautious\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_file)
+
+    server = config.mcp_policy.servers["filesystem"]
+    assert server.enabled_tools is None
+    assert server.disabled_tools == ()
+
+
 @pytest.mark.parametrize(
     ("legacy", "message"),
     [
@@ -175,8 +199,7 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
         encoding="utf-8",
     )
     project_config.write_text(
-        base
-        + "mcp:\n  servers:\n    filesystem:\n      authorization:\n"
+        "mcp:\n  servers:\n    filesystem:\n      authorization:\n"
         "        enabled_tools: [read_file]\n"
         "        disabled_tools: [move_file]\n"
         "        tools:\n          write_file: deny\n",
@@ -529,6 +552,39 @@ async def test_disabled_tools_can_filter_without_an_enabled_allowlist() -> None:
     assert registry.get("mcp__filesystem__delete_file") is None
     assert manager.server_status("filesystem").registered_tools == 2
     assert manager.server_status("filesystem").filtered_tools == 1
+
+
+@pytest.mark.asyncio
+async def test_omitted_tool_filters_register_all_discovered_tools() -> None:
+    config = MCPServerConfig(name="filesystem", command="filesystem-mcp")
+    policy = MCPToolPolicy(
+        MCPPolicyConfig(
+            servers={
+                "filesystem": MCPServerPolicyConfig(trusted=True),
+            }
+        )
+    )
+    client = MagicMock()
+    client.connect = AsyncMock()
+    client.list_tools = AsyncMock(
+        return_value=[
+            mcp_types.Tool(name="read_file", inputSchema={"type": "object"}),
+            mcp_types.Tool(name="new_tool", inputSchema={"type": "object"}),
+        ]
+    )
+    manager = MCPManager(policy)
+    manager.load_configs([config])
+    registry = ToolRegistry()
+
+    with patch.object(manager, "_new_client", return_value=client):
+        errors = await manager.register_all_tools(registry)
+
+    assert errors == []
+    assert registry.get("mcp__filesystem__read_file") is not None
+    assert registry.get("mcp__filesystem__new_tool") is not None
+    assert manager.server_status("filesystem").discovered_tools == 2
+    assert manager.server_status("filesystem").registered_tools == 2
+    assert manager.server_status("filesystem").filtered_tools == 0
 
 
 @pytest.mark.asyncio

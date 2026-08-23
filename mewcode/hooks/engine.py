@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 from mewcode.hooks.executors import execute_action
 from mewcode.hooks.models import ActionResult, Hook, HookContext, ToolRejectedError
 from mewcode.sandbox import ProcessExecutor, SandboxPolicy
+from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
 from mewcode.shell_analysis import ShellDialect
 
 log = logging.getLogger(__name__)
@@ -34,12 +36,14 @@ class HookEngine:
         sandbox_policy: SandboxPolicy | None = None,
         working_directory: str | Path = ".",
         shell_dialect: ShellDialect | str | None = None,
+        task_supervisor: BackgroundTaskSupervisor | None = None,
     ) -> None:
         self.hooks: list[Hook] = hooks or []
         self.process_executor = process_executor
         self.sandbox_policy = sandbox_policy
         self.working_directory = working_directory
         self.shell_dialect = shell_dialect
+        self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
         self._prompt_messages: list[str] = []
         self._notifications: list[HookNotification] = []
 
@@ -57,12 +61,25 @@ class HookEngine:
         return matched
 
 
-    async def run_hooks(self, event: str, ctx: HookContext) -> None:
+    async def run_hooks(
+        self,
+        event: str,
+        ctx: HookContext,
+        *,
+        force_sync: bool = False,
+    ) -> None:
         matched = self.find_matching_hooks(event, ctx)
         for hook in matched:
             hook.mark_executed()
-            if hook.async_exec:
-                asyncio.ensure_future(self._run_async(hook, ctx))
+            if hook.async_exec and not force_sync:
+                context_snapshot = copy.deepcopy(ctx)
+                self.task_supervisor.start(
+                    lambda h=hook, c=context_snapshot: self._run_async(h, c),
+                    kind=TaskKind.HOOK,
+                    name=f"hook:{event}:{hook.id}",
+                    owner=hook.id,
+                    key=f"hook:{event}:{hook.id}",
+                )
             else:
                 await self._run_single(hook, ctx)
 
@@ -169,3 +186,8 @@ class HookEngine:
     ) -> None:
         self.working_directory = working_directory
         self.sandbox_policy = sandbox_policy
+
+    def set_task_supervisor(
+        self, task_supervisor: BackgroundTaskSupervisor
+    ) -> None:
+        self.task_supervisor = task_supervisor

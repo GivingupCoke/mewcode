@@ -11,6 +11,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
+from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
+
 if TYPE_CHECKING:
     from mewcode.agent import Agent
 
@@ -42,10 +44,14 @@ class BackgroundTask:
 class TaskManager:
 
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        task_supervisor: BackgroundTaskSupervisor | None = None,
+    ) -> None:
         self._tasks: dict[str, BackgroundTask] = {}
         self._notify_queue: asyncio.Queue[str] = asyncio.Queue()
         self._async_tasks: dict[str, asyncio.Task[None]] = {}
+        self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
 
 
     def launch(
@@ -64,12 +70,18 @@ class TaskManager:
         )
         self._tasks[task_id] = bg
 
-        async_task = asyncio.create_task(
-            self._run_background(task_id, fork_conversation)
+        managed = self.task_supervisor.start(
+            lambda: self._run_background(task_id, fork_conversation),
+            kind=TaskKind.SUBAGENT,
+            name=f"subagent:{bg.name}",
+            owner=getattr(agent, "agent_id", ""),
+            task_id=task_id,
         )
+        async_task = managed.asyncio_task
+        assert async_task is not None
         self._async_tasks[task_id] = async_task
 
-        bg.cancel = async_task.cancel
+        bg.cancel = lambda: self.task_supervisor.cancel(task_id)
         return task_id
 
 
@@ -121,10 +133,12 @@ class TaskManager:
         except asyncio.CancelledError:
             bg.status = "cancelled"
             bg.result = "Task was cancelled"
+            raise
         except Exception as e:
             log.error("Background task %s failed: %s", task_id, e)
             bg.status = "failed"
             bg.result = f"Error: {e}"
+            raise
         finally:
             bg.end_time = time.monotonic()
             bg.progress.input_tokens = bg.agent.total_input_tokens
@@ -150,9 +164,17 @@ class TaskManager:
         )
         self._tasks[task_id] = bg
 
-        async_task = asyncio.create_task(self._continue_background(task_id))
+        managed = self.task_supervisor.start(
+            lambda: self._continue_background(task_id),
+            kind=TaskKind.SUBAGENT,
+            name=f"subagent:{bg.name}",
+            owner=getattr(agent, "agent_id", ""),
+            task_id=task_id,
+        )
+        async_task = managed.asyncio_task
+        assert async_task is not None
         self._async_tasks[task_id] = async_task
-        bg.cancel = async_task.cancel
+        bg.cancel = lambda: self.task_supervisor.cancel(task_id)
         return task_id
 
 
@@ -167,10 +189,12 @@ class TaskManager:
             bg.status = "completed"
         except asyncio.CancelledError:
             bg.status = "cancelled"
+            raise
         except Exception as e:
             log.error("Background task %s failed: %s", task_id, e)
             bg.status = "failed"
             bg.result = f"Error: {e}"
+            raise
         finally:
             bg.end_time = time.monotonic()
             bg.progress.input_tokens = bg.agent.total_input_tokens
@@ -188,11 +212,25 @@ class TaskManager:
         bg = self._tasks.get(task_id)
         if bg is None or bg.status != "running":
             return False
-        async_task = self._async_tasks.get(task_id)
-        if async_task and not async_task.done():
-            async_task.cancel()
-            return True
-        return False
+        return self.task_supervisor.cancel(task_id)
+
+    async def shutdown(self, *, timeout: float = 3.0) -> list[str]:
+        """Cancel and await all sub-agent tasks owned by this manager."""
+        active = list(self._async_tasks.items())
+        if not active:
+            return []
+        for task_id, _ in active:
+            self.task_supervisor.cancel(task_id)
+        done, pending = await asyncio.wait(
+            [task for _, task in active], timeout=max(timeout, 0.0)
+        )
+        for task in done:
+            try:
+                task.result()
+            except asyncio.CancelledError:
+                pass
+        pending_set = set(pending)
+        return [task_id for task_id, task in active if task in pending_set]
 
     def poll_completed(self) -> list[BackgroundTask]:
         completed: list[BackgroundTask] = []

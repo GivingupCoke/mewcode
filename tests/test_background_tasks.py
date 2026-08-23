@@ -1,0 +1,267 @@
+"""统一后台任务生命周期管理测试。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timezone
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from mewcode.agent import Agent
+from mewcode.agents.task_manager import TaskManager
+from mewcode.conversation import ConversationManager
+from mewcode.hooks import Action, Hook, HookContext, HookEngine
+from mewcode.runtime.background_tasks import (
+    BackgroundTaskSupervisor,
+    TaskKind,
+    TaskStatus,
+)
+from mewcode.tools import ToolRegistry
+
+
+class TestBackgroundTaskSupervisor:
+    @pytest.mark.asyncio
+    async def test_records_successful_task_lifecycle(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+
+        record = supervisor.start(
+            lambda: asyncio.sleep(0, result="done"),
+            kind=TaskKind.SYSTEM,
+            name="example",
+            owner="test",
+        )
+        await supervisor.wait(record.id)
+
+        assert record.status is TaskStatus.COMPLETED
+        assert record.result == "done"
+        assert record.started_at.tzinfo is timezone.utc
+        assert record.finished_at is not None
+        assert record.finished_at >= record.started_at
+        assert supervisor.active_count == 0
+
+    @pytest.mark.asyncio
+    async def test_records_exception_without_leaking_task_error(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+
+        async def fail() -> None:
+            raise RuntimeError("boom")
+
+        record = supervisor.start(
+            fail,
+            kind=TaskKind.HOOK,
+            name="broken-hook",
+        )
+        await supervisor.wait(record.id)
+
+        assert record.status is TaskStatus.FAILED
+        assert "boom" in record.error
+        assert supervisor.active_count == 0
+
+    @pytest.mark.asyncio
+    async def test_active_key_reuses_existing_task(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        release = asyncio.Event()
+        starts = 0
+
+        async def work() -> None:
+            nonlocal starts
+            starts += 1
+            await release.wait()
+
+        first = supervisor.start(
+            work,
+            kind=TaskKind.MEMORY,
+            name="memory-extraction",
+            key="memory:main",
+        )
+        second = supervisor.start(
+            work,
+            kind=TaskKind.MEMORY,
+            name="memory-extraction",
+            key="memory:main",
+        )
+        await asyncio.sleep(0)
+
+        assert second is first
+        assert starts == 1
+
+        release.set()
+        await supervisor.wait(first.id)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_cancels_and_waits_for_running_tasks(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        started = asyncio.Event()
+        cleaned_up = asyncio.Event()
+
+        async def work() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned_up.set()
+
+        record = supervisor.start(
+            work,
+            kind=TaskKind.SUBAGENT,
+            name="long-agent",
+        )
+        await started.wait()
+
+        pending = await supervisor.shutdown(timeout=1.0)
+
+        assert pending == []
+        assert cleaned_up.is_set()
+        assert record.status is TaskStatus.CANCELLED
+        assert record.finished_at is not None
+        assert supervisor.active_count == 0
+
+        # 关闭操作必须可以安全重复调用。
+        assert await supervisor.shutdown(timeout=1.0) == []
+
+        with pytest.raises(RuntimeError, match="shutting down"):
+            supervisor.start(
+                lambda: asyncio.sleep(0),
+                kind=TaskKind.SYSTEM,
+                name="too-late",
+            )
+
+    @pytest.mark.asyncio
+    async def test_completed_history_is_bounded(self) -> None:
+        supervisor = BackgroundTaskSupervisor(max_history=2)
+
+        for index in range(3):
+            record = supervisor.start(
+                lambda i=index: asyncio.sleep(0, result=i),
+                kind=TaskKind.HOOK,
+                name=f"hook-{index}",
+            )
+            await supervisor.wait(record.id)
+
+        records = supervisor.list_tasks()
+        assert [record.name for record in records] == ["hook-1", "hook-2"]
+
+
+class TestBackgroundTaskIntegration:
+    @pytest.mark.asyncio
+    async def test_app_shares_supervisor_and_stops_background_tasks(self) -> None:
+        from mewcode.app import MewCodeApp
+
+        hook_engine = HookEngine([])
+        app = MewCodeApp(providers=[], hook_engine=hook_engine)
+        assert app.task_manager.task_supervisor is app.task_supervisor
+        assert hook_engine.task_supervisor is app.task_supervisor
+
+        started = asyncio.Event()
+
+        async def work() -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        record = app.task_supervisor.start(
+            work,
+            kind=TaskKind.SYSTEM,
+            name="notification-poll",
+        )
+        await started.wait()
+
+        await app._shutdown_background_tasks(timeout=1.0)
+
+        assert record.status is TaskStatus.CANCELLED
+        assert app.task_supervisor.active_count == 0
+
+    @pytest.mark.asyncio
+    async def test_async_hook_is_registered_and_cancelled(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        started = asyncio.Event()
+
+        async def slow_action(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        hook = Hook(
+            id="slow",
+            event="post_tool_use",
+            action=Action(type="command", command="slow"),
+            async_exec=True,
+        )
+        engine = HookEngine([hook], task_supervisor=supervisor)
+        engine._execute_action = AsyncMock(side_effect=slow_action)
+
+        await engine.run_hooks(
+            "post_tool_use", HookContext(event_name="post_tool_use")
+        )
+        await started.wait()
+
+        records = supervisor.list_tasks(kind=TaskKind.HOOK)
+        assert len(records) == 1
+        assert records[0].name == "hook:post_tool_use:slow"
+
+        await supervisor.shutdown(timeout=1.0)
+        assert records[0].status is TaskStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    async def test_task_manager_shutdown_cancels_subagents(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        started = asyncio.Event()
+        agent = MagicMock()
+        agent.total_input_tokens = 0
+        agent.total_output_tokens = 0
+        agent.team_name = ""
+        agent._team_manager = None
+
+        async def run_forever(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        agent.run_to_completion = run_forever
+        manager = TaskManager(task_supervisor=supervisor)
+        task_id = manager.launch(agent, "long task", name="worker")
+        await started.wait()
+
+        await manager.shutdown(timeout=1.0)
+
+        assert manager.get(task_id).status == "cancelled"
+        assert supervisor.get(task_id).status is TaskStatus.CANCELLED
+        assert supervisor.active_count == 0
+
+    @pytest.mark.asyncio
+    async def test_agent_memory_extraction_uses_snapshot_and_unique_task(
+        self, tmp_path
+    ) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        release = asyncio.Event()
+        seen: list[ConversationManager] = []
+        memory_manager = MagicMock()
+        agent = Agent(
+            client=MagicMock(),
+            registry=ToolRegistry(),
+            protocol="openai",
+            work_dir=str(tmp_path),
+            memory_manager=memory_manager,
+            task_supervisor=supervisor,
+        )
+
+        async def extract(snapshot: ConversationManager) -> None:
+            seen.append(snapshot)
+            await release.wait()
+
+        agent._extract_memories = extract
+        conversation = ConversationManager()
+        conversation.add_user_message("first")
+
+        first = agent.schedule_memory_extraction(conversation)
+        second = agent.schedule_memory_extraction(conversation)
+        await asyncio.sleep(0)
+
+        assert first is second
+        assert len(seen) == 1
+        assert seen[0] is not conversation
+        assert seen[0].history[0].content == "first"
+
+        conversation.history[0].content = "changed later"
+        assert seen[0].history[0].content == "first"
+
+        release.set()
+        await supervisor.wait(first.id)

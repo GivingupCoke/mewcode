@@ -19,7 +19,6 @@ class Action:
     method: str = "POST"
     body: str = ""
     headers: dict[str, str] = field(default_factory=dict)
-    prompt: str = ""
     timeout: int = 30
 
 

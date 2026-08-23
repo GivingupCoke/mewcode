@@ -232,7 +232,7 @@ def _validate_mcp_service_policy(value: object, field: str) -> str:
     return value
 
 
-def validate_mcp_policy(raw_policy: object) -> dict:
+def validate_mcp_policy(raw_policy: object, *, project_layer: bool = False) -> dict:
     if raw_policy is None:
         return {
             "default_policy": "cautious",
@@ -276,6 +276,11 @@ def validate_mcp_policy(raw_policy: object) -> dict:
         trusted = raw_server.get("trusted")
         if trusted is not None and not isinstance(trusted, bool):
             raise ConfigError(f"MCP policy server '{server_name}'.trusted must be boolean")
+        if project_layer and trusted is True:
+            raise ConfigError(
+                f"Project configuration cannot set MCP server '{server_name}'.trusted=true; "
+                "MCP trust must be granted by the user layer or an interactive approval"
+            )
         server_policy = _validate_mcp_service_policy(
             raw_server.get("policy", default_policy),
             f"mcp.servers.{server_name}.authorization.policy",
@@ -341,7 +346,7 @@ def validate_mcp_policy(raw_policy: object) -> dict:
     }
 
 
-def validate_unified_mcp(raw_mcp: object) -> dict:
+def validate_unified_mcp(raw_mcp: object, *, project_layer: bool = False) -> dict:
     """Split the unified user-facing MCP block into runtime connection and policy data."""
     if not isinstance(raw_mcp, dict):
         raise ConfigError("'mcp' must be a mapping")
@@ -401,7 +406,7 @@ def validate_unified_mcp(raw_mcp: object) -> dict:
     raw_policy: dict[str, object] = {"servers": policy_servers}
     if "default_policy" in raw_mcp:
         raw_policy["default_policy"] = raw_mcp["default_policy"]
-    policy = validate_mcp_policy(raw_policy)
+    policy = validate_mcp_policy(raw_policy, project_layer=project_layer)
     return {
         "servers": connections,
         "policy": policy,
@@ -469,14 +474,28 @@ def validate_teammate_mode(mode: object) -> str:
     return mode
 
 
-def validate_config_structure(raw: object) -> dict:
+def validate_config_structure(raw: object, *, project_layer: bool = False) -> dict:
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
     返回的字典包含 providers、permission_mode、shell_dialect、MCP 连接与
     授权配置、hooks、worktree 和 Agent/团队功能开关。
     """
-    if not isinstance(raw, dict) or "providers" not in raw:
+    if not isinstance(raw, dict):
+        raise ConfigError("Config must be a mapping")
+    if project_layer and "providers" in raw:
+        raise ConfigError(
+            "project configuration cannot declare 'providers'; configure providers "
+            "and API keys only in ~/.mewcode/config.yaml"
+        )
+    if not project_layer and "providers" not in raw:
         raise ConfigError("Config must contain a 'providers' list")
+    if project_layer:
+        private_fields = {"api_key", "base_url", "model", "protocol"} & set(raw)
+        if private_fields:
+            name = sorted(private_fields)[0]
+            raise ConfigError(
+                f"project configuration cannot declare private provider field '{name}'"
+            )
 
     removed_mcp_sections = {"mcp_servers", "mcp_policy"} & set(raw)
     if removed_mcp_sections:
@@ -487,7 +506,7 @@ def validate_config_structure(raw: object) -> dict:
         )
 
     if "mcp" in raw:
-        unified_mcp = validate_unified_mcp(raw["mcp"])
+        unified_mcp = validate_unified_mcp(raw["mcp"], project_layer=project_layer)
         mcp_servers = unified_mcp["servers"]
         mcp_policy = unified_mcp["policy"]
         mcp_policy_explicit = unified_mcp["policy_explicit"]
@@ -499,7 +518,7 @@ def validate_config_structure(raw: object) -> dict:
         mcp_declared_servers = []
 
     return {
-        "providers": validate_providers(raw["providers"]),
+        "providers": validate_providers(raw["providers"]) if "providers" in raw else [],
         "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
         "sandbox": validate_sandbox(raw.get("sandbox")),
         "shell_dialect": validate_shell_dialect(

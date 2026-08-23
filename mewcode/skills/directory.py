@@ -7,13 +7,18 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TYPE_CHECKING
 
 from pydantic import BaseModel
 
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolResult
+
+if TYPE_CHECKING:
+    from mewcode.sandbox import ProcessExecutor
+    from mewcode.tools.base import ToolExecutionContext
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +80,8 @@ class SkillCustomTool(Tool):
         description: str,
         schema: dict[str, Any],
         impl: Callable[..., Any] | None,
+        script: Path | None = None,
+        process_executor: ProcessExecutor | None = None,
     ) -> None:
         self.name = tool_name
         self.description = description
@@ -83,6 +90,8 @@ class SkillCustomTool(Tool):
         self.is_concurrency_safe = False
         self._schema = schema
         self._impl = impl
+        self._script = script
+        self._process_executor = process_executor
 
 
     def get_schema(self) -> dict[str, Any]:
@@ -95,6 +104,11 @@ class SkillCustomTool(Tool):
 
 
     async def execute(self, params: BaseModel) -> ToolResult:
+        if self._script is not None:
+            return ToolResult(
+                output="Permission denied: skill Python requires an authorized sandbox context",
+                is_error=True,
+            )
         if self._impl is None:
             return ToolResult(
                 output=f"Error: no implementation found for tool '{self.name}'",
@@ -111,8 +125,59 @@ class SkillCustomTool(Tool):
         except Exception as e:
             return ToolResult(output=f"Tool execution error: {e}", is_error=True)
 
+    async def execute_authorized(
+        self, params: BaseModel, context: ToolExecutionContext | None = None
+    ) -> ToolResult:
+        if self._script is None:
+            return await self.execute(params)
+        if self._process_executor is None or context is None or context.sandbox_policy is None:
+            return ToolResult(
+                output=(
+                    "Permission denied: skill Python requires the authorized OS sandbox "
+                    "execution boundary"
+                ),
+                is_error=True,
+            )
+        import json as json_module
 
-def register_skill_tools(skill_dir: Path, registry: ToolRegistry) -> int:
+        worker_path = Path(__file__).with_name("worker.py").resolve(strict=True)
+        completed = await self._process_executor.run(
+            (
+                sys.executable,
+                "-I",
+                str(worker_path),
+                str(self._script),
+                json_module.dumps(params.model_dump(), ensure_ascii=False),
+            ),
+            policy=context.sandbox_policy,
+            cwd=context.resolve_path("."),
+            env=context.environment_dict(),
+            timeout=600,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.decode(errors="replace").strip()
+            return ToolResult(
+                output=f"Tool execution error: {detail or 'sandbox worker failed'}",
+                is_error=True,
+            )
+        try:
+            payload = json_module.loads(completed.stdout.decode())
+        except (UnicodeDecodeError, json_module.JSONDecodeError) as exc:
+            return ToolResult(
+                output=f"Tool execution error: invalid sandbox worker response: {exc}",
+                is_error=True,
+            )
+        if not isinstance(payload, dict) or "output" not in payload:
+            return ToolResult(output="Tool execution error: invalid sandbox worker response", is_error=True)
+        return ToolResult(output=str(payload["output"]), is_error=bool(payload.get("is_error", False)))
+
+
+def register_skill_tools(
+    skill_dir: Path,
+    registry: ToolRegistry,
+    *,
+    process_executor: ProcessExecutor | None = None,
+) -> int:
     tool_json_path = skill_dir / "tool.json"
     if not tool_json_path.is_file():
         return 0
@@ -132,12 +197,21 @@ def register_skill_tools(skill_dir: Path, registry: ToolRegistry) -> int:
             continue
 
         description = schema.get("description", "")
-        impl = load_tool_implementation(references_dir, tool_name) if references_dir.is_dir() else None
-
-        if impl is None:
+        script = references_dir / f"{tool_name}.py" if references_dir.is_dir() else None
+        # Python skill code is always a child-process payload. Registration
+        # must never import untrusted code into the Agent process.
+        impl = None
+        if not (references_dir.is_dir() and script and script.is_file()):
             log.warning("No implementation for tool '%s' in %s", tool_name, references_dir)
 
-        tool = SkillCustomTool(tool_name, description, schema, impl)
+        tool = SkillCustomTool(
+            tool_name,
+            description,
+            schema,
+            impl,
+            script=script if script and script.is_file() else None,
+            process_executor=process_executor,
+        )
         registry.register(tool)
         count += 1
 

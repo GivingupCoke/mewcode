@@ -91,6 +91,7 @@ class LoadSkillTools(Tool):
         *,
         project_root: str | Path | None = None,
         trust_store: Any = None,
+        process_executor: Any = None,
     ) -> None:
         self._loader: SkillLoader | None = None
         self._agent: Agent | None = None
@@ -98,6 +99,7 @@ class LoadSkillTools(Tool):
             Path(project_root).expanduser().resolve() if project_root is not None else None
         )
         self._trust_store = trust_store
+        self._process_executor = process_executor
 
     def set_loader(self, loader: SkillLoader) -> None:
         self._loader = loader
@@ -122,6 +124,7 @@ class LoadSkillTools(Tool):
                 is_error=True,
             )
 
+        is_project_skill = False
         if self._project_root is not None:
             project_skills = (self._project_root / ".mewcode" / "skills").resolve()
             source = skill.source_path.resolve()
@@ -130,21 +133,24 @@ class LoadSkillTools(Tool):
             except ValueError:
                 pass
             else:
-                from mewcode.project_trust import ProjectTrustStore
-
-                store = self._trust_store or ProjectTrustStore()
-                if not store.is_trusted(self._project_root):
-                    return ToolResult(
-                        output=(
-                            "Permission denied: project skill code is not trusted. "
-                            "Review the project and run mewcode --trust-project."
-                        ),
-                        is_error=True,
-                    )
+                is_project_skill = True
 
         from mewcode.skills.directory import register_skill_tools
 
-        count = register_skill_tools(skill.source_path.parent, self._agent.registry)
+        if is_project_skill and self._process_executor is None:
+            return ToolResult(
+                output=(
+                    "Permission denied: project skill Python cannot be loaded because "
+                    "the authorized OS sandbox execution boundary is unavailable"
+                ),
+                is_error=True,
+            )
+
+        count = register_skill_tools(
+            skill.source_path.parent,
+            self._agent.registry,
+            process_executor=self._process_executor,
+        )
         return ToolResult(
             output=f"{count} specialized tool(s) registered for skill '{skill.name}'."
         )

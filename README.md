@@ -47,7 +47,7 @@ pip install -e .
 
 ### 1. 配置模型服务
 
-在项目根目录创建 `.mewcode/config.yaml`（该目录会被 Git 忽略），或在用户目录创建 `~/.mewcode/config.yaml`。
+在用户目录创建 `~/.mewcode/config.yaml`。模型服务、模型名称和 API 密钥只允许放在这个用户配置中，不要放进项目的 `.mewcode/config.yaml`。
 
 下面是 OpenAI 的最小示例：
 
@@ -111,15 +111,30 @@ uv run mewcode --mode acceptEdits
 
 ## 配置说明
 
-MewCode 会按以下顺序加载并合并配置，后面的文件可覆盖前面的设置：
+MewCode 会按以下顺序加载并合并配置：
 
 1. `~/.mewcode/config.yaml`
 2. `<项目>/.mewcode/config.yaml`
 3. `<项目>/.mewcode/config.local.yaml`
 
+用户配置负责 `providers` 和个人密钥；项目配置只用于权限模式、沙箱、MCP、Hook、Worktree 等项目运行设置。项目配置不能覆盖模型服务，也不能把权限提升到 `bypassPermissions`，不能降低用户配置中的沙箱限制。
+
+如果项目包含 `.mewcode/config*.yaml`、`.mewcode/permissions*.yaml` 或
+`.mewcode/rules/*.rules`，首次使用前需要先查看这些文件并明确授权：
+
+```bash
+mewcode --trust-project
+```
+
+信任记录保存在用户目录中，不应提交到项目仓库。该决定表示“信任这个项目”，因此项目
+配置、权限规则和 Hook 后续变化会直接加载，不会反复要求确认。Markdown Skill、Agent
+指令、Python Skill 和 `tool.json` 不触发项目确认；Python Skill 只在显式调用时通过普通
+工具权限和 OS 沙箱执行。MCP 服务使用独立的连接指纹信任，连接目标变化后仍会重新询问。
+
 常用配置项如下：
 
 ```yaml
+# providers 这一段只能写在 ~/.mewcode/config.yaml
 providers:
   - name: openai
     protocol: openai             # anthropic | openai | openai-compat
@@ -174,7 +189,8 @@ Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失�
 完整 AST 证明只读的命令可运行，其余 Shell 命令直接拒绝。`dontAsk` 保持项目
 沙箱、敏感资源和动态资源边界，只是不弹窗；`bypassPermissions` 是显式高信任
 模式，可访问项目外路径、明确引用的敏感资源并绕过普通权限规则，但灾难命令
-检测、工具启用检查、参数校验和 Hooks 仍不可绕过。
+检测、工具启用检查、参数校验和 Hooks 仍不可绕过。用户可以通过启动参数、运行中命令
+或界面操作主动进入该模式；项目配置、Skill、Agent 和 Hook 不能替用户开启它。
 
 `bash`、`sh`、`dash`、`ksh`、`zsh` 的 `-c` 参数会使用 Bash AST 有限递归
 分析。例如 `COMMAND="cat ../outside.txt"; bash -c "$COMMAND"` 会把内层
@@ -187,7 +203,9 @@ Windows 默认使用 `powershell`，其他系统默认使用 `bash`。解析失�
 
 权限层中的 `PathAccessPolicy` 负责判断操作是否应当授权；它不是操作系统沙箱。
 MewCode 启动时会另外建立 `SandboxManager`，冻结 workspace、会话专用临时目录和
-网络策略。授权后的 Bash 与 command Hook 都通过同一个 `SandboxExecutor` 启动；
+网络策略。授权后的 Bash、command Hook 和 HTTP Hook worker 都通过同一个
+`SandboxExecutor` 启动；HTTP Hook 在网络被禁用时直接失败。缺少执行器或冻结策略时，
+Hook 不会回退到宿主进程执行。
 `plan` 映射为 `read-only`，普通模式映射为 `workspace-write`，只有显式
 `bypassPermissions` 使用 `full-access`。
 
@@ -201,7 +219,7 @@ MewCode 启动时会另外建立 `SandboxManager`，冻结 workspace、会话专
   Object 与 Seatbelt 后端尚未实现。`required: true` 会拒绝启动；
   `required: false` 会输出明确警告并继续使用既有权限层，不能视为 OS 强制隔离。
 
-Bash、command Hook 和 stdio MCP 已接入当前 OS 沙箱后端；stdio MCP 会在权限模式
+Bash、command Hook、HTTP Hook worker 和 stdio MCP 已接入当前 OS 沙箱后端；stdio MCP 会在权限模式
 或 Worktree 边界变化时关闭旧会话，并按新策略重连。`ReadFile`、`WriteFile`、
 `EditFile`、`Glob` 和 `Grep` 通过一个长期运行的 JSON-RPC File Worker 执行；
 Worker 内持有文件内容缓存、读后再改状态和文件历史，Agent 主进程不再为恢复快照
@@ -210,8 +228,8 @@ Worker 内持有文件内容缓存、读后再改状态和文件历史，Agent �
 未知。RPC 帧默认限制为 8 MiB，`ReadFile` 应通过 `offset`/`limit` 分段读取大文件。
 Worker 只继承最小环境，不会继承模型 API key 等 Agent 环境变量。
 
-Worktree/团队管理等其他宿主内部子进程仍属于后续迁移范围；HTTP MCP 和 HTTP Hook
-不属于本地进程沙箱。
+Worktree/团队管理等其他宿主内部子进程仍属于后续迁移范围。HTTP MCP 是远程服务连接，
+不属于本地进程沙箱；HTTP Hook 的请求则由受限 worker 发出，并继续受网络开关约束。
 
 除模式外，还可通过下列规则文件精细控制工具调用：
 
@@ -294,10 +312,9 @@ mcp:
       authorization:
         # trusted 省略：首次连接前询问，并记住该连接指纹
         policy: balanced
-        enabled_tools: [read_file, list_directory, write_file]
+        # 省略 enabled_tools：服务返回的工具会自动发现并注册
         disabled_tools: [delete_file]
         tools:
-          read_file: auto
           write_file: prompt
           move_file: deny
 
@@ -316,7 +333,7 @@ mcp:
 
 `env` 与 `headers` 的值支持 `${变量名}` 环境变量替换。MCP 服务连接后，其工具会注册给 Agent；可用 `/mcp` 检查连接状态。工具的注册名为 `mcp__<server>__<tool>`，但授权使用独立的 server/tool 身份，不依赖字符串拆分。
 
-`enabled_tools` 和 `disabled_tools` 都使用 MCP 服务返回的原始工具名。省略 `enabled_tools` 表示允许全部工具进入目录，空列表表示不注册任何工具；`disabled_tools` 默认为空，并在白名单之后排除工具，因此同名冲突时禁用优先。二者只是可选的暴露面收缩机制，MewCode 不会自动替用户生成名单。
+`enabled_tools` 和 `disabled_tools` 都使用 MCP 服务返回的原始工具名。省略 `enabled_tools` 表示允许服务动态发现的工具进入目录，空列表表示不注册任何工具；`disabled_tools` 默认为空，并在白名单之后排除工具，因此同名冲突时禁用优先。二者只是可选的暴露面收缩机制，MewCode 不会把服务返回的完整工具列表写回配置文件。
 
 多层配置会分别合并连接和 `authorization`：高层只写 `authorization` 时会保留低层连接，工具覆盖按工具名合并，两个工具列表分别由高层整体替换；高层重新声明 `command` 或 `url` 时，连接配置按服务器整体替换。最终每个 `mcp.servers` 条目必须获得有效连接。旧版分离式 MCP 配置、服务默认审批字段和用户填写的副作用分类已经停止支持，启动时会返回迁移提示。
 
@@ -366,9 +383,15 @@ MewCode 会按顺序读取以下指令文件并拼接到 Agent 上下文中：
 
 会话记录、项目级记忆和文件检查点均存放在项目 `.mewcode/` 目录下。用户级记忆存放在 `~/.mewcode/memories.md`。这些文件通常包含本地状态或个人偏好，不应直接提交到仓库。
 
+### 后台任务生命周期
+
+自动记忆、异步 Hook、后台子 Agent、进程内团队 Agent，以及应用的通知轮询和定时清理任务，都由统一的后台任务管理器登记。管理器记录任务类型、名称、所有者、开始时间、结束时间、状态和异常；同一个自动记忆或异步 Hook 正在运行时不会再启动重复副本。为避免长时间运行后记录无限增长，只保留最近 1000 条任务历史，正在运行的任务不会被清理。
+
+退出程序时会先停止并等待子 Agent，再取消其余后台任务；随后在明确超时内执行最后一次自动记忆和 `shutdown` Hook，最后关闭 MCP、文件 Worker、会话和沙箱。超时或失败会写入日志，不再静默忽略。
+
 ### Hook
 
-在 `hooks` 中配置生命周期自动化。支持的事件包括 `startup`、`shutdown`、`session_start`、`session_end`、`turn_start`、`turn_end`、`pre_tool_use`、`post_tool_use` 等；动作支持 `command`、`prompt`、`http` 和 `agent`。
+在 `hooks` 中配置生命周期自动化。支持的事件包括 `startup`、`shutdown`、`session_start`、`session_end`、`turn_start`、`turn_end`、`pre_tool_use`、`post_tool_use` 等；动作支持 `command`、`prompt` 和 `http`。`agent` 动作尚未实现，因此配置时会直接报错，不会假装执行成功。
 
 以下示例会在启动时执行一条命令：
 
@@ -383,6 +406,8 @@ hooks:
 ```
 
 请审慎配置会执行命令或访问网络的 Hook，特别是 `pre_tool_use` 中可拒绝工具调用的规则。
+command 和 HTTP Hook 缺少沙箱边界时会失败关闭；HTTP Hook 仅在
+`sandbox.network_access: true` 时允许发出请求。
 
 ## 开发与测试
 

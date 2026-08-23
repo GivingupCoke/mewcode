@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import sys
+import tempfile
 from pathlib import Path
 from typing import Mapping
-from urllib.request import Request, urlopen
-from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import urlopen  # compatibility probe; never called in this process
 
 from mewcode.hooks.models import Action, ActionResult, HookContext
 from mewcode.sandbox import (
     ProcessExecutor,
-    SandboxExecutor,
     SandboxPolicy,
 )
 from mewcode.shell_analysis import (
@@ -40,8 +43,18 @@ async def execute_command(
     command = ctx.expand(action.command)
     dialect = ShellDialect(shell_dialect or default_shell_dialect())
     cwd = Path(working_directory).expanduser().resolve(strict=False)
-    policy = sandbox_policy or SandboxPolicy.unrestricted(cwd)
-    executor = process_executor or SandboxExecutor()
+    if process_executor is None:
+        return ActionResult(
+            output="Command execution boundary unavailable: ProcessExecutor is required",
+            success=False,
+        )
+    if sandbox_policy is None:
+        return ActionResult(
+            output="Command execution boundary unavailable: SandboxPolicy is required",
+            success=False,
+        )
+    policy = sandbox_policy
+    executor = process_executor
     child_environment = dict(environment or shell_environment(dialect))
     if policy.mode.value != "full-access":
         session_tmp = str(policy.session_tmp)
@@ -74,51 +87,103 @@ async def execute_prompt(action: Action, ctx: HookContext) -> ActionResult:
     return ActionResult(output=message, success=True)
 
 
-async def execute_http(action: Action, ctx: HookContext) -> ActionResult:
+async def execute_http(
+    action: Action,
+    ctx: HookContext,
+    *,
+    process_executor: ProcessExecutor | None = None,
+    sandbox_policy: SandboxPolicy | None = None,
+    working_directory: str | Path = ".",
+) -> ActionResult:
+    if process_executor is None or sandbox_policy is None:
+        return ActionResult(
+            output="HTTP execution boundary unavailable: ProcessExecutor and SandboxPolicy are required",
+            success=False,
+        )
+    if not sandbox_policy.network_access:
+        return ActionResult(output="HTTP Hook network access is disabled", success=False)
+
     url = ctx.expand(action.url)
     body = ctx.expand(action.body) if action.body else None
-    method = action.method or "POST"
+    method = (action.method or "POST").upper()
+    if urlsplit(url).scheme.lower() not in {"http", "https"}:
+        return ActionResult(output="HTTP Hook only supports http/https URLs", success=False)
+    if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+        return ActionResult(output=f"HTTP Hook method is not allowed: {method}", success=False)
+    if not 1 <= action.timeout <= 120:
+        return ActionResult(output="HTTP Hook timeout must be between 1 and 120 seconds", success=False)
 
     headers = dict(action.headers)
     for k, v in headers.items():
         headers[k] = ctx.expand(v)
-    if body and "Content-Type" not in headers:
+    if body and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
 
-
-    def _do_request() -> ActionResult:
+    payload = {
+        "url": url,
+        "method": method,
+        "body": body,
+        "headers": headers,
+        "timeout": action.timeout,
+        "response_limit": 64 * 1024,
+    }
+    session_tmp = Path(sandbox_policy.session_tmp).expanduser().resolve(strict=False)
+    try:
+        session_tmp.mkdir(parents=True, exist_ok=True)
+        fd, payload_name = tempfile.mkstemp(
+            prefix="http-hook-", suffix=".json", dir=session_tmp
+        )
         try:
-            data = body.encode() if body else None
-            req = Request(url, data=data, headers=headers, method=method)
-            with urlopen(req, timeout=30) as resp:
-                resp_body = resp.read().decode(errors="replace")[:500]
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            environment = {
+                key: value for key, value in os.environ.items() if key == "PATH"
+            }
+            temp_path = str(session_tmp)
+            environment.update(
+                {"TMPDIR": temp_path, "TMP": temp_path, "TEMP": temp_path}
+            )
+            worker_path = Path(__file__).with_name("http_worker.py").resolve(strict=True)
+            completed = await process_executor.run(
+                [sys.executable, "-I", str(worker_path), payload_name],
+                policy=sandbox_policy,
+                cwd=Path(working_directory).expanduser().resolve(strict=False),
+                env=environment,
+                timeout=action.timeout,
+            )
+            if completed.returncode != 0:
+                detail = completed.stderr.decode(errors="replace").strip()
                 return ActionResult(
-                    output=f"HTTP {resp.status}: {resp_body}",
-                    success=200 <= resp.status < 300,
+                    output=f"HTTP worker failed: {detail or completed.returncode}",
+                    success=False,
                 )
-        except URLError as e:
-            return ActionResult(output=f"HTTP error: {e}", success=False)
-        except Exception as e:
-            return ActionResult(output=f"HTTP error: {e}", success=False)
-
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _do_request)
-
-
-async def execute_agent(action: Action, ctx: HookContext) -> ActionResult:
-    prompt = ctx.expand(action.prompt)
-    log.info("Agent executor stub called with prompt: %s", prompt[:100])
-    return ActionResult(
-        output="agent executor not yet implemented",
-        success=True,
-    )
+            result = json.loads(completed.stdout.decode("utf-8"))
+            if not isinstance(result, dict):
+                raise ValueError("worker response is not an object")
+            return ActionResult(
+                output=str(result.get("output", "")),
+                success=result.get("success") is True,
+            )
+        finally:
+            try:
+                os.unlink(payload_name)
+            except FileNotFoundError:
+                pass
+    except asyncio.TimeoutError:
+        return ActionResult(
+            output=f"HTTP Hook timed out after {action.timeout}s", success=False
+        )
+    except Exception as e:
+        return ActionResult(output=f"HTTP worker error: {e}", success=False)
 
 
 _EXECUTOR_MAP = {
     "command": execute_command,
     "prompt": execute_prompt,
     "http": execute_http,
-    "agent": execute_agent,
 }
 
 
@@ -145,5 +210,13 @@ async def execute_action(
             sandbox_policy=sandbox_policy,
             working_directory=working_directory,
             shell_dialect=shell_dialect,
+        )
+    if action.type == "http":
+        return await execute_http(
+            action,
+            ctx,
+            process_executor=process_executor,
+            sandbox_policy=sandbox_policy,
+            working_directory=working_directory,
         )
     return await executor(action, ctx)

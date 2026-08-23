@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from mewcode.config import ConfigError, UntrustedProjectError, load_config
-from mewcode.project_trust import ProjectTrustStore
+from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
 from mewcode.hooks import HookConfigError, HookEngine, load_hooks
 from mewcode.permissions import PermissionMode
 from mewcode.sandbox import SandboxManager, SandboxUnavailableError
@@ -50,9 +50,12 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        trust_store = ProjectTrustStore()
         if args.trust_project:
-            ProjectTrustStore().trust(Path.cwd())
-        config = load_config()
+            trust_store.trust(Path.cwd())
+        else:
+            ensure_project_trusted(Path.cwd(), store=trust_store)
+        config = load_config(trust_store=trust_store)
     except (ConfigError, UntrustedProjectError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -144,6 +147,7 @@ async def _run_prompt(
     sandbox_manager,
     prompt: str,
     file_worker,
+    task_supervisor,
 ) -> None:
     from mewcode.agent import Agent
     from mewcode.client import create_client, resolve_context_window
@@ -209,6 +213,7 @@ async def _run_prompt(
         context_window=provider.get_context_window(),
         instructions_content=instructions,
         hook_engine=hook_engine,
+        task_supervisor=task_supervisor,
     )
 
     wt_cfg = config.worktree or WorktreeConfig()
@@ -217,7 +222,7 @@ async def _run_prompt(
         symlink_directories=wt_cfg.symlink_directories,
     )
     trace_manager = TraceManager()
-    task_manager = TaskManager()
+    task_manager = TaskManager(task_supervisor)
     agent_loader = AgentLoader(work_dir, enable_verification=config.enable_verification_agent)
     agent_loader.load_all()
     team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
@@ -294,6 +299,11 @@ async def _run_prompt_with_worker_cleanup(
     prompt: str,
     file_worker,
 ) -> None:
+    from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
+
+    task_supervisor = BackgroundTaskSupervisor()
+    if hook_engine is not None:
+        hook_engine.set_task_supervisor(task_supervisor)
     try:
         await _run_prompt(
             config,
@@ -302,8 +312,10 @@ async def _run_prompt_with_worker_cleanup(
             sandbox_manager,
             prompt,
             file_worker,
+            task_supervisor,
         )
     finally:
+        await task_supervisor.shutdown(timeout=3.0)
         if file_worker is not None:
             await file_worker.close()
 

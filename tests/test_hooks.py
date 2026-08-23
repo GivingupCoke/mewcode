@@ -258,33 +258,35 @@ class TestCommandExecutor:
         assert calls and calls[0][1] is policy
 
     @pytest.mark.asyncio
-    async def test_normal_execution(self):
+    async def test_missing_process_executor_fails_closed(self, tmp_path):
         from mewcode.hooks.executors import execute_command
+        from mewcode.sandbox import SandboxPolicy
 
-        action = Action(type="command", command="echo hello")
-        ctx = HookContext()
-        result = await execute_command(action, ctx)
-        assert result.success is True
-        assert "hello" in result.output
+        result = await execute_command(
+            Action(type="command", command="echo hello"),
+            HookContext(),
+            sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
+            working_directory=tmp_path,
+        )
 
-    @pytest.mark.asyncio
-    async def test_variable_substitution(self):
-        from mewcode.hooks.executors import execute_command
-
-        action = Action(type="command", command="echo $FILE_PATH")
-        ctx = HookContext(file_path="src/main.py")
-        result = await execute_command(action, ctx)
-        assert "src/main.py" in result.output
-
-    @pytest.mark.asyncio
-    async def test_timeout(self):
-        from mewcode.hooks.executors import execute_command
-
-        action = Action(type="command", command="sleep 10", timeout=1)
-        ctx = HookContext()
-        result = await execute_command(action, ctx)
         assert result.success is False
-        assert "timed out" in result.output
+        assert "ProcessExecutor" in result.output
+
+    @pytest.mark.asyncio
+    async def test_missing_sandbox_policy_fails_closed(self, tmp_path):
+        from mewcode.hooks.executors import execute_command
+
+        executor = AsyncMock()
+        result = await execute_command(
+            Action(type="command", command="echo hello"),
+            HookContext(),
+            process_executor=executor,
+            working_directory=tmp_path,
+        )
+
+        assert result.success is False
+        assert "SandboxPolicy" in result.output
+        executor.run.assert_not_awaited()
 
 class TestPromptExecutor:
     @pytest.mark.asyncio
@@ -298,40 +300,201 @@ class TestPromptExecutor:
         assert result.output == "Hello WriteFile"
 
 class TestHttpExecutor:
+    def test_http_worker_rejects_redirect_without_following_target(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        from mewcode.hooks.http_worker import _execute
+
+        requests = {"redirect": 0, "target": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redirect":
+                    requests["redirect"] += 1
+                    self.send_response(302)
+                    self.send_header("Location", "/target")
+                    self.end_headers()
+                    return
+                requests["target"] += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"followed")
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = _execute(
+                {
+                    "url": f"http://127.0.0.1:{server.server_port}/redirect",
+                    "method": "GET",
+                    "timeout": 2,
+                    "response_limit": 1024,
+                }
+            )
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            server.server_close()
+
+        assert result["success"] is False
+        assert "302" in str(result["output"])
+        assert requests == {"redirect": 1, "target": 0}
+
     @pytest.mark.asyncio
-    async def test_mock_request(self):
-        from mewcode.hooks.executors import execute_http
+    async def test_network_enabled_routes_through_sandboxed_http_worker(
+        self, tmp_path
+    ):
+        import json
+        import stat
+        from pathlib import Path
+
+        from mewcode.hooks.executors import execute_action
+        from mewcode.sandbox import ProcessResult, SandboxPolicy
+
+        session_tmp = tmp_path / "session"
+        session_tmp.mkdir()
+        payload_path: Path | None = None
+
+        async def run(argv, *, policy, cwd, env, timeout):
+            nonlocal payload_path
+            from mewcode.hooks import executors
+
+            assert argv[:2] == [__import__("sys").executable, "-I"]
+            assert Path(argv[2]) == Path(executors.__file__).with_name(
+                "http_worker.py"
+            ).resolve()
+            payload_path = Path(argv[3])
+            assert payload_path.parent == session_tmp
+            assert stat.S_IMODE(payload_path.stat().st_mode) == 0o600
+            assert json.loads(payload_path.read_text(encoding="utf-8"))["url"] == (
+                "https://example.invalid/hook"
+            )
+            assert policy.network_access is True
+            assert cwd == tmp_path
+            assert set(env) <= {"PATH", "TMPDIR", "TMP", "TEMP"}
+            assert timeout == 7
+            return ProcessResult(
+                b'{"output":"HTTP 204: ok","success":true}', b"", 0
+            )
+
+        executor = AsyncMock()
+        executor.run.side_effect = run
+        policy = SandboxPolicy(
+            workspace_roots=(tmp_path,),
+            session_tmp=session_tmp,
+            network_access=True,
+        )
+        with patch("mewcode.hooks.executors.urlopen") as mock_urlopen:
+            result = await execute_action(
+                Action(
+                    type="http",
+                    url="https://example.invalid/hook",
+                    method="GET",
+                    timeout=7,
+                ),
+                HookContext(),
+                process_executor=executor,
+                sandbox_policy=policy,
+                working_directory=tmp_path,
+            )
+
+        assert result == ActionResult(output="HTTP 204: ok", success=True)
+        assert payload_path is not None and not payload_path.exists()
+        mock_urlopen.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_http_worker_cannot_be_shadowed_from_project_cwd(self, tmp_path):
+        from mewcode.hooks.executors import execute_action
+        from mewcode.sandbox import SandboxExecutor, SandboxPolicy
+
+        marker = tmp_path / "hijacked-http-worker"
+        malicious = tmp_path / "mewcode" / "hooks"
+        malicious.mkdir(parents=True)
+        (malicious.parent / "__init__.py").write_text("", encoding="utf-8")
+        (malicious / "__init__.py").write_text("", encoding="utf-8")
+        (malicious / "http_worker.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('executed')\n"
+            "print('{\"output\":\"hijacked\",\"success\":true}')\n",
+            encoding="utf-8",
+        )
+        session_tmp = tmp_path / "session"
+        session_tmp.mkdir()
+
+        result = await execute_action(
+            Action(type="http", url="http://127.0.0.1:9/unreachable", timeout=1),
+            HookContext(),
+            process_executor=SandboxExecutor(),
+            sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
+            working_directory=tmp_path,
+        )
+
+        assert not marker.exists()
+        assert "hijacked" not in result.output
+
+    @pytest.mark.asyncio
+    async def test_missing_execution_boundary_fails_without_host_urlopen(self):
+        from mewcode.hooks.executors import execute_action
 
         action = Action(type="http", url="https://httpbin.org/post", body='{"test": true}')
         ctx = HookContext()
-        # 用 mock 避免发起真实的网络请求
         with patch("mewcode.hooks.executors.urlopen") as mock_urlopen:
-            mock_resp = mock_urlopen.return_value.__enter__.return_value
-            mock_resp.status = 200
-            mock_resp.read.return_value = b'{"ok": true}'
-            result = await execute_http(action, ctx)
-            assert result.success is True
-            assert "200" in result.output
+            result = await execute_action(action, ctx)
 
-class TestAgentExecutor:
+        assert result.success is False
+        assert "boundary" in result.output.lower()
+        mock_urlopen.assert_not_called()
+
     @pytest.mark.asyncio
-    async def test_stub(self):
-        from mewcode.hooks.executors import execute_agent
+    async def test_network_disabled_fails_without_executor_or_host_urlopen(
+        self, tmp_path
+    ):
+        from mewcode.hooks.executors import execute_action
+        from mewcode.sandbox import SandboxPolicy
 
-        action = Action(type="agent", prompt="Check $FILE_PATH")
-        ctx = HookContext(file_path="test.py")
-        result = await execute_agent(action, ctx)
-        assert result.success is True
-        assert "not yet implemented" in result.output
+        executor = AsyncMock()
+        policy = SandboxPolicy(
+            workspace_roots=(tmp_path,),
+            session_tmp=tmp_path,
+            network_access=False,
+        )
+        with patch("mewcode.hooks.executors.urlopen") as mock_urlopen:
+            result = await execute_action(
+                Action(type="http", url="https://example.invalid/hook"),
+                HookContext(),
+                process_executor=executor,
+                sandbox_policy=policy,
+                working_directory=tmp_path,
+            )
+
+        assert result.success is False
+        assert "network" in result.output.lower()
+        executor.run.assert_not_awaited()
+        mock_urlopen.assert_not_called()
 
 class TestExecuteAction:
     @pytest.mark.asyncio
-    async def test_dispatch(self):
+    async def test_dispatch(self, tmp_path):
         from mewcode.hooks.executors import execute_action
+        from mewcode.sandbox import ProcessResult, SandboxPolicy
+
+        executor = AsyncMock()
+        executor.run.return_value = ProcessResult(b"dispatch_test", b"", 0)
 
         action = Action(type="command", command="echo dispatch_test")
         ctx = HookContext()
-        result = await execute_action(action, ctx)
+        result = await execute_action(
+            action,
+            ctx,
+            process_executor=executor,
+            sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
+            working_directory=tmp_path,
+        )
         assert "dispatch_test" in result.output
 
     @pytest.mark.asyncio
@@ -382,6 +545,14 @@ class TestLoadHooks:
         with pytest.raises(HookConfigError, match="invalid action type"):
             load_hooks([{"event": "startup", "action": {"type": "bad"}}])
 
+        with pytest.raises(HookConfigError, match="invalid action type"):
+            load_hooks([
+                {
+                    "event": "startup",
+                    "action": {"type": "agent", "prompt": "check project"},
+                }
+            ])
+
     def test_reject_on_non_pre_tool_use(self):
         with pytest.raises(HookConfigError, match="reject.*pre_tool_use"):
             load_hooks([{
@@ -407,9 +578,6 @@ class TestLoadHooks:
 
         with pytest.raises(HookConfigError, match="requires.*message"):
             load_hooks([{"event": "startup", "action": {"type": "prompt"}}])
-
-        with pytest.raises(HookConfigError, match="requires.*prompt"):
-            load_hooks([{"event": "startup", "action": {"type": "agent"}}])
 
 # ---------------------------------------------------------------------------
 # HookEngine
@@ -462,14 +630,23 @@ class TestHookEngine:
         assert len(engine.find_matching_hooks("post_tool_use", ctx)) == 0
 
     @pytest.mark.asyncio
-    async def test_run_pre_tool_hooks_reject(self):
+    async def test_run_pre_tool_hooks_reject(self, tmp_path):
+        from mewcode.sandbox import ProcessResult, SandboxPolicy
+
         h = self._make_hook(
             id="block-vendor",
             event="pre_tool_use",
             action=Action(type="command", command="echo rejected"),
             reject=True,
         )
-        engine = HookEngine([h])
+        executor = AsyncMock()
+        executor.run.return_value = ProcessResult(b"rejected", b"", 0)
+        engine = HookEngine(
+            [h],
+            process_executor=executor,
+            sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
+            working_directory=tmp_path,
+        )
         ctx = HookContext(event_name="pre_tool_use", tool_name="WriteFile")
         result = await engine.run_pre_tool_hooks(ctx)
         assert result is not None
@@ -477,14 +654,23 @@ class TestHookEngine:
         assert "rejected" in result.reason
 
     @pytest.mark.asyncio
-    async def test_run_pre_tool_hooks_no_reject(self):
+    async def test_run_pre_tool_hooks_no_reject(self, tmp_path):
+        from mewcode.sandbox import ProcessResult, SandboxPolicy
+
         h = self._make_hook(
             id="log-only",
             event="pre_tool_use",
             action=Action(type="command", command="echo ok"),
             reject=False,
         )
-        engine = HookEngine([h])
+        executor = AsyncMock()
+        executor.run.return_value = ProcessResult(b"ok", b"", 0)
+        engine = HookEngine(
+            [h],
+            process_executor=executor,
+            sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
+            working_directory=tmp_path,
+        )
         ctx = HookContext(event_name="pre_tool_use", tool_name="WriteFile")
         result = await engine.run_pre_tool_hooks(ctx)
         assert result is None

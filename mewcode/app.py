@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import random
 import shlex
@@ -76,6 +77,7 @@ from mewcode.permissions import (
 )
 from mewcode.agents.loader import AgentLoader
 from mewcode.agents.task_manager import TaskManager
+from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
 from mewcode.agents.trace import TraceManager
 from mewcode.agents.notification import inject_task_notifications
 from mewcode.commands.handlers.tasks import create_tasks_command
@@ -102,6 +104,8 @@ import re
 
 MAX_TRUNCATED_LINES = 20
 MAX_AT_REF_BYTES = 10240
+
+log = logging.getLogger(__name__)
 
 _AT_REF_RE = re.compile(r"@([\w./_\-]+(?:\.[\w]+)*)")
 
@@ -601,6 +605,9 @@ class MewCodeApp(App):
         self._mcp_server_configs = mcp_servers or []
         self._mcp_policy = MCPToolPolicy(mcp_policy_config)
         self.hook_engine = hook_engine
+        self.task_supervisor = BackgroundTaskSupervisor()
+        if self.hook_engine is not None:
+            self.hook_engine.set_task_supervisor(self.task_supervisor)
         self._enable_fork = enable_fork
         self._enable_verification_agent = enable_verification_agent
         self._worktree_config = worktree_config
@@ -646,7 +653,7 @@ class MewCodeApp(App):
         self.skill_executor: SkillExecutor | None = None
         self._load_skill_tool: LoadSkill | None = None
         self.agent_loader: AgentLoader | None = None
-        self.task_manager: TaskManager = TaskManager()
+        self.task_manager: TaskManager = TaskManager(self.task_supervisor)
         self.trace_manager: TraceManager = TraceManager()
         self._notification_check_task: asyncio.Task[None] | None = None
         self.worktree_manager: WorktreeManager | None = None
@@ -659,6 +666,25 @@ class MewCodeApp(App):
         self._mcp_connecting: bool = False
         self._teammate_tree: TeammateTree | None = None
         self._teammate_timer = None
+
+    def _start_background_task(
+        self,
+        factory: Any,
+        *,
+        name: str,
+        kind: TaskKind = TaskKind.SYSTEM,
+        key: str | None = None,
+    ) -> asyncio.Task[Any]:
+        record = self.task_supervisor.start(
+            factory,
+            kind=kind,
+            name=name,
+            owner="app",
+            key=key,
+        )
+        task = record.asyncio_task
+        assert task is not None
+        return task
 
     @staticmethod
     def _make_banner(model: str = "", work_dir: str = "") -> RichText:
@@ -758,7 +784,14 @@ class MewCodeApp(App):
         load_skill_tool = LoadSkill()
         self.registry.register(load_skill_tool)
         self._load_skill_tool = load_skill_tool
-        load_skill_tools_tool = LoadSkillTools(project_root=work_dir)
+        load_skill_tools_tool = LoadSkillTools(
+            project_root=work_dir,
+            process_executor=(
+                self._sandbox_manager.executor
+                if self._sandbox_manager and self._sandbox_manager.status.enforced
+                else None
+            ),
+        )
         self.registry.register(load_skill_tools_tool)
         self._load_skill_tools_tool = load_skill_tools_tool
 
@@ -781,6 +814,7 @@ class MewCodeApp(App):
             instructions_content=self._instructions_content,
             memory_manager=self.memory_manager,
             hook_engine=self.hook_engine,
+            task_supervisor=self.task_supervisor,
         )
         self.agent.execution_boundary_changed = self._schedule_mcp_boundary_sync
         self.agent.file_history = self.file_history
@@ -854,12 +888,14 @@ class MewCodeApp(App):
             on_work_dir_changed=self.agent.set_work_dir,
         ))
 
-        self._stale_cleanup_task = asyncio.create_task(
-            start_stale_cleanup_task(
+        self._stale_cleanup_task = self._start_background_task(
+            lambda: start_stale_cleanup_task(
                 self.worktree_manager,
                 wt_cfg.stale_cleanup_interval,
                 wt_cfg.stale_cutoff_hours,
-            )
+            ),
+            name="worktree-stale-cleanup",
+            key="system:worktree-stale-cleanup",
         )
 
         # --- 子 agent 系统初始化 ---
@@ -942,14 +978,21 @@ class MewCodeApp(App):
         self.agent._team_manager = self.team_manager
 
         if self.hook_engine:
-            asyncio.ensure_future(
-                self.hook_engine.run_hooks(
+            self._start_background_task(
+                lambda: self.hook_engine.run_hooks(
                     "startup", HookContext(event_name="startup")
-                )
+                ),
+                name="hook:startup",
+                kind=TaskKind.HOOK,
+                key="hook:startup",
             )
 
         if self._mcp_server_configs:
-            self._mcp_init_task = asyncio.create_task(self._init_mcp())
+            self._mcp_init_task = self._start_background_task(
+                self._init_mcp,
+                name="mcp-initialization",
+                key="system:mcp-initialization",
+            )
 
         self.query_one("#model-label", Static).update(provider.model)
         work_dir = os.getcwd()
@@ -968,8 +1011,10 @@ class MewCodeApp(App):
         chat_input.load_history(work_dir)
         chat_input.focus()
 
-        self._notification_check_task = asyncio.create_task(
-            self._start_notification_polling()
+        self._notification_check_task = self._start_background_task(
+            self._start_notification_polling,
+            name="notification-polling",
+            key="system:notification-polling",
         )
 
     async def _resolve_context_window(self, provider: ProviderConfig) -> None:
@@ -998,7 +1043,10 @@ class MewCodeApp(App):
     def send_user_message(self, text: str) -> None:
         if self._streaming or self.agent is None:
             return
-        self._agent_task = asyncio.create_task(self._send_message(text))
+        self._agent_task = self._start_background_task(
+            lambda: self._send_message(text),
+            name="agent-response",
+        )
 
     def set_plan_mode(self, enabled: bool) -> None:
         if self.agent is None:
@@ -1041,6 +1089,7 @@ class MewCodeApp(App):
                 "render_restored": self._render_restored_messages,
                 "skill_loader": self.skill_loader,
                 "skill_executor": self.skill_executor,
+                "task_supervisor": self.task_supervisor,
             },
         )
 
@@ -1077,7 +1126,10 @@ class MewCodeApp(App):
         if not is_command:
             if self._streaming or self.agent is None:
                 return
-            self._agent_task = asyncio.create_task(self._send_message(text))
+            self._agent_task = self._start_background_task(
+                lambda: self._send_message(text),
+                name="agent-response",
+            )
             return
 
         if name == "":
@@ -1478,12 +1530,16 @@ class MewCodeApp(App):
                             self.agent.total_input_tokens
                             + self.agent.total_output_tokens
                         )
-                        asyncio.ensure_future(
-                            self._update_session_summary()
+                        self._start_background_task(
+                            self._update_session_summary,
+                            name="session-summary",
+                            key="system:session-summary",
                         )
                     if self.agent.plan_mode:
-                        asyncio.ensure_future(
-                            self._show_plan_approval()
+                        self._start_background_task(
+                            self._show_plan_approval,
+                            name="plan-approval",
+                            key="system:plan-approval",
                         )
 
             # 收尾：渲染剩余的累积文本
@@ -1530,8 +1586,9 @@ class MewCodeApp(App):
             if hasattr(self, 'team_manager'):
                 self.team_manager.on_teammate_completed(task.agent.agent_id)
 
-        self._agent_task = asyncio.create_task(
-            self._send_message("", is_notification=True)
+        self._agent_task = self._start_background_task(
+            lambda: self._send_message("", is_notification=True),
+            name="agent-notification-response",
         )
 
     async def _start_notification_polling(self) -> None:
@@ -1551,8 +1608,9 @@ class MewCodeApp(App):
             return
         for note in notes:
             self.conversation.add_system_reminder(note)
-        self._agent_task = asyncio.create_task(
-            self._send_message("", is_notification=True)
+        self._agent_task = self._start_background_task(
+            lambda: self._send_message("", is_notification=True),
+            name="agent-mailbox-response",
         )
 
     async def _show_plan_approval(self) -> None:
@@ -1971,8 +2029,8 @@ class MewCodeApp(App):
                 self._file_worker_boundary_task is None
                 or self._file_worker_boundary_task.done()
             ):
-                self._file_worker_boundary_task = asyncio.create_task(
-                    self._file_worker.rebind(
+                self._file_worker_boundary_task = self._start_background_task(
+                    lambda: self._file_worker.rebind(
                         ToolExecutionContext(
                             working_directory=work_dir,
                             sandbox_policy=(
@@ -1983,13 +2041,17 @@ class MewCodeApp(App):
                                 else None
                             ),
                         )
-                    )
+                    ),
+                    name="file-worker-boundary-sync",
+                    key="system:file-worker-boundary-sync",
                 )
         if self.mcp_manager is None or self._sandbox_manager is None:
             return
         if self._mcp_boundary_task is None or self._mcp_boundary_task.done():
-            self._mcp_boundary_task = asyncio.create_task(
-                self._sync_mcp_execution_boundary()
+            self._mcp_boundary_task = self._start_background_task(
+                self._sync_mcp_execution_boundary,
+                name="mcp-boundary-sync",
+                key="system:mcp-boundary-sync",
             )
 
     async def _sync_mcp_execution_boundary(self) -> None:
@@ -2027,6 +2089,39 @@ class MewCodeApp(App):
             await self.mcp_manager.shutdown()
             self.mcp_manager = None
 
+    async def _shutdown_background_tasks(self, *, timeout: float = 3.0) -> None:
+        pending = await self.task_supervisor.shutdown(timeout=timeout)
+        for record in pending:
+            log.warning(
+                "Background task still running during exit: %s (%s)",
+                record.name,
+                record.id,
+            )
+
+    async def _run_shutdown_task(
+        self,
+        factory: Any,
+        *,
+        kind: TaskKind,
+        name: str,
+        timeout: float,
+    ) -> None:
+        record = self.task_supervisor.start(
+            factory,
+            kind=kind,
+            name=name,
+            owner="app-shutdown",
+            allow_during_shutdown=True,
+        )
+        try:
+            await asyncio.wait_for(
+                self.task_supervisor.wait(record.id), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            self.task_supervisor.cancel(record.id)
+            await self.task_supervisor.wait(record.id)
+            log.warning("%s timed out during exit", name)
+
     # -----------------------------------------------------------------
     # 退出
     # -----------------------------------------------------------------
@@ -2051,28 +2146,34 @@ class MewCodeApp(App):
         self._exit_requested = True
 
         async def _cleanup() -> None:
-            tasks: list[asyncio.Task] = []
+            pending_subagents = await self.task_manager.shutdown(timeout=1.0)
+            for task_id in pending_subagents:
+                log.warning("Sub-agent did not stop during exit: %s", task_id)
+
+            # Stop producers and all previously detached work before finalizers.
+            await self._shutdown_background_tasks(timeout=2.0)
 
             if self.agent and self.agent.memory_manager:
-                tasks.append(asyncio.create_task(
-                    self.agent._extract_memories(self.conversation)
-                ))
+                await self._run_shutdown_task(
+                    lambda: self.agent._extract_memories(self.conversation),
+                    kind=TaskKind.MEMORY,
+                    name="final-memory-extraction",
+                    timeout=2.0,
+                )
+
             if self.hook_engine:
-                tasks.append(asyncio.create_task(
-                    self.hook_engine.run_hooks(
-                        "shutdown", HookContext(event_name="shutdown")
-                    )
-                ))
-            tasks.append(asyncio.create_task(self._shutdown_mcp()))
+                await self._run_shutdown_task(
+                    lambda: self.hook_engine.run_hooks(
+                            "shutdown",
+                            HookContext(event_name="shutdown"),
+                            force_sync=True,
+                        ),
+                    kind=TaskKind.HOOK,
+                    name="hook:shutdown",
+                    timeout=2.0,
+                )
 
-            if tasks:
-                await asyncio.wait(tasks, timeout=3.0)
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-
-            if self._stale_cleanup_task and not self._stale_cleanup_task.done():
-                self._stale_cleanup_task.cancel()
+            await self._shutdown_mcp()
 
             if hasattr(self, 'team_manager'):
                 for name in list(self.team_manager._teams):
@@ -2082,7 +2183,7 @@ class MewCodeApp(App):
                             team.set_member_active(m.name, False)
                         self.team_manager.delete_team(name)
                     except Exception:
-                        pass
+                        log.exception("Failed to clean up team '%s'", name)
 
             if self.session:
                 self.session.close()
@@ -2102,7 +2203,7 @@ class MewCodeApp(App):
         try:
             await _cleanup()
         except Exception:
-            pass
+            log.exception("Application cleanup failed")
         self.exit()
 
     def _show_error(self, text: str) -> None:

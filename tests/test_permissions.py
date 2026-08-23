@@ -342,17 +342,41 @@ class TestPermissionMode:
         assert settings.mode is PermissionMode.PLAN
         assert settings.shell_dialect is ShellDialect.BASH
 
-    def test_non_plan_parent_keeps_requested_child_mode(self) -> None:
+    @pytest.mark.parametrize(
+        ("parent_mode", "requested_mode"),
+        [
+            (PermissionMode.DEFAULT, PermissionMode.ACCEPT_EDITS),
+            (PermissionMode.DEFAULT, PermissionMode.DONT_ASK),
+            (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK),
+            (PermissionMode.DONT_ASK, PermissionMode.BYPASS),
+        ],
+    )
+    def test_child_cannot_request_mode_wider_than_parent(
+        self,
+        parent_mode: PermissionMode,
+        requested_mode: PermissionMode,
+    ) -> None:
         from mewcode.permissions.child_policy import derive_child_permission_settings
 
         settings = derive_child_permission_settings(
-            PermissionMode.DEFAULT,
+            parent_mode,
             None,
-            PermissionMode.DONT_ASK,
+            requested_mode,
         )
 
-        assert settings.mode is PermissionMode.DONT_ASK
+        assert settings.mode is parent_mode
         assert settings.shell_dialect is None
+
+    def test_bypass_parent_allows_requested_child_mode(self) -> None:
+        from mewcode.permissions.child_policy import derive_child_permission_settings
+
+        settings = derive_child_permission_settings(
+            PermissionMode.BYPASS,
+            None,
+            PermissionMode.BYPASS,
+        )
+
+        assert settings.mode is PermissionMode.BYPASS
 
     def test_bypass_mode(self) -> None:
         assert mode_decide(PermissionMode.BYPASS, "read") == "allow"

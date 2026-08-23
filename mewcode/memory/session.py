@@ -24,6 +24,24 @@ SESSION_SUMMARY_PROMPT = (
     "只输出摘要文本，不要加任何前缀或标点符号外的修饰。不要调用任何工具。"
 )
 
+TIME_GAP_THRESHOLD = timedelta(hours=24)
+
+
+def build_time_gap_message(last_active: datetime) -> Message | None:
+    """Return a resume reminder when a session has been inactive for a day."""
+    if last_active.tzinfo is None:
+        last_active = last_active.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    if now - last_active < TIME_GAP_THRESHOLD:
+        return None
+    return Message(
+        role="user",
+        content=(
+            "这个会话已经有一段时间没有使用了，代码可能有变更。"
+            "继续操作前请重新检查相关文件的当前内容。"
+        ),
+    )
+
 
 # ---------------------------------------------------------------------------
 # RecordType & SessionRecord

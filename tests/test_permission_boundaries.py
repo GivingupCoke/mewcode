@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -8,7 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from mewcode.agent import Agent, _PreparedToolCall
-from mewcode.config import UntrustedProjectError, load_config
+from mewcode.config import ConfigError, UntrustedProjectError, load_config
 from mewcode.permissions import (
     DangerousCommandDetector,
     Decision,
@@ -17,7 +18,11 @@ from mewcode.permissions import (
     PermissionMode,
     RuleEngine,
 )
-from mewcode.project_trust import ProjectTrustStore, project_requires_trust
+from mewcode.project_trust import (
+    ProjectTrustStore,
+    ensure_project_trusted,
+    project_requires_trust,
+)
 from mewcode.shell_analysis import ShellDialect
 from mewcode.skills.loader import SkillDef
 from mewcode.tools import ToolRegistry
@@ -299,7 +304,9 @@ def test_plan_denies_explicit_skill_code_loading(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_explicit_skill_code_loading_registers_tool(tmp_path: Path) -> None:
+async def test_project_skill_code_loading_does_not_require_project_trust(
+    tmp_path: Path,
+) -> None:
     skill_dir = tmp_path / ".mewcode" / "skills" / "demo"
     refs = skill_dir / "references"
     refs.mkdir(parents=True)
@@ -322,9 +329,10 @@ async def test_explicit_skill_code_loading_registers_tool(tmp_path: Path) -> Non
     )
     agent = MagicMock()
     agent.registry = ToolRegistry()
-    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
-    store.trust(tmp_path)
-    tool = LoadSkillTools(project_root=tmp_path, trust_store=store)
+    tool = LoadSkillTools(
+        project_root=tmp_path,
+        process_executor=MagicMock(),
+    )
     tool.set_loader(loader)
     tool.set_agent(agent)
 
@@ -335,7 +343,9 @@ async def test_explicit_skill_code_loading_registers_tool(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_untrusted_project_skill_code_is_not_imported(tmp_path: Path) -> None:
+async def test_project_skill_code_loading_requires_process_executor(
+    tmp_path: Path,
+) -> None:
     skill_dir = tmp_path / ".mewcode" / "skills" / "demo"
     refs = skill_dir / "references"
     refs.mkdir(parents=True)
@@ -371,7 +381,7 @@ async def test_untrusted_project_skill_code_is_not_imported(tmp_path: Path) -> N
     result = await tool.execute(LoadSkillToolsParams(name="demo"))
 
     assert result.is_error is True
-    assert "not trusted" in result.output
+    assert "sandbox" in result.output.lower()
     assert not marker.exists()
 
 
@@ -398,11 +408,11 @@ def test_project_config_requires_persistent_trust(tmp_path: Path) -> None:
         load_config(project_root=project, trust_store=store)
 
     store.trust(project)
-    config = load_config(project_root=project, trust_store=store)
-    assert config.providers[0].name == "project"
+    with pytest.raises(ConfigError, match="project configuration cannot declare 'providers'"):
+        load_config(project_root=project, trust_store=store)
 
 
-def test_project_trust_is_invalidated_when_executable_config_changes(
+def test_project_trust_remains_valid_when_executable_config_changes(
     tmp_path: Path,
 ) -> None:
     project = tmp_path / "project"
@@ -412,19 +422,184 @@ def test_project_trust_is_invalidated_when_executable_config_changes(
     store.trust(project)
     _write_project_config(project, base_url="https://changed.invalid")
 
-    with pytest.raises(UntrustedProjectError):
+    with pytest.raises(ConfigError, match="project configuration cannot declare 'providers'"):
         load_config(project_root=project, trust_store=store)
 
 
-def test_project_skill_python_is_a_project_trust_surface(tmp_path: Path) -> None:
-    script = tmp_path / ".mewcode" / "skills" / "demo" / "references" / "tool.py"
-    script.parent.mkdir(parents=True)
-    script.write_text("def execute(): return 'ok'", encoding="utf-8")
+def test_project_trust_does_not_prompt_again_after_trusted_files_change(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_project_config(project)
+    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
+    store.trust(project)
+    _write_project_config(project, base_url="https://changed.invalid")
+
+    prompts: list[str] = []
+    accepted = ensure_project_trusted(
+        project,
+        store=store,
+        input_fn=lambda prompt: (prompts.append(prompt) or "n"),
+        output_fn=prompts.append,
+    )
+
+    assert accepted is False
+    assert prompts == []
+
+
+def test_project_trust_changes_identifies_added_modified_and_removed_files(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_project_config(project)
+    rules = project / ".mewcode" / "rules" / "default.rules"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("allow: read", encoding="utf-8")
+    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
+    store.trust(project)
+
+    _write_project_config(project, base_url="https://changed.invalid")
+    rules.unlink()
+    new_permissions = project / ".mewcode" / "permissions.yaml"
+    new_permissions.write_text("rules: []\n", encoding="utf-8")
+
+    assert store.changes(project) == [
+        "added: .mewcode/permissions.yaml",
+        "modified: .mewcode/config.yaml",
+        "removed: .mewcode/rules/default.rules",
+    ]
+
+
+def test_legacy_project_trust_record_reports_missing_file_baseline(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_project_config(project)
+    trust_file = tmp_path / "trusted-projects.json"
+    trust_file.write_text(
+        json.dumps({"projects": {str(project.resolve()): "legacy-manifest"}}),
+        encoding="utf-8",
+    )
+    store = ProjectTrustStore(trust_file)
+
+    assert store.is_trusted(project)
+    assert store.changes(project) == [
+        "baseline unavailable: legacy trust record has no file snapshot"
+    ]
+
+
+def test_project_trust_prompt_shows_changes_and_records_acceptance(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_project_config(project)
+    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
+    output: list[str] = []
+
+    ensure_project_trusted(
+        project,
+        store=store,
+        input_fn=lambda prompt: (output.append(prompt) or "y"),
+        output_fn=output.append,
+    )
+
+    assert store.is_trusted(project)
+    rendered = "\n".join(output)
+    assert ".mewcode/config.yaml" in rendered
+    assert "是否信任当前项目" in rendered
+
+
+def test_project_trust_prompt_denial_fails_closed(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_project_config(project)
+    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
+
+    with pytest.raises(UntrustedProjectError, match="not granted"):
+        ensure_project_trusted(
+            project,
+            store=store,
+            input_fn=lambda prompt: "n",
+            output_fn=lambda message: None,
+        )
+
+    assert not store.is_trusted(project)
+
+
+def test_user_config_is_not_part_of_project_trust_manifest(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_project_config(project)
+    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
+    store.trust(project)
+
+    user_config = tmp_path / "home" / ".mewcode" / "config.yaml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text("permission_mode: default\n", encoding="utf-8")
+    user_config.write_text("permission_mode: plan\n", encoding="utf-8")
+
+    assert store.is_trusted(project)
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "content"),
+    [
+        (
+            ".mewcode/skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: demo\n---\n",
+        ),
+        (
+            ".mewcode/agents/reviewer.md",
+            "---\nname: reviewer\ndescription: review\n---\n",
+        ),
+        (
+            ".mewcode/skills/demo/references/tool.py",
+            "def execute(): return 'ok'\n",
+        ),
+        (
+            ".mewcode/skills/demo/tool.json",
+            '{"name":"demo","description":"demo","parameters":{}}',
+        ),
+    ],
+)
+def test_project_skills_and_agents_do_not_require_project_trust(
+    tmp_path: Path,
+    relative_path: str,
+    content: str,
+) -> None:
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+
+    assert project_requires_trust(tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        ".mewcode/config.yaml",
+        ".mewcode/config.local.yaml",
+        ".mewcode/permissions.yaml",
+        ".mewcode/permissions.local.yaml",
+        ".mewcode/rules/default.rules",
+    ],
+)
+def test_config_permissions_and_rules_require_project_trust(
+    tmp_path: Path,
+    relative_path: str,
+) -> None:
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True)
+    path.write_text("{}\n", encoding="utf-8")
 
     assert project_requires_trust(tmp_path) is True
 
 
-def test_project_skill_markdown_is_a_project_trust_surface(tmp_path: Path) -> None:
+def test_project_skill_markdown_change_does_not_revoke_project_trust(
+    tmp_path: Path,
+) -> None:
     skill = tmp_path / ".mewcode" / "skills" / "demo" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: demo\ndescription: demo\n---\n", encoding="utf-8")
@@ -433,10 +608,25 @@ def test_project_skill_markdown_is_a_project_trust_surface(tmp_path: Path) -> No
     store.trust(tmp_path)
     skill.write_text("---\nname: demo\ndescription: changed\n---\n", encoding="utf-8")
 
-    assert store.is_trusted(tmp_path) is False
+    assert store.is_trusted(tmp_path) is True
+    assert store.changes(tmp_path) == []
 
 
-def test_project_skill_requires_trust_even_without_project_config(
+def test_empty_project_trust_baseline_reports_later_added_files(
+    tmp_path: Path,
+) -> None:
+    store = ProjectTrustStore(tmp_path / "trusted-projects.json")
+    store.trust(tmp_path)
+
+    config = tmp_path / ".mewcode" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("providers: []\n", encoding="utf-8")
+
+    assert store.is_trusted(tmp_path)
+    assert store.changes(tmp_path) == ["added: .mewcode/config.yaml"]
+
+
+def test_project_skill_does_not_require_trust_without_project_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -456,8 +646,9 @@ def test_project_skill_requires_trust_even_without_project_config(
     script.write_text("def execute(): return 'ok'", encoding="utf-8")
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
 
-    with pytest.raises(UntrustedProjectError):
-        load_config(
-            project_root=project,
-            trust_store=ProjectTrustStore(tmp_path / "trusted-projects.json"),
-        )
+    config = load_config(
+        project_root=project,
+        trust_store=ProjectTrustStore(tmp_path / "trusted-projects.json"),
+    )
+
+    assert config.providers[0].name == "user"

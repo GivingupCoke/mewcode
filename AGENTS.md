@@ -37,3 +37,27 @@ MewCode 当前以本机 WSL2 中的 Linux 环境作为主要开发和验证环�
 - Linux/WSL 是主要实现目标和完整回归环境，但项目仍需保持跨平台设计。涉及 PowerShell 方言、Windows 路径、编码、终端 UI 或子进程行为时，必须补充原生 Windows 定向验证。
 - 原生 Windows 当前没有 restricted-token/ACL 或 AppContainer 运行时后端；Windows 上的路径检查和 Shell 静态分析不能被描述为 OS 级系统沙箱，也不能用 Linux Bubblewrap 测试结果代替 Windows 沙箱验证。
 - 从 WSL 启动时必须使用 Linux 的 `python`/`mewcode`，不得调用 `python.exe` 等 Windows 可执行文件，否则平台会被识别为 Windows 并失去 Bubblewrap 强制隔离。
+
+## Codex Agent 路由
+
+项目默认使用 GPT-5.6 Luna。需要多 Agent 协作时，主 Agent 只负责协调、调用角色、整合结果和与用户沟通，并按以下顺序路由：
+
+1. 复杂任务先交给 `planner`。`planner` 固定使用 GPT-5.6 Sol，负责需求理解、任务拆解、架构与风险判断、派发决策和验收标准；保持只读，不承担大量实现。
+2. 边界明确的编码、局部重构、测试、文件修改、命令执行、代码探索和信息整理交给 `worker`。`worker` 固定使用 GPT-5.6 Luna，只能在已分配范围内执行，不得自行改变整体架构或扩大任务范围。
+3. 完成重要修改后交给 `reviewer` 验收。`reviewer` 固定使用 GPT-5.6 Sol，只读检查需求满足度、正确性、安全、架构一致性、回归风险和测试充分性。
+
+以下决策必须由 `planner` 或 `reviewer` 使用 Sol 处理，不得交给 `worker` 自主决定：
+
+- 权限模型与授权链设计。
+- MCP 身份、认证和安全边界设计。
+- 沙箱隔离、逃逸面和敏感资源策略。
+- Agent 权限继承、Hook 生命周期和串并行执行语义。
+- 跨模块架构调整、重大兼容性取舍和高风险安全修复。
+
+路由规则：
+
+- 除 `planner` 和 `reviewer` 外，所有新建子 Agent 默认使用 GPT-5.6 Luna，推理强度为 `medium`。
+- 简单、只读、无需架构判断的请求可以直接由 Luna 完成，无需为了流程而强制派生 Agent。
+- 对代码或配置产生实质影响的复杂任务，执行顺序为 `planner` → `worker` → `reviewer`；若 `reviewer` 输出“需要修改”，把明确修正项交回 `worker`，修正后再次验收。
+- 并行写任务必须修改互不重叠的文件或工作区；存在重叠时串行执行，避免冲突和覆盖用户改动。
+- `worker` 遇到范围不清、架构冲突或安全边界问题时必须停止扩张并反馈给主 Agent，由 `planner` 使用 Sol 重新决策。

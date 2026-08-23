@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from mewcode.commands.registry import Command, CommandContext, CommandType
 from mewcode.conversation import ConversationManager
+from mewcode.memory.session import build_time_gap_message
 
 
 async def handle_session(ctx: CommandContext) -> None:
@@ -75,10 +76,15 @@ async def handle_session(ctx: CommandContext) -> None:
         conv = ConversationManager()
         for msg in result.messages:
             conv.history.append(msg)
+        time_gap_message = build_time_gap_message(result.last_active)
+        if time_gap_message is not None:
+            conv.history.append(time_gap_message)
         ctx.config["set_conversation"](conv)
         if ctx.agent:
             ctx.agent._loop_count = 0
         await ctx.config["render_restored"](result.messages)
+        if time_gap_message is not None:
+            ctx.ui.add_system_message(time_gap_message.content)
         ctx.ui.add_system_message(
             f"会话已恢复: {session_id} ({result.session.meta.message_count} msgs)"
         )
@@ -122,4 +128,3 @@ SESSION_COMMAND = Command(
     type=CommandType.LOCAL,
     handler=handle_session,
 )
-

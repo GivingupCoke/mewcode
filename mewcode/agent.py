@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import time
@@ -35,6 +36,11 @@ from mewcode.context import (
 from mewcode.conversation import ConversationManager, ToolResultBlock, ToolUseBlock
 from mewcode.conversation import ThinkingBlock as ConvThinkingBlock
 from mewcode.memory.auto_memory import MemoryManager
+from mewcode.runtime.background_tasks import (
+    BackgroundTaskSupervisor,
+    ManagedTask,
+    TaskKind,
+)
 from mewcode.permissions import (
     Decision,
     PermissionChecker,
@@ -328,6 +334,7 @@ class Agent:
         instructions_content: str = "",
         memory_manager: MemoryManager | None = None,
         hook_engine: HookEngine | None = None,
+        task_supervisor: BackgroundTaskSupervisor | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -351,6 +358,7 @@ class Agent:
         self.instructions_content = instructions_content
         self.memory_manager = memory_manager
         self.hook_engine = hook_engine
+        self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
         self._loop_count = 0
         self._extracting = False
         self.session_id: str = ""
@@ -655,7 +663,7 @@ class Agent:
                     self._loop_count % MEMORY_EXTRACTION_INTERVAL == 0
                     and self.memory_manager
                 ):
-                    asyncio.ensure_future(self._extract_memories(conversation))
+                    self.schedule_memory_extraction(conversation)
                 if self.hook_engine:
                     ctx = self._build_hook_context("turn_end")
                     await self.hook_engine.run_hooks("turn_end", ctx)
@@ -1099,8 +1107,23 @@ class Agent:
             )
         except Exception as e:
             log.debug("Memory extraction failed: %s", e)
+            raise
         finally:
             self._extracting = False
+
+    def schedule_memory_extraction(
+        self, conversation: ConversationManager
+    ) -> ManagedTask | None:
+        if self.memory_manager is None:
+            return None
+        snapshot = copy.deepcopy(conversation)
+        return self.task_supervisor.start(
+            lambda: self._extract_memories(snapshot),
+            kind=TaskKind.MEMORY,
+            name="memory-extraction",
+            owner=self.agent_id,
+            key=f"memory:{self.agent_id}",
+        )
 
     async def manual_compact(
         self, conversation: ConversationManager

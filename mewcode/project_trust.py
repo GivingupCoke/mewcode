@@ -6,11 +6,20 @@ import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 
 class UntrustedProjectError(RuntimeError):
     """Raised before project-controlled configuration is interpreted."""
+
+
+@dataclass(frozen=True)
+class ProjectTrustRecord:
+    manifest_hash: str
+    files: dict[str, str]
+    has_file_baseline: bool = False
 
 
 _TRUST_SURFACES = (
@@ -21,10 +30,6 @@ _TRUST_SURFACES = (
 )
 _TRUST_GLOBS = (
     ".mewcode/rules/*.rules",
-    ".mewcode/skills/**/*.md",
-    ".mewcode/skills/**/tool.json",
-    ".mewcode/skills/**/*.py",
-    ".mewcode/agents/**/*",
 )
 
 
@@ -41,6 +46,16 @@ def _trust_files(root: Path) -> list[Path]:
 
 def project_requires_trust(project_root: str | Path) -> bool:
     return bool(_trust_files(_canonical_project(project_root)))
+
+
+def project_trust_inventory(project_root: str | Path) -> dict[str, str]:
+    """Return a content hash for every project-controlled trust surface."""
+    root = _canonical_project(project_root)
+    inventory: dict[str, str] = {}
+    for path in _trust_files(root):
+        relative = path.relative_to(root).as_posix()
+        inventory[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return inventory
 
 
 def project_trust_manifest(project_root: str | Path) -> str:
@@ -64,7 +79,7 @@ class ProjectTrustStore:
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path or (Path.home() / ".mewcode" / "trusted-projects.json"))
 
-    def _load(self) -> dict[str, str]:
+    def _load(self) -> dict[str, ProjectTrustRecord]:
         if not self.path.is_file():
             return {}
         try:
@@ -74,22 +89,91 @@ class ProjectTrustStore:
         projects = raw.get("projects", {}) if isinstance(raw, dict) else {}
         if not isinstance(projects, dict):
             return {}
-        return {
-            str(key): str(value)
-            for key, value in projects.items()
-            if isinstance(key, str) and isinstance(value, str)
-        }
+        records: dict[str, ProjectTrustRecord] = {}
+        for key, value in projects.items():
+            if not isinstance(key, str):
+                continue
+            if isinstance(value, str):
+                # Read the original format so existing trust records remain
+                # usable after the format upgrade; they have no file baseline
+                # available for per-file drift diagnostics.
+                records[key] = ProjectTrustRecord(value, {}, has_file_baseline=False)
+                continue
+            if not isinstance(value, dict):
+                continue
+            manifest_hash = value.get("manifest_hash")
+            files = value.get("files", {})
+            if not isinstance(manifest_hash, str) or not isinstance(files, dict):
+                continue
+            normalized_files = {
+                str(path): str(file_hash)
+                for path, file_hash in files.items()
+                if isinstance(path, str) and isinstance(file_hash, str)
+            }
+            records[key] = ProjectTrustRecord(
+                manifest_hash, normalized_files, has_file_baseline=True
+            )
+        return records
+
+    def _record(self, project_root: str | Path) -> ProjectTrustRecord | None:
+        root = _canonical_project(project_root)
+        return self._load().get(os.path.normcase(str(root)))
 
     def is_trusted(self, project_root: str | Path) -> bool:
         root = _canonical_project(project_root)
-        return self._load().get(os.path.normcase(str(root))) == project_trust_manifest(root)
+        record = self._load().get(os.path.normcase(str(root)))
+        # Trust is a user decision for the project identity, not an approval
+        # for one immutable snapshot of its executable configuration. Changes
+        # remain available through ``changes()`` for audit/diagnostics, while
+        # each tool call is still protected by its normal permission checks.
+        return record is not None
+
+    def changes(self, project_root: str | Path) -> list[str]:
+        """Describe trust-surface changes since the project was approved."""
+        root = _canonical_project(project_root)
+        current = project_trust_inventory(root)
+        record = self._record(root)
+        if record is None:
+            return sorted(current)
+        if not record.has_file_baseline:
+            return ["baseline unavailable: legacy trust record has no file snapshot"]
+
+        added = sorted(set(current) - set(record.files))
+        modified = sorted(
+            path
+            for path in set(current) & set(record.files)
+            if current[path] != record.files[path]
+        )
+        removed = sorted(set(record.files) - set(current))
+        return (
+            [f"added: {path}" for path in added]
+            + [f"modified: {path}" for path in modified]
+            + [f"removed: {path}" for path in removed]
+        )
 
     def trust(self, project_root: str | Path) -> None:
         root = _canonical_project(project_root)
         projects = self._load()
-        projects[os.path.normcase(str(root))] = project_trust_manifest(root)
+        projects[os.path.normcase(str(root))] = ProjectTrustRecord(
+            project_trust_manifest(root),
+            project_trust_inventory(root),
+            has_file_baseline=True,
+        )
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"version": 1, "projects": projects}, indent=2, sort_keys=True)
+        payload = json.dumps(
+            {
+                "version": 2,
+                "projects": {
+                    path: {
+                        "manifest_hash": record.manifest_hash,
+                        "files": record.files,
+                    }
+                    for path, record in projects.items()
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
         fd, temporary = tempfile.mkstemp(
             prefix="trusted-projects-", suffix=".tmp", dir=self.path.parent
         )
@@ -102,3 +186,39 @@ class ProjectTrustStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+
+def ensure_project_trusted(
+    project_root: str | Path,
+    *,
+    store: ProjectTrustStore | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], object] | None = None,
+) -> bool:
+    """Prompt before project-controlled configuration is interpreted.
+
+    Returns whether a new trust decision was recorded. EOF and any answer other
+    than an explicit yes are treated as denial.
+    """
+    root = _canonical_project(project_root)
+    active_store = store or ProjectTrustStore()
+    if not project_requires_trust(root) or active_store.is_trusted(root):
+        return False
+
+    write = output_fn or print
+    changes = active_store.changes(root)
+    write("检测到项目中以下配置或规则文件需要信任：")
+    for change in changes:
+        write(f"- {change}")
+    write("这些文件可能影响工具权限或命令执行。")
+
+    read = input_fn or input
+    try:
+        answer = read("是否信任当前项目？[y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in {"y", "yes", "是", "确认"}:
+        raise UntrustedProjectError("Project trust was not granted.")
+
+    active_store.trust(root)
+    return True
