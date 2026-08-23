@@ -143,9 +143,12 @@ def _create_prompt_application(
     *,
     history=None,
     prompt: str = "",
+    input=None,
+    output=None,
 ):
     """Construct the line editor with only the custom composer and menu layout."""
     from prompt_toolkit.application import Application, get_app
+    from prompt_toolkit.application.current import get_app_session
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.cursor_shapes import CursorShape
     from prompt_toolkit.filters import Condition
@@ -212,6 +215,7 @@ def _create_prompt_application(
     from prompt_toolkit.key_binding.defaults import load_key_bindings
 
     key_bindings = merge_key_bindings([load_key_bindings(), menu_bindings])
+    app_session = get_app_session()
     style = Style.from_dict(
         {
             "slash-command.name": "bold",
@@ -226,6 +230,8 @@ def _create_prompt_application(
         key_bindings=key_bindings,
         full_screen=False,
         cursor=CursorShape.BEAM,
+        input=input or app_session.input,
+        output=output or app_session.output,
     )
     return application, buffer, menu
 
@@ -296,14 +302,7 @@ class _LineInput:
     async def read(self, label: str) -> str | None:
         prompt = f"{label} "
         try:
-            # DECSCUSR 5 selects a thin vertical bar cursor in terminals that
-            # support cursor-shape control. Restore the terminal default after
-            # each read so this does not leak into the user's shell.
-            sys.stdout.write("\x1b[5 q")
-            sys.stdout.flush()
             if self.input_fn is input:
-                from prompt_toolkit.application.current import get_app
-
                 application, buffer, _menu = _create_prompt_application(
                     self.command_values,
                     self.command_descriptions,
@@ -321,9 +320,6 @@ class _LineInput:
             return await asyncio.to_thread(self.input_fn, prompt)
         except (EOFError, KeyboardInterrupt):
             return None
-        finally:
-            sys.stdout.write("\x1b[0 q")
-            sys.stdout.flush()
 
 
 def _compact_path(path: str) -> str:
