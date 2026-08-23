@@ -396,7 +396,7 @@ def _create_prompt_application(
         dispatch_picker_key("enter", event)
 
     # Keep c-j/LF as a terminal newline compatibility fallback. Kitty keyboard
-    # protocol Ctrl+Shift+Enter is mapped to the same handler when emitted.
+    # protocol Shift+Enter is mapped to the same handler when emitted.
     @menu_bindings.add("c-j", eager=True)
     def _insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
