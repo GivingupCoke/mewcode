@@ -8,7 +8,6 @@ written as complete lines so the terminal's normal scrollback is usable.
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import sys
 from contextlib import contextmanager
@@ -63,39 +62,34 @@ def _write_terminal_sequence(stream, sequence: str) -> None:
 
 @contextmanager
 def _keyboard_enhancement(stream) -> Iterator[None]:
-    """Temporarily enable modified-key reporting on a real terminal."""
+    """Temporarily enable Kitty keyboard reporting on a real terminal."""
     tty_stream = getattr(stream, "stdout", stream)
     isatty = getattr(tty_stream, "isatty", None)
     if not callable(isatty) or not isatty():
         yield
         return
 
+    kitty_enabled = False
     try:
-        _write_terminal_sequence(stream, "\x1b[>5u")
-    except (AttributeError, OSError, TypeError, ValueError):
-        # A terminal that rejects Kitty reporting remains usable with the
-        # existing ANSI compatibility mappings.
-        yield
-        return
-    modify_other_keys_enabled = False
-    if os.environ.get("WT_SESSION"):
+        writer = getattr(stream, "write_raw", None) or stream.write
         try:
-            _write_terminal_sequence(stream, "\x1b[>4;2m")
-            modify_other_keys_enabled = True
-        except (AttributeError, OSError, TypeError, ValueError):
-            pass
+            writer("\x1b[>5u")
+        except TypeError:
+            writer(b"\x1b[>5u")
+        kitty_enabled = True
+        stream.flush()
+    except (AttributeError, OSError, TypeError, ValueError):
+        # The parser mappings and Ctrl+J fallback remain available when the
+        # terminal rejects Kitty reporting or flushing fails.
+        pass
     try:
         yield
     finally:
-        if modify_other_keys_enabled:
+        if kitty_enabled:
             try:
-                _write_terminal_sequence(stream, "\x1b[>4;0m")
+                _write_terminal_sequence(stream, "\x1b[<u")
             except (AttributeError, OSError, TypeError, ValueError):
                 pass
-        try:
-            _write_terminal_sequence(stream, "\x1b[<u")
-        except (AttributeError, OSError, TypeError, ValueError):
-            pass
 
 
 def _truncate_display(text: str, width: int) -> str:
@@ -179,8 +173,15 @@ class _SlashCommandMenu:
             return []
         from prompt_toolkit.utils import get_cwidth
 
+        row_limit = (
+            self.max_visible
+            if available_rows is None
+            else min(self.max_visible, max(0, available_rows))
+        )
+        if row_limit == 0:
+            return []
         visible_candidates = self.candidates[
-            self.scroll_offset : self.scroll_offset + max(1, available_rows or self.max_visible)
+            self.scroll_offset : self.scroll_offset + row_limit
         ]
         names_width = max((get_cwidth(value) for value in visible_candidates), default=1)
         names_width = min(names_width, max(1, width // 2))
@@ -268,16 +269,23 @@ def _create_prompt_application(
     def statusline_visible() -> bool:
         return statusline is not None and bool(statusline())
 
-    def render_menu():
+    def available_menu_rows() -> int:
         size = (output or get_app().output).get_size()
         reserved = composer_height() + (1 if statusline_visible() else 0)
         if picker_getter is not None and picker_getter() is not None:
             reserved += 7
-        return menu.render(size.columns, available_rows=max(1, size.rows - reserved))
+        return max(0, size.rows - reserved)
+
+    def render_menu():
+        size = (output or get_app().output).get_size()
+        return menu.render(size.columns, available_rows=available_menu_rows())
+
+    def menu_height() -> int:
+        return min(len(menu.visible_candidates), available_menu_rows())
 
     menu_control = FormattedTextControl(render_menu, focusable=False)
     menu_window = ConditionalContainer(
-        Window(menu_control, height=lambda: len(menu.visible_candidates), wrap_lines=False),
+        Window(menu_control, height=menu_height, wrap_lines=False),
         Condition(lambda: menu.active),
     )
 

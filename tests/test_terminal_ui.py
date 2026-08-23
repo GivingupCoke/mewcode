@@ -1120,7 +1120,9 @@ def test_padded_composer_leaves_only_available_rows_for_menu_on_short_terminal()
     assert sum(text == "\n" for _style, text in rendered) == 0
 
 
-def test_four_row_root_layout_renders_three_composer_rows_and_one_slash_row() -> None:
+@pytest.mark.asyncio
+async def test_four_row_root_layout_renders_three_composer_rows_and_one_slash_row() -> None:
+    from prompt_toolkit.application.current import set_app
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.layout.mouse_handlers import MouseHandlers
     from prompt_toolkit.layout.screen import Screen, WritePosition
@@ -1138,14 +1140,15 @@ def test_four_row_root_layout_renders_three_composer_rows_and_one_slash_row() ->
     )
     buffer.text = "/"
     screen = Screen()
-    app.layout.container.write_to_screen(
-        screen,
-        MouseHandlers(),
-        WritePosition(xpos=0, ypos=0, width=60, height=4),
-        "",
-        False,
-        None,
-    )
+    with set_app(app):
+        app.layout.container.write_to_screen(
+            screen,
+            MouseHandlers(),
+            WritePosition(xpos=0, ypos=0, width=60, height=4),
+            "",
+            False,
+            None,
+        )
 
     rendered_rows = [
         "".join(screen.data_buffer[y][x].char for x in range(60)).rstrip()
