@@ -263,29 +263,41 @@ class StatusLine:
         if get_cwidth(compact_rendered) <= width:
             return compact_rendered
 
-        compact["context-used"] = compact["context-used"].replace(" used", "")
-        compact_rendered = " · ".join(compact[item] for item in self.items if item in compact)
-        if get_cwidth(compact_rendered) <= width:
-            return compact_rendered
+        narrow = dict(compact)
+        narrow["context-used"] = (
+            narrow["context-used"].replace("Context ", "Ctx ").replace(" used", "")
+        )
+        narrow["approval-mode"] = {
+            "Ask for approval": "Ask approval",
+            "Accept edits": "Accept edits",
+            "No approval": "No approval",
+            "Plan mode": "Plan mode",
+            "Don't ask": "Don't ask",
+        }.get(narrow["approval-mode"], narrow["approval-mode"])
+        narrow["permissions"] = {
+            "workspace-write": "Workspace",
+            "read-only": "Read-only",
+            "full-access": "Full access",
+        }.get(narrow["permissions"], narrow["permissions"])
+
+        narrow_rendered = " · ".join(
+            narrow[item] for item in self.items if item in narrow
+        )
+        if get_cwidth(narrow_rendered) <= width:
+            return narrow_rendered
 
         priority = [
-            "run-state", "permissions", "approval-mode", "context-used", "model", "current-dir"
+            "permissions", "approval-mode", "run-state", "context-used", "model", "current-dir"
         ]
         chosen: list[str] = []
         for item in priority:
             if item not in self.items:
                 continue
             candidate = chosen + [item]
-            candidate_rendered = " · ".join(compact[key] for key in self.items if key in candidate)
+            candidate_rendered = " · ".join(
+                narrow[key] for key in self.items if key in candidate
+            )
             if get_cwidth(candidate_rendered) <= width:
                 chosen.append(item)
 
-        for item in ("context-used", "model"):
-            if item in self.items and item not in chosen:
-                chosen.append(item)
-
-        if not chosen:
-            return _truncate(compact["run-state"], width)
-        return _truncate(
-            " · ".join(compact[item] for item in self.items if item in chosen), width
-        )
+        return " · ".join(narrow[item] for item in self.items if item in chosen)

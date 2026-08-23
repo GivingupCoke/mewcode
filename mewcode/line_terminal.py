@@ -252,9 +252,12 @@ def _create_prompt_application(
         focusable=False,
     )
 
+    def statusline_visible() -> bool:
+        return statusline is not None and bool(statusline())
+
     def render_menu():
         size = (output or get_app().output).get_size()
-        reserved = composer_height() + (1 if statusline is not None else 0)
+        reserved = composer_height() + (1 if statusline_visible() else 0)
         if picker_getter is not None and picker_getter() is not None:
             reserved += 7
         return menu.render(size.columns, available_rows=max(1, size.rows - reserved))
@@ -271,7 +274,7 @@ def _create_prompt_application(
             return []
         snapshot = picker.snapshot()
         size = (output or get_app().output).get_size()
-        list_limit = max(1, size.rows - (2 if statusline is not None else 1))
+        list_limit = max(1, size.rows - 1 - (1 if statusline_visible() else 0))
         start = max(0, min(picker.cursor - list_limit // 2, len(snapshot.rows) - list_limit))
         visible_rows = snapshot.rows[start : start + list_limit]
         fragments: list[tuple[str, str]] = []
@@ -294,7 +297,7 @@ def _create_prompt_application(
 
     def picker_height() -> int:
         size = (output or get_app().output).get_size()
-        return max(1, size.rows - (1 if statusline is not None else 0))
+        return max(1, size.rows - (1 if statusline_visible() else 0))
 
     picker_window = ConditionalContainer(
         Window(FormattedTextControl(render_picker), height=picker_height, wrap_lines=False),
@@ -330,26 +333,14 @@ def _create_prompt_application(
     if statusline is not None:
         layout_children.append(
             ConditionalContainer(
-                Window(FormattedTextControl(statusline), height=lambda: 1 if statusline() else 0, style="class:statusline"),
-                Condition(lambda: bool(statusline())),
+                Window(FormattedTextControl(statusline), height=lambda: 1 if statusline_visible() else 0, style="class:statusline"),
+                Condition(statusline_visible),
             )
         )
     layout = Layout(HSplit(tuple(layout_children)), focused_element=buffer_control)
 
     menu_active = Condition(lambda: menu.active)
     menu_bindings = KeyBindings()
-
-    def _picker_key(key: str, event) -> None:
-        picker = picker_getter() if picker_getter is not None else None
-        if picker is None:
-            return
-        result = picker.handle_key(key)
-        event.app.invalidate()
-        if key == "escape" or (key == "enter" and not getattr(picker, "open", True)):
-            if on_picker_result is not None:
-                on_picker_result(result)
-            else:
-                event.app.exit(result=result)
 
     def dispatch_picker_key(key: str, event) -> None:
         picker = picker_getter() if picker_getter is not None else None
@@ -496,7 +487,8 @@ class _LineInput:
         self._application_task = None
         self._buffer = None
         self._picker = None
-        self._pending_future = None
+        self._input_future = None
+        self._picker_future = None
         self._input_enabled = True
         from prompt_toolkit.history import InMemoryHistory
 
@@ -532,9 +524,14 @@ class _LineInput:
                 buffer.text = ""
                 self._current_label = label
                 loop = asyncio.get_running_loop()
-                self._pending_future = loop.create_future()
+                future = loop.create_future()
+                self._input_future = future
                 application.invalidate()
-                return await self._pending_future
+                try:
+                    return await future
+                finally:
+                    if self._input_future is future:
+                        self._input_future = None
             self._configure_completion()
             return await asyncio.to_thread(self.input_fn, prompt)
         except (EOFError, KeyboardInterrupt):
@@ -568,12 +565,12 @@ class _LineInput:
         self._input_enabled = False
         if self._application is not None:
             self._application.invalidate()
-        if self._pending_future is not None and not self._pending_future.done():
-            self._pending_future.set_result(value)
+        if self._input_future is not None and not self._input_future.done():
+            self._input_future.set_result(value)
 
     def _resolve_picker(self, value: object) -> None:
-        if self._pending_future is not None and not self._pending_future.done():
-            self._pending_future.set_result(value)
+        if self._picker_future is not None and not self._picker_future.done():
+            self._picker_future.set_result(value)
 
     async def start(self) -> None:
         if self.input_fn is input:
@@ -588,14 +585,17 @@ class _LineInput:
             return picker.handle_key("enter")
         application, buffer = self._get_application("statusline")
         self._picker = picker
-        buffer.text = ""
         self._input_enabled = True
+        buffer.text = ""
         loop = asyncio.get_running_loop()
-        self._pending_future = loop.create_future()
+        future = loop.create_future()
+        self._picker_future = future
         application.invalidate()
         try:
-            return await self._pending_future
+            return await future
         finally:
+            if self._picker_future is future:
+                self._picker_future = None
             self._picker = None
 
     async def close(self) -> None:
