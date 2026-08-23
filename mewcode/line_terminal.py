@@ -168,7 +168,8 @@ def _create_prompt_application(
         get_app().invalidate()
 
     def accept(buffer) -> None:
-        get_app().exit(result=buffer.text)
+        if buffer.text.strip():
+            get_app().exit(result=buffer.text)
 
     buffer = Buffer(history=history, multiline=True, on_text_changed=on_text_changed, accept_handler=accept)
     buffer_control = BufferControl(buffer=buffer)
