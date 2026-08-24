@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from mewcode.permissions import PermissionMode
+from mewcode.sandbox import SandboxMode, SandboxPolicy
+from mewcode.teams.backend_detect import BackendDetectionError, detect_backend
+from mewcode.teams.child_launch import (
+    TeamChildLaunchError,
+    prepare_team_child_launch,
+)
+from mewcode.teams.models import BackendType
+
+
+class _RecordingBackend:
+    name = "recording"
+
+    def __init__(self, *, enforced: bool) -> None:
+        self.enforced = enforced
+        self.calls: list[tuple[tuple[str, ...], SandboxPolicy, Path]] = []
+
+    def build_command(self, argv, *, policy, cwd):
+        resolved_cwd = Path(cwd).resolve()
+        self.calls.append((tuple(argv), policy, resolved_cwd))
+        return ("sandbox-wrapper", *argv)
+
+
+class _FakeSandboxManager:
+    def __init__(self, root: Path, backend: _RecordingBackend) -> None:
+        self.root = root.resolve()
+        self.backend = backend
+        self.session_tmp = (root / "session").resolve()
+        self.session_tmp.mkdir(parents=True)
+        self.policies: list[SandboxPolicy] = []
+
+    def policy_for(self, mode, *, workspace_root=None):
+        workspace = Path(workspace_root or self.root).resolve()
+        policy = SandboxPolicy(
+            workspace_roots=(workspace,),
+            session_tmp=self.session_tmp,
+        ).with_mode(
+            {
+                PermissionMode.PLAN: SandboxMode.READ_ONLY,
+                PermissionMode.BYPASS: SandboxMode.FULL_ACCESS,
+            }.get(PermissionMode(mode), SandboxMode.WORKSPACE_WRITE)
+        )
+        self.policies.append(policy)
+        return policy
+
+
+def _prepare(
+    tmp_path: Path,
+    *,
+    backend: _RecordingBackend,
+    parent_mode: PermissionMode = PermissionMode.DEFAULT,
+    requested_mode: PermissionMode = PermissionMode.DONT_ASK,
+):
+    worktree = tmp_path / "worktree"
+    team_dir = tmp_path / "home" / ".mewcode" / "teams" / "alpha"
+    project = tmp_path / "project"
+    for path in (worktree, team_dir, project):
+        path.mkdir(parents=True)
+    manager = _FakeSandboxManager(tmp_path, backend)
+    launch = prepare_team_child_launch(
+        sandbox_manager=manager,
+        parent_mode=parent_mode,
+        requested_mode=requested_mode,
+        worktree_path=worktree,
+        team_dir=team_dir,
+        parent_project_root=project,
+        team_name="alpha; touch /tmp/injected",
+        teammate_name="worker $(id)",
+        agent_id="agent-123",
+        agent_type="reviewer; echo bad",
+        provider_name="openai",
+        provider_protocol="openai",
+        model="model $(uname)",
+        prompt="secret prompt'; touch /tmp/pwned; echo '",
+        api_key="sk-test-secret",
+        base_environment={
+            "PATH": "/usr/bin",
+            "HOME": str(tmp_path / "home"),
+            "LANG": "C.UTF-8",
+            "OPENAI_API_KEY": "parent-key-that-must-be-replaced",
+            "UNRELATED_SECRET": "must-not-be-inherited",
+        },
+    )
+    return launch, manager, worktree, team_dir
+
+
+def test_empty_mode_auto_selects_tmux_for_interactive_session() -> None:
+    with patch.dict(os.environ, {"TMUX": "/tmp/tmux,1,0"}, clear=True):
+        assert detect_backend("", is_interactive=True) is BackendType.TMUX
+
+
+def test_empty_mode_auto_selects_iterm2_when_available() -> None:
+    with (
+        patch.dict(os.environ, {"TERM_PROGRAM": "iTerm.app"}, clear=True),
+        patch("mewcode.teams.backend_detect.shutil.which", return_value="/usr/bin/it2"),
+    ):
+        assert detect_backend("", is_interactive=True) is BackendType.ITERM2
+
+
+def test_in_process_and_noninteractive_modes_never_select_a_pane() -> None:
+    with patch.dict(os.environ, {"TMUX": "/tmp/tmux,1,0"}, clear=True):
+        assert detect_backend("in-process", is_interactive=True) is BackendType.IN_PROCESS
+        assert detect_backend("", is_interactive=False) is BackendType.IN_PROCESS
+
+
+def test_empty_interactive_mode_fails_when_no_pane_backend_exists() -> None:
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch("mewcode.teams.backend_detect.shutil.which", return_value=None),
+        pytest.raises(BackendDetectionError),
+    ):
+        detect_backend("", is_interactive=True)
+
+
+def test_non_bypass_pane_launch_is_wrapped_and_uses_exact_writable_team_dir(
+    tmp_path: Path,
+) -> None:
+    backend = _RecordingBackend(enforced=True)
+    launch, manager, worktree, team_dir = _prepare(tmp_path, backend=backend)
+
+    assert launch.permission_mode is PermissionMode.DEFAULT
+    assert launch.sandboxed is True
+    assert backend.calls
+    _argv, policy, cwd = backend.calls[0]
+    assert policy.workspace_roots == (worktree.resolve(),)
+    assert policy.additional_writable_paths == (team_dir.resolve(),)
+    assert cwd == worktree.resolve()
+    assert launch.command.startswith("'") or "python" in launch.command
+
+    raw = json.loads(launch.spec_path.read_text(encoding="utf-8"))
+    assert raw["argv"][0] == "sandbox-wrapper"
+    assert raw["env"]["MEWCODE_PERMISSION_MODE"] == "default"
+    assert raw["env"]["OPENAI_API_KEY"] == "sk-test-secret"
+    assert "UNRELATED_SECRET" not in raw["env"]
+
+
+def test_pane_shell_command_contains_no_prompt_credentials_or_identity_text(
+    tmp_path: Path,
+) -> None:
+    launch, _manager, _worktree, _team_dir = _prepare(
+        tmp_path, backend=_RecordingBackend(enforced=True)
+    )
+
+    forbidden = (
+        "secret prompt",
+        "sk-test-secret",
+        "touch /tmp/injected",
+        "worker $(id)",
+        "reviewer; echo bad",
+        "model $(uname)",
+    )
+    assert all(value not in launch.command for value in forbidden)
+    assert launch.spec_path.is_absolute()
+    assert stat.S_IMODE(launch.spec_path.stat().st_mode) == 0o600
+
+
+def test_non_bypass_pane_launch_fails_closed_without_enforced_backend(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(TeamChildLaunchError, match="sandbox"):
+        _prepare(tmp_path, backend=_RecordingBackend(enforced=False))
+
+
+def test_requested_bypass_cannot_widen_a_default_parent(tmp_path: Path) -> None:
+    launch, _manager, _worktree, _team_dir = _prepare(
+        tmp_path,
+        backend=_RecordingBackend(enforced=True),
+        parent_mode=PermissionMode.DEFAULT,
+        requested_mode=PermissionMode.BYPASS,
+    )
+    assert launch.permission_mode is PermissionMode.DEFAULT
+    assert launch.sandboxed is True
+
+
+def test_user_bypass_launches_child_without_outer_sandbox(tmp_path: Path) -> None:
+    backend = _RecordingBackend(enforced=False)
+    launch, _manager, _worktree, _team_dir = _prepare(
+        tmp_path,
+        backend=backend,
+        parent_mode=PermissionMode.BYPASS,
+        requested_mode=PermissionMode.BYPASS,
+    )
+
+    assert launch.permission_mode is PermissionMode.BYPASS
+    assert launch.sandboxed is False
+    assert backend.calls == []
+    raw = json.loads(launch.spec_path.read_text(encoding="utf-8"))
+    assert raw["argv"][0] != "sandbox-wrapper"
+
+
+def test_tmux_receives_only_prebuilt_launcher_command() -> None:
+    from mewcode.teams.spawn_tmux import spawn_tmux_teammate
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_tmux(*args: str) -> str:
+        calls.append(args)
+        return "%1"
+
+    with patch("mewcode.teams.spawn_tmux._run_tmux", side_effect=fake_tmux):
+        spawn_tmux_teammate(
+            team_name="alpha",
+            teammate_name="worker",
+            launch_command="/trusted/python -I /trusted/launcher.py /tmp/spec.json",
+        )
+
+    rendered = "\n".join(" ".join(call) for call in calls)
+    assert "/trusted/python -I /trusted/launcher.py /tmp/spec.json" in rendered
+    assert "send-keys" not in rendered
