@@ -36,26 +36,14 @@ def _run_it2(*args: str) -> str:
 def spawn_iterm2_teammate(
     team_name: str,
     teammate_name: str,
-    worktree_path: str,
-    prompt: str,
-    agent_type: str = "",
-    model: str = "",
-    mailbox_dir: str = "",
+    launch_command: str,
 ) -> ITermPaneInfo:
-    from mewcode.teams.spawn_tmux import build_cli_command
-
-    cli_cmd = build_cli_command(
-        team_name=team_name,
-        teammate_name=teammate_name,
-        worktree_path=worktree_path,
-        prompt=prompt,
-        agent_type=agent_type,
-        model=model,
-        mailbox_dir=mailbox_dir,
-    )
+    """Start an iTerm2 pane with an already-authorized command."""
+    if not launch_command or "\x00" in launch_command:
+        raise ITermSpawnError("launch_command must be a non-empty command")
 
     try:
-        session_id = _run_it2("split-pane", "--command", f"/bin/zsh -c '{cli_cmd}'")
+        session_id = _run_it2("split-pane", "--command", launch_command)
     except ITermSpawnError as e:
         raise ITermSpawnError(f"Failed to spawn iTerm2 pane for {teammate_name}: {e}") from e
 

@@ -47,21 +47,54 @@ def main() -> None:
         default=None,
         help="Run non-interactively: execute the prompt and print the result to stdout",
     )
+    parser.add_argument("--internal-team-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    child_context = None
+    project_root = Path.cwd()
+    if args.internal_team_child:
+        try:
+            child_context = _load_internal_team_child_context(os.environ)
+            worktree = Path(child_context["worktree"])
+            os.chdir(worktree)
+            project_root = Path(child_context["parent_project_root"])
+            if (
+                child_context["inherited_sandbox"]
+                and child_context["permission_mode"] != PermissionMode.BYPASS.value
+            ):
+                _verify_inherited_team_sandbox(child_context)
+        except (KeyError, ValueError, OSError) as e:
+            print(f"Internal team child error: {e}", file=sys.stderr)
+            sys.exit(2)
 
     try:
         trust_store = ProjectTrustStore()
         if args.trust_project:
-            trust_store.trust(Path.cwd())
+            trust_store.trust(project_root)
         else:
-            ensure_project_trusted(Path.cwd(), store=trust_store)
-        config = load_config(trust_store=trust_store)
+            ensure_project_trusted(project_root, store=trust_store)
+        config = load_config(project_root=project_root, trust_store=trust_store)
     except (ConfigError, UntrustedProjectError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    mode_str = args.mode if args.mode else config.permission_mode
+    mode_str = (
+        child_context["permission_mode"]
+        if child_context is not None
+        else (args.mode if args.mode else config.permission_mode)
+    )
     permission_mode = PermissionMode(mode_str)
+
+    if child_context is not None:
+        selected = next(
+            (p for p in config.providers if p.name == child_context["provider_name"]),
+            None,
+        )
+        if selected is None:
+            print("Internal team child error: configured provider was not found", file=sys.stderr)
+            sys.exit(2)
+        selected.model = child_context["model"] or selected.model
+        config.providers = [selected]
 
     try:
         hooks = load_hooks(config.raw_hooks)
@@ -69,7 +102,15 @@ def main() -> None:
         print(f"Hook config error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    sandbox_manager = SandboxManager(Path.cwd(), config.sandbox)
+    inherited_backend = None
+    if child_context is not None and child_context["inherited_sandbox"]:
+        from mewcode.sandbox import InheritedSandboxBackend
+
+        inherited_backend = InheritedSandboxBackend()
+    elif child_context is not None and permission_mode is not PermissionMode.BYPASS:
+        print("Internal team child error: required inherited sandbox is missing", file=sys.stderr)
+        sys.exit(2)
+    sandbox_manager = SandboxManager(Path.cwd(), config.sandbox, backend=inherited_backend)
     try:
         sandbox_status = sandbox_manager.initialize()
     except SandboxUnavailableError as e:
@@ -97,7 +138,8 @@ def main() -> None:
         else None
     )
 
-    if args.p is not None:
+    prompt = child_context["prompt"] if child_context is not None else args.p
+    if prompt is not None:
         try:
             asyncio.run(
                 _run_prompt_with_worker_cleanup(
@@ -105,8 +147,9 @@ def main() -> None:
                     permission_mode,
                     hook_engine,
                     sandbox_manager,
-                    args.p,
+                    prompt,
                     file_worker,
+                    child_context=child_context,
                 )
             )
         finally:
@@ -121,6 +164,54 @@ def main() -> None:
         if file_worker is not None:
             file_worker.terminate_nowait()
         sandbox_manager.close()
+
+
+def _load_internal_team_child_context(environment) -> dict[str, str | bool]:
+    if environment.get("MEWCODE_INTERNAL_TEAM_CHILD") != "1":
+        raise ValueError("missing internal child marker")
+    required = {
+        "permission_mode": "MEWCODE_PERMISSION_MODE",
+        "team_name": "MEWCODE_TEAM_NAME",
+        "teammate_name": "MEWCODE_TEAMMATE_NAME",
+        "agent_id": "MEWCODE_TEAM_AGENT_ID",
+        "agent_type": "MEWCODE_TEAM_AGENT_TYPE",
+        "worktree": "MEWCODE_TEAM_WORKTREE",
+        "team_dir": "MEWCODE_TEAM_DIR",
+        "parent_project_root": "MEWCODE_PARENT_PROJECT_ROOT",
+        "provider_name": "MEWCODE_PROVIDER_NAME",
+        "model": "MEWCODE_MODEL",
+        "prompt": "MEWCODE_TEAM_PROMPT",
+        "ready_file": "MEWCODE_TEAM_READY_FILE",
+    }
+    result: dict[str, str | bool] = {}
+    for key, env_name in required.items():
+        value = environment.get(env_name)
+        if value is None or "\x00" in value:
+            raise ValueError(f"missing or invalid {env_name}")
+        result[key] = value
+    for key in ("worktree", "team_dir", "parent_project_root", "ready_file"):
+        if not Path(str(result[key])).is_absolute():
+            raise ValueError(f"{key} must be an absolute path")
+    PermissionMode(str(result["permission_mode"]))
+    result["inherited_sandbox"] = environment.get("MEWCODE_INHERITED_SANDBOX") == "1"
+    result["outer_sandbox_backend"] = environment.get(
+        "MEWCODE_OUTER_SANDBOX_BACKEND", ""
+    )
+    return result
+
+
+def _verify_inherited_team_sandbox(context) -> None:
+    """Reject a forged inherited marker outside the current Bubblewrap boundary."""
+    if context.get("outer_sandbox_backend") != "bubblewrap" or not sys.platform.startswith("linux"):
+        raise ValueError("unsupported inherited sandbox boundary")
+    readonly_flag = getattr(os, "ST_RDONLY", 1)
+    project_flags = os.statvfs(str(context["parent_project_root"])).f_flag
+    worktree_flags = os.statvfs(str(context["worktree"])).f_flag
+    team_flags = os.statvfs(str(context["team_dir"])).f_flag
+    if not project_flags & readonly_flag:
+        raise ValueError("inherited sandbox did not make the parent project read-only")
+    if worktree_flags & readonly_flag or team_flags & readonly_flag:
+        raise ValueError("inherited sandbox did not expose required writable roots")
 
 
 class _ExecutionBoundarySync:
@@ -307,7 +398,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
                                 parent_agent=agent, enable_fork=config.enable_fork, provider_config=provider,
                                 worktree_manager=wt_manager, team_manager=team_manager))
     registry.register(TeamCreateTool(team_manager=team_manager, parent_agent=agent,
-                                     teammate_mode="in-process", is_interactive=False,
+                                     teammate_mode=config.teammate_mode, is_interactive=True,
                                      enable_coordinator_mode=config.enable_coordinator_mode))
     registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
     agent._team_manager = team_manager
@@ -410,6 +501,7 @@ async def _run_prompt(
     prompt: str,
     file_worker,
     task_supervisor,
+    child_context=None,
 ) -> None:
     from mewcode.agent import Agent
     from mewcode.client import create_client, resolve_context_window
@@ -441,6 +533,11 @@ async def _run_prompt(
     # 不会抛异常或阻塞启动；失败则退化到映射表。
     await resolve_context_window(provider)
     work_dir = os.getcwd()
+    project_root = (
+        str(child_context["parent_project_root"])
+        if child_context is not None
+        else work_dir
+    )
     home = Path.home()
 
     mcp_policy = MCPToolPolicy(config.mcp_policy)
@@ -449,8 +546,8 @@ async def _run_prompt(
         sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
             user_rules_path=home / ".mewcode" / "permissions.yaml",
-            project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
-            local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
+            project_rules_path=Path(project_root) / ".mewcode" / "permissions.yaml",
+            local_rules_path=Path(project_root) / ".mewcode" / "permissions.local.yaml",
         ),
         mode=permission_mode,
         shell_dialect=config.shell_dialect,
@@ -458,13 +555,59 @@ async def _run_prompt(
         sandbox_manager=sandbox_manager,
     )
 
-    instructions = load_instructions(work_dir)
+    instructions = load_instructions(project_root)
     registry = create_default_registry(
         shell_dialect=config.shell_dialect,
         process_executor=sandbox_manager.executor,
         file_worker=file_worker,
     )
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
+
+    wt_cfg = config.worktree or WorktreeConfig()
+    wt_manager = WorktreeManager(
+        repo_root=work_dir,
+        symlink_directories=wt_cfg.symlink_directories,
+    )
+    trace_manager = TraceManager()
+    task_manager = TaskManager(task_supervisor)
+    agent_loader = AgentLoader(project_root, enable_verification=config.enable_verification_agent)
+    agent_loader.load_all()
+    team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
+
+    if child_context is not None:
+        from mewcode.agents.parser import AgentDef
+        from mewcode.agents.tool_filter import build_teammate_tools
+        from mewcode.teams.registry import AgentNameRegistry
+        from mewcode.tools.agent_tool import TEAMMATE_ADDENDUM
+
+        loaded_team = team_manager.get_team(str(child_context["team_name"]))
+        if loaded_team is None:
+            raise RuntimeError("independent teammate team metadata is unavailable")
+        names = AgentNameRegistry.instance()
+        names.register("lead", loaded_team.lead_agent_id)
+        for loaded_member in loaded_team.members:
+            names.register(loaded_member.name, loaded_member.agent_id)
+
+        definition = agent_loader.get(str(child_context["agent_type"])) or AgentDef(
+            agent_type=str(child_context["agent_type"]),
+            when_to_use="Independent team member",
+            system_prompt="",
+            disallowed_tools=[],
+            model="inherit",
+            max_turns=100,
+            permission_mode="dontAsk",
+            source="builtin",
+        )
+        registry = build_teammate_tools(
+            parent_registry=registry,
+            team_manager=team_manager,
+            team_name=str(child_context["team_name"]),
+            agent_id=str(child_context["agent_id"]),
+            agent_name=str(child_context["teammate_name"]),
+            backend_type="tmux",
+            definition=definition,
+        )
+        instructions = (definition.system_prompt or instructions) + TEAMMATE_ADDENDUM
 
     agent = Agent(
         client=client,
@@ -478,36 +621,37 @@ async def _run_prompt(
         task_supervisor=task_supervisor,
     )
 
-    wt_cfg = config.worktree or WorktreeConfig()
-    wt_manager = WorktreeManager(
-        repo_root=work_dir,
-        symlink_directories=wt_cfg.symlink_directories,
-    )
-    trace_manager = TraceManager()
-    task_manager = TaskManager(task_supervisor)
-    agent_loader = AgentLoader(work_dir, enable_verification=config.enable_verification_agent)
-    agent_loader.load_all()
-    team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
+    if child_context is not None:
+        agent.agent_id = str(child_context["agent_id"])
+        agent.team_name = str(child_context["team_name"])
+        agent._team_manager = team_manager
 
-    agent_tool = AgentTool(
-        agent_loader=agent_loader,
-        task_manager=task_manager,
-        trace_manager=trace_manager,
-        parent_agent=agent,
-        enable_fork=config.enable_fork,
-        provider_config=provider,
-        worktree_manager=wt_manager,
-        team_manager=team_manager,
-    )
-    registry.register(agent_tool)
-    registry.register(TeamCreateTool(
-        team_manager=team_manager,
-        parent_agent=agent,
-        teammate_mode="in-process",
-        is_interactive=False,
-        enable_coordinator_mode=config.enable_coordinator_mode,
-    ))
-    registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
+    if child_context is None:
+        agent_tool = AgentTool(
+            agent_loader=agent_loader,
+            task_manager=task_manager,
+            trace_manager=trace_manager,
+            parent_agent=agent,
+            enable_fork=config.enable_fork,
+            provider_config=provider,
+            worktree_manager=wt_manager,
+            team_manager=team_manager,
+        )
+        registry.register(agent_tool)
+        registry.register(TeamCreateTool(
+            team_manager=team_manager,
+            parent_agent=agent,
+            teammate_mode=config.teammate_mode,
+            is_interactive=False,
+            enable_coordinator_mode=config.enable_coordinator_mode,
+        ))
+        registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
+
+    if child_context is not None:
+        ready = Path(str(child_context["ready_file"]))
+        temporary = ready.with_name(f".{ready.name}.{os.getpid()}.tmp")
+        temporary.write_text("ready\n", encoding="utf-8")
+        os.replace(temporary, ready)
 
     def drain_notifications() -> list[str]:
         notes: list[str] = []
@@ -528,6 +672,23 @@ async def _run_prompt(
     conv = ConversationManager()
     last_result = await agent.run_to_completion(prompt, conv)
     print(last_result, flush=True)
+
+    if child_context is not None:
+        from mewcode.teams.mailbox import create_message
+
+        team = team_manager.get_team(str(child_context["team_name"]))
+        mailbox = team_manager.get_mailbox(str(child_context["team_name"]))
+        if team is not None and mailbox is not None:
+            mailbox.write(
+                team.lead_agent_id,
+                create_message(
+                    from_agent=str(child_context["teammate_name"]),
+                    to_agent=team.lead_agent_id,
+                    content=last_result or "(teammate returned no output)",
+                    summary=f"{child_context['teammate_name']} completed",
+                ),
+            )
+        return
 
     if not team_manager._teams:
         return
@@ -560,6 +721,7 @@ async def _run_prompt_with_worker_cleanup(
     sandbox_manager,
     prompt: str,
     file_worker,
+    child_context=None,
 ) -> None:
     from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
 
@@ -575,6 +737,7 @@ async def _run_prompt_with_worker_cleanup(
             prompt,
             file_worker,
             task_supervisor,
+            child_context=child_context,
         )
     finally:
         await task_supervisor.shutdown(timeout=3.0)

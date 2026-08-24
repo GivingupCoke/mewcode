@@ -34,8 +34,10 @@ def detect_backend(
     teammate_mode: str = "",
     is_interactive: bool = True,
 ) -> BackendType:
-    """Default to in-process for real-time progress tracking."""
-    return BackendType.IN_PROCESS
+    """Select the configured backend, or detect a pane in an interactive shell."""
+    if teammate_mode == "in-process" or not is_interactive:
+        return BackendType.IN_PROCESS
+    return detect_pane_backend(teammate_mode, is_interactive)
 
 
 def detect_pane_backend(

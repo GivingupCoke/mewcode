@@ -55,6 +55,30 @@ class UnsandboxedBackend(SandboxBackend):
         return tuple(argv)
 
 
+class InheritedSandboxBackend(SandboxBackend):
+    """Represent an OS boundary already applied by the parent launcher.
+
+    This backend is only selected by the private team-child entrypoint. It must
+    never be selected from ordinary user-controlled configuration or environment.
+    """
+
+    name = "inherited"
+    enforced = True
+
+    def probe(self) -> BackendAvailability:
+        return BackendAvailability(True, "sandbox inherited from parent launcher")
+
+    def build_command(
+        self,
+        argv: Sequence[str],
+        *,
+        policy: SandboxPolicy,
+        cwd: str | Path,
+    ) -> tuple[str, ...]:
+        del policy, cwd
+        return tuple(argv)
+
+
 class UnavailableBackend(SandboxBackend):
     enforced = False
 

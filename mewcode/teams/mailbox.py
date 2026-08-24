@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -44,10 +45,16 @@ class Mailbox:
         d = self._agent_dir(agent_id)
         d.mkdir(parents=True, exist_ok=True)
         filename = f"{message.timestamp:.6f}_{message.id}.json"
-        (d / filename).write_text(
-            json.dumps(message.to_dict(), ensure_ascii=False),
-            encoding="utf-8",
-        )
+        destination = d / filename
+        temporary = d / f".{filename}.{os.getpid()}.tmp"
+        try:
+            temporary.write_text(
+                json.dumps(message.to_dict(), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def read(self, agent_id: str) -> list[MailboxMessage]:
         d = self._agent_dir(agent_id)

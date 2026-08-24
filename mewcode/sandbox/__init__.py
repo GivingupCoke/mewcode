@@ -1,6 +1,7 @@
 from mewcode.sandbox.backend import (
     BackendAvailability,
     BubblewrapBackend,
+    InheritedSandboxBackend,
     SandboxBackend,
     UnavailableBackend,
     UnsandboxedBackend,
@@ -17,6 +18,7 @@ from mewcode.sandbox.policy import SandboxConfig, SandboxMode, SandboxPolicy
 __all__ = [
     "BackendAvailability",
     "BubblewrapBackend",
+    "InheritedSandboxBackend",
     "ProcessExecutor",
     "ProcessResult",
     "SandboxBackend",

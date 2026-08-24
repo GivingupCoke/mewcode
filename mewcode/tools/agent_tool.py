@@ -61,6 +61,14 @@ TEAMMATE_ADDENDUM = (
 )
 
 
+def teammate_requested_permission_mode(parent_mode):
+    """Preserve an explicitly bypassed parent; otherwise request non-interactive approval."""
+    from mewcode.permissions import PermissionMode
+
+    mode = PermissionMode(parent_mode)
+    return PermissionMode.BYPASS if mode is PermissionMode.BYPASS else PermissionMode.DONT_ASK
+
+
 class AgentTool(Tool):
     name = "Agent"
     description = (
@@ -403,7 +411,7 @@ class AgentTool(Tool):
         child_permissions = derive_child_permission_settings(
             self._parent_agent.permission_mode,
             self._parent_agent.permission_checker,
-            PermissionMode.DONT_ASK,
+            teammate_requested_permission_mode(self._parent_agent.permission_mode),
         )
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
@@ -448,7 +456,15 @@ class AgentTool(Tool):
             name=teammate_name,
             agent_id=agent_id,
             agent_type=definition.agent_type,
-            model=p.model or definition.model,
+            model=getattr(
+                client,
+                "model",
+                p.model or (
+                    definition.model
+                    if definition.model != "inherit"
+                    else getattr(self._provider_config, "model", "")
+                ),
+            ),
             worktree_path=wt.path,
             backend_type=backend.value,
             is_active=True,
@@ -457,8 +473,9 @@ class AgentTool(Tool):
 
         # 8. 按后端类型启动队友
         if backend in (BackendType.TMUX, BackendType.ITERM2):
-            return self._spawn_pane_teammate(
-                p, team, member, backend, wt, agent_id, teammate_name
+            return await self._spawn_pane_teammate(
+                p, team, member, backend, wt, agent_id, teammate_name,
+                definition, child_permissions.mode,
             )
 
         # 进程内模式：直接用 task_manager 执行并通知结果
@@ -481,26 +498,49 @@ class AgentTool(Tool):
         )
 
 
-    def _spawn_pane_teammate(
+    async def _spawn_pane_teammate(
         self, p: Any, team: Any, member: Any, backend: Any, wt: Any,
-        agent_id: str, teammate_name: str,
+        agent_id: str, teammate_name: str, definition: Any,
+        child_permission_mode: Any,
     ) -> ToolResult:
         from mewcode.teams.models import BackendType
+        from mewcode.teams.child_launch import prepare_team_child_launch
 
         mailbox = self._team_manager.get_mailbox(p.team_name)
-        mailbox_dir = str(mailbox._base_dir) if mailbox else ""
+        if mailbox is None:
+            return ToolResult(output="Team mailbox is unavailable.", is_error=True)
+        sandbox_manager = getattr(self._parent_agent.permission_checker, "sandbox_manager", None)
+        if sandbox_manager is None:
+            return ToolResult(output="OS sandbox manager is unavailable.", is_error=True)
 
+        provider = self._provider_config
+        model = member.model or getattr(provider, "model", "")
+
+        launch = None
         try:
+            launch = prepare_team_child_launch(
+                sandbox_manager=sandbox_manager,
+                parent_mode=self._parent_agent.permission_mode,
+                requested_mode=child_permission_mode,
+                worktree_path=wt.path,
+                team_dir=mailbox._base_dir.parent,
+                parent_project_root=self._worktree_manager.repo_root,
+                team_name=p.team_name,
+                teammate_name=teammate_name,
+                agent_id=agent_id,
+                agent_type=definition.agent_type,
+                provider_name=getattr(provider, "name", ""),
+                provider_protocol=getattr(provider, "protocol", ""),
+                model=model,
+                prompt=p.prompt,
+                api_key=provider.resolve_api_key() if provider is not None else "",
+            )
             if backend == BackendType.TMUX:
                 from mewcode.teams.spawn_tmux import spawn_tmux_teammate
                 pane_info = spawn_tmux_teammate(
                     team_name=p.team_name,
                     teammate_name=teammate_name,
-                    worktree_path=wt.path,
-                    prompt=p.prompt,
-                    agent_type=p.subagent_type or "",
-                    model=p.model or "",
-                    mailbox_dir=mailbox_dir,
+                    launch_command=launch.command,
                 )
                 self._team_manager.register_pane_id(agent_id, pane_info.pane_id)
             elif backend == BackendType.ITERM2:
@@ -508,14 +548,23 @@ class AgentTool(Tool):
                 pane_info = spawn_iterm2_teammate(
                     team_name=p.team_name,
                     teammate_name=teammate_name,
-                    worktree_path=wt.path,
-                    prompt=p.prompt,
-                    agent_type=p.subagent_type or "",
-                    model=p.model or "",
-                    mailbox_dir=mailbox_dir,
+                    launch_command=launch.command,
                 )
+
+            for _ in range(100):
+                if launch.ready_path.exists():
+                    launch.ready_path.unlink(missing_ok=True)
+                    break
+                await __import__("asyncio").sleep(0.1)
+            else:
+                raise RuntimeError("independent teammate did not report ready within 10 seconds")
         except Exception as e:
-            log.warning("Pane spawn failed, falling back to in-process: %s", e)
+            if launch is not None:
+                launch.spec_path.unlink(missing_ok=True)
+                launch.ready_path.unlink(missing_ok=True)
+            team.set_member_active(teammate_name, False)
+            team.save()
+            log.warning("Pane spawn failed closed: %s", e)
             return ToolResult(
                 output=f"Pane spawn failed ({e}), teammate not started. Retry or set teammate_mode to in-process.",
                 is_error=True,

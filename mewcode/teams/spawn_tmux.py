@@ -33,42 +33,20 @@ def _run_tmux(*args: str) -> str:
     return result.stdout.strip()
 
 
-def build_cli_command(
-    team_name: str,
-    teammate_name: str,
-    worktree_path: str,
-    prompt: str,
-    agent_type: str = "",
-    model: str = "",
-    mailbox_dir: str = "",
-) -> str:
-    parts = ["mewcode", "-p"]
-    parts.extend(["--work-dir", worktree_path])
-    if agent_type:
-        parts.extend(["--agent-type", agent_type])
-    if model:
-        parts.extend(["--model", model])
-    env_parts = [
-        f"MEWCODE_TEAM_NAME={team_name}",
-        f"MEWCODE_TEAMMATE_NAME={teammate_name}",
-    ]
-    if mailbox_dir:
-        env_parts.append(f"MEWCODE_MAILBOX_DIR={mailbox_dir}")
-    env_prefix = " ".join(env_parts)
-    cmd = " ".join(parts)
-    full_prompt = prompt.replace("'", "'\\''")
-    return f"{env_prefix} {cmd} '{full_prompt}'"
-
-
 def spawn_tmux_teammate(
     team_name: str,
     teammate_name: str,
-    worktree_path: str,
-    prompt: str,
-    agent_type: str = "",
-    model: str = "",
-    mailbox_dir: str = "",
+    launch_command: str,
 ) -> TmuxPaneInfo:
+    """Start a pane with an already-authorized command.
+
+    The command is constructed by the child-launch boundary.  Keeping command
+    construction out of this module prevents prompts and teammate metadata from
+    being interpolated into a shell command at the terminal backend boundary.
+    """
+    if not launch_command or "\x00" in launch_command:
+        raise TmuxSpawnError("launch_command must be a non-empty command")
+
     window_name = f"{team_name}-{teammate_name}"
 
     try:
@@ -78,6 +56,7 @@ def spawn_tmux_teammate(
             "-P",
             "-F", "#{pane_id}",
             "-t", f"{team_name}",
+            launch_command,
         )
     except TmuxSpawnError:
         try:
@@ -88,25 +67,23 @@ def spawn_tmux_teammate(
                 "-P",
                 "-F", "#{pane_id}",
                 "-t", f"{team_name}:{window_name}",
+                launch_command,
             )
         except TmuxSpawnError:
-            _run_tmux("new-session", "-d", "-s", team_name, "-n", window_name)
+            _run_tmux(
+                "new-session",
+                "-d",
+                "-s",
+                team_name,
+                "-n",
+                window_name,
+                launch_command,
+            )
             pane_id = _run_tmux(
                 "list-panes",
                 "-t", f"{team_name}:{window_name}",
                 "-F", "#{pane_id}",
             ).split("\n")[0]
-
-    cli_cmd = build_cli_command(
-        team_name=team_name,
-        teammate_name=teammate_name,
-        worktree_path=worktree_path,
-        prompt=prompt,
-        agent_type=agent_type,
-        model=model,
-        mailbox_dir=mailbox_dir,
-    )
-    _run_tmux("send-keys", "-t", pane_id, cli_cmd, "Enter")
 
     log.info("Spawned tmux teammate %s in pane %s", teammate_name, pane_id)
     return TmuxPaneInfo(pane_id=pane_id, session=team_name)
