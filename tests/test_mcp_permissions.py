@@ -129,10 +129,10 @@ def test_untrusted_mcp_server_is_always_denied(mode: PermissionMode) -> None:
         (PermissionMode.BYPASS, "allow"),
     ],
 )
-def test_explicit_auto_policy_can_run_without_prompt(
+def test_explicit_allow_policy_can_run_without_prompt(
     mode: PermissionMode, expected: str
 ) -> None:
-    decision = _policy(tool_approval="auto").evaluate(
+    decision = _policy(tool_approval="allow").evaluate(
         _identity(), MCPToolHints(), MCPToolAssessment(), mode
     )
     assert decision.effect == expected
@@ -159,7 +159,7 @@ def test_read_only_hint_is_not_a_proof_in_non_prompt_modes(
 
 
 def test_tool_policy_overrides_server_default() -> None:
-    decision = _policy(tool_approval="auto").evaluate(
+    decision = _policy(tool_approval="allow").evaluate(
         _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DEFAULT
     )
     assert decision.effect == "allow"
@@ -790,8 +790,8 @@ def test_load_config_parses_unified_mcp_servers_and_authorization(
         "        policy: balanced\n"
         "        enabled_tools: [read_file, write_file]\n"
         "        tools:\n"
-        "          read_file: auto\n"
-        "          write_file: prompt\n"
+        "          read_file: allow\n"
+        "          write_file: ask\n"
         "    github:\n"
         "      url: https://example.com/mcp\n"
         "      headers:\n"
@@ -810,8 +810,8 @@ def test_load_config_parses_unified_mcp_servers_and_authorization(
     filesystem = config.mcp_policy.servers["filesystem"]
     assert filesystem.policy == "balanced"
     assert filesystem.enabled_tools == ("read_file", "write_file")
-    assert filesystem.tools["read_file"] == MCPToolOverride("auto")
-    assert filesystem.tools["write_file"] == MCPToolOverride("prompt")
+    assert filesystem.tools["read_file"] == MCPToolOverride("allow")
+    assert filesystem.tools["write_file"] == MCPToolOverride("ask")
     assert (
         config.mcp_policy.servers["github"].tools["delete_repository"].approval
         == "deny"
@@ -884,7 +884,7 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
         "      authorization:\n"
         "        trusted: true\n"
         "        tools:\n"
-        "          search_issues: auto\n",
+        "          search_issues: allow\n",
         encoding="utf-8",
     )
     project_config.write_text(
@@ -893,7 +893,7 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
         "    github:\n"
         "      authorization:\n"
         "        tools:\n"
-        "          create_issue: prompt\n",
+        "          create_issue: ask\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
@@ -1003,19 +1003,19 @@ def test_unified_mcp_rejects_malformed_topology(
         ("        tools: []\n", "tools must be a mapping"),
         (
             "        tools:\n          search_issues: []\n",
-            "search_issues.*auto \\| prompt \\| deny",
+                "search_issues.*allow \\| ask \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            unexpected: true\n",
-            "search_issues.*auto \\| prompt \\| deny",
+                "search_issues.*allow \\| ask \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            effect: maybe\n",
-            "auto \\| prompt \\| deny",
+                "allow \\| ask \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            approval: sometimes\n",
-            "auto \\| prompt \\| deny",
+                "allow \\| ask \\| deny",
         ),
     ],
 )

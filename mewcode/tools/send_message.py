@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -18,11 +18,33 @@ log = logging.getLogger(__name__)
 
 
 class SendMessageParams(BaseModel):
-    to: str
-    message: str
-    summary: str = ""
-    message_type: str = "text"
-    metadata: dict[str, Any] | None = None
+    to: str = Field(
+        description=(
+            "Recipient teammate name or agent ID. Use '*' to broadcast to every "
+            "other member of the current team."
+        )
+    )
+    message: str = Field(description="Message content to deliver to the recipient.")
+    summary: str = Field(
+        default="",
+        description=(
+            "Short 5-10 word summary. Required when message_type is 'text'; "
+            "optional for structured shutdown messages."
+        ),
+    )
+    message_type: str = Field(
+        default="text",
+        description=(
+            "Message kind: 'text', 'shutdown_request', or 'shutdown_response'."
+        ),
+    )
+    metadata: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional structured metadata attached to the message, such as "
+            "shutdown request or response details."
+        ),
+    )
 
 
 VALID_MESSAGE_TYPES = {"text", "shutdown_request", "shutdown_response"}

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -16,11 +16,26 @@ if TYPE_CHECKING:
 
 
 class TaskCreateParams(BaseModel):
-    title: str
-    description: str = ""
-    assignee: str = ""
-    blocks: list[str] | None = None
-    blocked_by: list[str] | None = None
+    title: str = Field(description="Short title for the new shared task.")
+    description: str = Field(
+        default="",
+        description="Optional detailed task instructions or acceptance criteria.",
+    )
+    assignee: str = Field(
+        default="",
+        description=(
+            "Optional teammate name to assign. Leave empty to create an "
+            "unassigned task."
+        ),
+    )
+    blocks: list[str] | None = Field(
+        default=None,
+        description="Existing task IDs that this new task prevents from starting.",
+    )
+    blocked_by: list[str] | None = Field(
+        default=None,
+        description="Existing task IDs that must complete before this task can start.",
+    )
 
 
 class TaskCreateTool(Tool):

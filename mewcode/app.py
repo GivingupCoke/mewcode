@@ -52,7 +52,7 @@ from mewcode.commands import (
 from mewcode.commands.completion import CompletionPopup
 from mewcode.commands.handlers import register_all_commands
 from mewcode.config import MCPServerConfig, ProviderConfig
-from mewcode.hooks import HookContext, HookEngine, load_hooks
+from mewcode.hooks import HookContext, HookEngine
 from mewcode.conversation import ConversationManager, Message
 from mewcode.mcp import MCPManager
 from mewcode.memory import (
@@ -737,12 +737,10 @@ class MewCodeApp(App):
             return
 
         work_dir = os.getcwd()
-        home = Path.home()
         checker = PermissionChecker(
             detector=DangerousCommandDetector(),
             sandbox=PathSandbox(work_dir),
             rule_engine=RuleEngine(
-                user_rules_path=home / ".mewcode" / "permissions.yaml",
                 project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
                 local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
             ),
@@ -943,24 +941,25 @@ class MewCodeApp(App):
             lines = [
                 "## Available Sub-Agent Types",
                 "",
-                "Use the Agent tool with subagent_type parameter to delegate tasks:",
+                "Use the Agent tool with subagent_type to select a role and "
+                "context_mode to select its context:",
                 "",
             ]
             for agent_type, when_to_use in agent_catalog:
                 lines.append(f"- **{agent_type}**: {when_to_use}")
-            if self._enable_fork:
-                lines.append("")
-                lines.append(
-                    "Leave subagent_type empty to fork the current conversation "
-                    "(inherits full dialog history)."
-                )
             lines.append("")
             lines.append(
-                "IMPORTANT: Sub-agents run in the background. "
-                "After calling the Agent tool, you will get a task ID immediately. "
-                "Do NOT wait, sleep, or poll for the result. "
-                "Simply report the task ID to the user and end your turn. "
-                "The system will automatically notify when the task completes."
+                "context_mode='fresh' (default) starts an independent conversation; "
+                "context_mode='fork' inherits the current conversation and requires "
+                "enable_fork=true."
+            )
+            lines.append("")
+            lines.append(
+                "Forked agents, explicitly background agents, and roles configured "
+                "for background execution return a task ID immediately; fresh "
+                "foreground agents return their result inline. When a task ID is "
+                "returned, do not wait, sleep, or poll; report it to the user and "
+                "let the system deliver the completion notification."
             )
             self.agent.set_agent_catalog("\n".join(lines), catalog_list=agent_catalog)
 
@@ -976,16 +975,6 @@ class MewCodeApp(App):
 
         self.registry.register(SyntheticOutputTool())
         self.agent._team_manager = self.team_manager
-
-        if self.hook_engine:
-            self._start_background_task(
-                lambda: self.hook_engine.run_hooks(
-                    "startup", HookContext(event_name="startup")
-                ),
-                name="hook:startup",
-                kind=TaskKind.HOOK,
-                key="hook:startup",
-            )
 
         if self._mcp_server_configs:
             self._mcp_init_task = self._start_background_task(

@@ -91,6 +91,49 @@ prefix_rule(pattern=["mew", "destroy"], decision="forbidden")
 
         assert decision.effect == expected
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c 'mew --version > output.txt'",
+            "bash -c 'mew --version && echo changed'",
+            "bash -c 'mew --version | tee output.txt'",
+        ],
+    )
+    def test_prefix_allow_rejects_complex_inline_shell(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            'prefix_rule(pattern=["bash"], decision="allow")\n',
+        )
+
+        decision = make_checker(tmp_path, rules_dir).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "ask"
+
+    @pytest.mark.parametrize(
+        ("decision_name", "expected"),
+        [("prompt", "ask"), ("forbidden", "deny")],
+    )
+    def test_prefix_prompt_and_forbidden_keep_top_level_matching(
+        self, tmp_path: Path, decision_name: str, expected: str
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            f'prefix_rule(pattern=["bash"], decision="{decision_name}")\n',
+        )
+
+        decision = make_checker(tmp_path, rules_dir).check(
+            Bash(ShellDialect.BASH),
+            {"command": "bash -c 'mew --version > output.txt'"},
+        )
+
+        assert decision.effect == expected
+
     def test_host_executable_restricts_resolved_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -198,6 +241,28 @@ prefix_rule(
 
         assert rule is None
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c 'mew --version > output.txt'",
+            "bash -c 'mew --version && echo changed'",
+            "bash -c 'mew --version | tee output.txt'",
+        ],
+    )
+    def test_complex_inline_shell_cannot_be_persisted_as_prefix(
+        self, command: str
+    ) -> None:
+        assert build_shell_prefix_rule(command, ShellDialect.BASH) is None
+
+    def test_static_inline_shell_can_be_persisted_as_prefix(self) -> None:
+        rule = build_shell_prefix_rule(
+            "bash -c 'mew --version'", ShellDialect.BASH
+        )
+
+        assert rule == PrefixRule(
+            ("bash", "-c", "mew --version"), "allow"
+        )
+
     def test_host_executable_accepts_exact_file_and_rejects_missing_name(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -270,6 +335,97 @@ class TestExecPolicyCompatibility:
         )
 
         decision = checker.check(Bash(ShellDialect.BASH), {"command": "mew --version"})
+
+        assert decision.effect == "allow"
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            ("mew --version > output.txt", "ask"),
+            ("mew --version && echo changed", "ask"),
+        ],
+    )
+    def test_legacy_yaml_allow_does_not_authorize_complex_shell(
+        self, tmp_path: Path, command: str, expected: str
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('- rule: "Bash(mew *)"\n  effect: allow\n', encoding="utf-8")
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": command})
+
+        assert decision.effect == expected
+
+    def test_legacy_yaml_deny_still_matches_complex_shell_text(
+        self, tmp_path: Path
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('- rule: "Bash(mew *)"\n  effect: deny\n', encoding="utf-8")
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        decision = checker.check(
+            Bash(ShellDialect.BASH), {"command": "mew --version > output.txt"}
+        )
+
+        assert decision.effect == "deny"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c 'mew --version > output.txt'",
+            "bash -c 'mew --version && echo changed'",
+            "bash -c 'mew --version | tee output.txt'",
+        ],
+    )
+    def test_legacy_yaml_allow_does_not_authorize_complex_inline_shell(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('- rule: "Bash(bash *)"\n  effect: allow\n', encoding="utf-8")
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": command})
+
+        assert decision.effect == "ask"
+
+    def test_legacy_yaml_allow_keeps_static_inline_shell_compatibility(
+        self, tmp_path: Path
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('- rule: "Bash(bash *)"\n  effect: allow\n', encoding="utf-8")
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        decision = checker.check(
+            Bash(ShellDialect.BASH), {"command": "bash -c 'mew --version'"}
+        )
 
         assert decision.effect == "allow"
 

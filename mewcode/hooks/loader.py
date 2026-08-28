@@ -5,6 +5,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import yaml
+
 from mewcode.hooks.conditions import ConditionParseError, parse_condition
 from mewcode.hooks.events import LifecycleEvent
 from mewcode.hooks.models import Action, Hook
@@ -18,9 +25,201 @@ _REQUIRED_FIELDS: dict[str, list[str]] = {
     "http": ["url"],
 }
 
+MAX_HOOK_CONFIG_BYTES = 256 * 1024
+_PROJECT_FIELDS = frozenset({"version", "hooks"})
+_HOOK_FIELDS = frozenset(
+    {"id", "event", "action", "if", "reject", "once", "async"}
+)
+_ACTION_FIELDS = frozenset(
+    {"type", "command", "message", "url", "method", "body", "headers", "timeout"}
+)
+
 
 class HookConfigError(Exception):
     pass
+
+
+def project_fingerprint(project_root: str | Path) -> str:
+    """Return the stable identity used by persistent project Hook decisions."""
+    root = Path(project_root).expanduser().resolve(strict=False)
+    normalized = os.path.normcase(os.path.normpath(os.fspath(root)))
+    return "sha256:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _condition_payload(condition) -> dict | None:
+    if condition is None:
+        return None
+    return {
+        "logic": condition.logic,
+        "conditions": [
+            {
+                "field": item.field,
+                "operator": item.operator,
+                "value": item.value,
+            }
+            for item in condition.conditions
+        ],
+    }
+
+
+def hook_fingerprint(hook: Hook) -> str:
+    """Hash the canonical semantic Hook, excluding runtime ``executed`` state."""
+    payload = {
+        "id": hook.id,
+        "event": hook.event,
+        "action": {
+            "type": hook.action.type,
+            "command": hook.action.command,
+            "message": hook.action.message,
+            "url": hook.action.url,
+            "method": hook.action.method.upper(),
+            "body": hook.action.body,
+            "headers": dict(sorted(hook.action.headers.items())),
+            "timeout": hook.action.timeout,
+        },
+        "condition": _condition_payload(hook.condition),
+        "reject": hook.reject,
+        "once": hook.once,
+        "async": hook.async_exec,
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _validate_project_hook_entries(raw_hooks: object) -> list[dict]:
+    if not isinstance(raw_hooks, list):
+        raise HookConfigError("hooks must be a list")
+    seen: set[str] = set()
+    validated: list[dict] = []
+    for index, entry in enumerate(raw_hooks):
+        if not isinstance(entry, dict):
+            raise HookConfigError(f"hook #{index + 1}: must be a mapping")
+        unknown = set(entry) - _HOOK_FIELDS
+        if unknown:
+            raise HookConfigError(
+                f"hook #{index + 1}: unknown field(s): "
+                f"{', '.join(sorted(str(field) for field in unknown))}"
+            )
+        hook_id = entry.get("id")
+        if not isinstance(hook_id, str) or not hook_id.strip():
+            raise HookConfigError(f"hook #{index + 1}: id must be a non-empty string")
+        if hook_id in seen:
+            raise HookConfigError(f"hook '{hook_id}': id must be unique")
+        seen.add(hook_id)
+        event = entry.get("event")
+        if not isinstance(event, str) or not event:
+            raise HookConfigError(f"hook '{hook_id}': event must be a non-empty string")
+        for field_name in ("if",):
+            if field_name in entry and not isinstance(entry[field_name], str):
+                raise HookConfigError(
+                    f"hook '{hook_id}': '{field_name}' must be a string"
+                )
+        for field_name in ("reject", "once", "async"):
+            if field_name in entry and not isinstance(entry[field_name], bool):
+                raise HookConfigError(
+                    f"hook '{hook_id}': '{field_name}' must be a boolean"
+                )
+        action = entry.get("action")
+        if not isinstance(action, dict):
+            raise HookConfigError(f"hook '{hook_id}': action must be a mapping")
+        unknown_action = set(action) - _ACTION_FIELDS
+        if unknown_action:
+            raise HookConfigError(
+                f"hook '{hook_id}': unknown action field(s): "
+                f"{', '.join(sorted(str(field) for field in unknown_action))}"
+            )
+        action_type = action.get("type")
+        if not isinstance(action_type, str) or not action_type:
+            raise HookConfigError(
+                f"hook '{hook_id}': action.type must be a non-empty string"
+            )
+        for field_name in ("command", "message", "url", "method", "body"):
+            if field_name in action and not isinstance(action[field_name], str):
+                raise HookConfigError(
+                    f"hook '{hook_id}': action.{field_name} must be a string"
+                )
+        if "headers" in action:
+            headers = action["headers"]
+            if not isinstance(headers, dict) or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in headers.items()
+            ):
+                raise HookConfigError(
+                    f"hook '{hook_id}': action.headers must map strings to strings"
+                )
+        if "timeout" in action:
+            timeout = action["timeout"]
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+                raise HookConfigError(
+                    f"hook '{hook_id}': action.timeout must be a positive integer"
+                )
+        validated.append(entry)
+    return validated
+
+
+def load_project_hooks(project_root: str | Path) -> list[Hook]:
+    """Load the sole project Hook document from ``.mewcode/hooks/hooks.yaml``.
+
+    This entry point is intentionally stricter than the legacy in-memory
+    ``load_hooks`` helper: project files require explicit stable IDs and an
+    exact top-level schema.
+    """
+    root = Path(project_root).expanduser().resolve(strict=False)
+    path = root / ".mewcode" / "hooks" / "hooks.yaml"
+
+    # Check directory links even when the final file is absent.  Otherwise a
+    # broken or empty link to an external directory could be silently treated
+    # as "no hooks" and become a different file on a later run.
+    for component in (path.parent.parent, path.parent):
+        if not component.is_symlink():
+            continue
+        try:
+            resolved_component = component.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise HookConfigError("Hook config symlink cannot be resolved") from exc
+        try:
+            resolved_component.relative_to(root)
+        except ValueError as exc:
+            raise HookConfigError("Hook config symlink escapes the project") from exc
+        if not resolved_component.exists():
+            raise HookConfigError("Hook config symlink target does not exist")
+    if not os.path.lexists(path):
+        return []
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise HookConfigError(f"Hook config cannot be resolved: {path}") from exc
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise HookConfigError("Hook config symlink escapes the project") from exc
+    if not resolved.is_file():
+        raise HookConfigError("Hook config path must be a regular file")
+    try:
+        data = path.read_bytes()
+    except (OSError, UnicodeError) as exc:
+        raise HookConfigError(f"Cannot read Hook config: {path}") from exc
+    if len(data) > MAX_HOOK_CONFIG_BYTES:
+        raise HookConfigError("Hook config file is too large")
+    try:
+        raw = yaml.safe_load(data.decode("utf-8"))
+    except (UnicodeError, yaml.YAMLError) as exc:
+        raise HookConfigError(f"Cannot parse Hook config: {path}") from exc
+    if not isinstance(raw, dict):
+        raise HookConfigError("Hook config must be a mapping")
+    unknown = set(raw) - _PROJECT_FIELDS
+    if unknown:
+        raise HookConfigError(
+            "Hook config has unknown top-level field(s): "
+            f"{', '.join(sorted(str(field) for field in unknown))}"
+        )
+    version = raw.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+        raise HookConfigError("Hook config version must be 1")
+    entries = _validate_project_hook_entries(raw.get("hooks"))
+    return load_hooks(entries)
 
 
 def _identify(entry: dict, index: int) -> str:

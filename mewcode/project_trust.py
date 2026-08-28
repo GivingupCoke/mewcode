@@ -27,6 +27,8 @@ _TRUST_SURFACES = (
     ".mewcode/config.local.yaml",
     ".mewcode/permissions.yaml",
     ".mewcode/permissions.local.yaml",
+    ".mewcode/mcp.yaml",
+    ".mewcode/mcp.local.yaml",
 )
 _TRUST_GLOBS = (
     ".mewcode/rules/*.rules",

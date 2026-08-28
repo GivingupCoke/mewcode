@@ -12,6 +12,11 @@ from typing import TYPE_CHECKING, Any
 from mewcode.permissions.dangerous import DangerousCommandDetector
 from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
 from mewcode.permissions.mcp_policy import MCPToolPolicy
+from mewcode.permissions.protected import (
+    is_exact_project_hook_config_path,
+    is_protected_rule_path,
+    shell_may_modify_protected_rules,
+)
 from mewcode.permissions.resources import AccessKind, is_sensitive_environment
 from mewcode.permissions.rules import RuleEngine, extract_content, extract_path_targets
 from mewcode.permissions.sandbox import PathSandbox
@@ -65,7 +70,11 @@ class PermissionChecker:
         content = extract_content(tool.name, arguments)
         bypass_permissions = self.mode is PermissionMode.BYPASS
         plan_exception = False
-        execution_context = self._execution_context()
+        execution_context = self._execution_context(
+            additional_writable_paths=self._additional_writable_paths(
+                tool, arguments
+            )
+        )
 
         # Layer 0: 识别 Plan 模式的极少数例外，安全边界仍需继续检查。
         if self.mode == PermissionMode.PLAN:
@@ -91,12 +100,6 @@ class PermissionChecker:
                             ),
                         )
 
-        # Layer 1: 高危字符串是所有模式都不能绕过的底线。
-        if tool.name == "Bash":
-            hit, reason = self.detector.detect(content)
-            if hit:
-                return Decision(effect="deny", reason=f"危险命令拦截: {reason}")
-
         # MCP 是外部服务操作，必须在文件/Shell 通用分类之前走独立策略。
         if getattr(tool, "authorization_kind", "generic") == "mcp":
             identity = getattr(tool, "mcp_identity", None)
@@ -113,6 +116,66 @@ class PermissionChecker:
                 execution_context=execution_context,
                 persistence_allowed=mcp_decision.persistence_allowed,
             )
+
+        # Layer 1: 只有极小的灾难命令集合是 bypass 也不能绕过的底线。
+        if tool.name == "Bash":
+            hit, reason = self.detector.detect(content)
+            if hit:
+                return Decision(effect="deny", reason=f"危险命令拦截: {reason}")
+
+        # bypassPermissions 是一个统一的早期放行合约：灾难检查之后，
+        # 不再执行普通路径、规则、敏感资源和控制文件保护。
+        if bypass_permissions:
+            if tool.name == "Bash":
+                preliminary_analysis = analyze_shell_command(
+                    content or "", self.shell_dialect
+                )
+                ast_environment = (
+                    preliminary_analysis.ast.environment_reads
+                    if preliminary_analysis.ast is not None
+                    else ()
+                )
+                resource_environment = tuple(
+                    access.target
+                    for access in preliminary_analysis.accesses
+                    if access.kind is AccessKind.ENV_READ
+                )
+                requested_environment = tuple(
+                    dict.fromkeys((*ast_environment, *resource_environment))
+                )
+                authorized_environment = shell_environment(
+                    self.shell_dialect,
+                    requested_environment,
+                    allow_sensitive_requested=True,
+                )
+                for name in requested_environment:
+                    value = authorized_environment.get(name)
+                    if value is None:
+                        continue
+                    hit, reason = self.detector.detect(value)
+                    if hit:
+                        return Decision(
+                            effect="deny",
+                            reason=f"危险命令拦截（环境变量 {name}）: {reason}",
+                        )
+                execution_context = ToolExecutionContext.from_environment(
+                    authorized_environment,
+                    working_directory=str(self.sandbox.project_root.resolve()),
+                    sandbox_policy=execution_context.sandbox_policy,
+                )
+            return Decision(
+                effect="allow",
+                reason="权限模式 bypassPermissions 放行",
+                execution_context=execution_context,
+            )
+
+        # 权限文件是权限系统自身的安全边界，普通工具不能写入。
+        # ALLOW_ALWAYS 的内部持久化不经过 ToolCall/PermissionChecker 路径。
+        if tool.name in {"WriteFile", "EditFile"} and any(
+            is_protected_rule_path(self._rule_project_root(), target)
+            for target in extract_path_targets(tool.name, arguments)
+        ):
+            return Decision(effect="deny", reason="MewCode 权限规则文件禁止由工具修改")
 
         # Layer 2: 专用工具和 Shell 的文件/环境资源统一授权。
         sensitive_resource = False
@@ -168,6 +231,14 @@ class PermissionChecker:
                 self.shell_dialect,
                 environment=authorized_environment,
             )
+            if shell_may_modify_protected_rules(
+                content or "", shell_analysis, self._rule_project_root()
+            ):
+                return Decision(
+                    effect="deny",
+                    reason="MewCode 权限规则文件禁止由 Shell 工具修改",
+                    execution_context=execution_context,
+                )
             for access in shell_analysis.accesses:
                 if access.kind is AccessKind.FILE_READ:
                     ok, reason = self.sandbox.check(
@@ -333,10 +404,41 @@ class PermissionChecker:
             workspace_root=self.sandbox.project_root,
         )
 
-    def _execution_context(self) -> ToolExecutionContext:
+    def _rule_project_root(self) -> Path:
+        configured = self.rule_engine.project_root
+        return configured or self.sandbox.project_root
+
+    def _additional_writable_paths(
+        self, tool: Tool, arguments: dict[str, Any]
+    ) -> tuple[Path, ...]:
+        if tool.name not in {"WriteFile", "EditFile"}:
+            return ()
+        paths: list[Path] = []
+        for target in extract_path_targets(tool.name, arguments):
+            if not is_exact_project_hook_config_path(
+                self.sandbox.project_root, target
+            ):
+                continue
+            candidate = Path(target).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.sandbox.project_root / candidate
+            paths.append(candidate.resolve(strict=False))
+        return tuple(dict.fromkeys(paths))
+
+    def _execution_context(
+        self,
+        *,
+        additional_writable_paths: tuple[Path, ...] = (),
+    ) -> ToolExecutionContext:
+        policy = self._sandbox_policy()
+        if policy is not None and additional_writable_paths:
+            policy = replace(
+                policy,
+                additional_writable_paths=additional_writable_paths,
+            )
         return ToolExecutionContext(
             working_directory=str(self.sandbox.project_root.resolve()),
-            sandbox_policy=self._sandbox_policy(),
+            sandbox_policy=policy,
         )
 
     def _sandbox_environment(self, environment: dict[str, str]) -> dict[str, str]:

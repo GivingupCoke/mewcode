@@ -10,13 +10,14 @@ import copy
 from mewcode.conversation import ConversationManager, Message, ToolResultBlock
 
 FORK_BOILERPLATE_TAG = "<fork_boilerplate>"
+FORK_CHILD_INSTRUCTIONS_TAG = "<fork_child_instructions>"
 
 FORK_BOILERPLATE = f"""{FORK_BOILERPLATE_TAG}
 你是一个 Fork 出来的工作进程。你不是主 Agent。
 规则（不可协商）：
 1. 不能再 Fork。
 2. 不要对话、不要提问、不要请求确认。
-3. 直接使用工具：读文件、搜索代码、做修改。
+3. 遵守所选角色的职责和可用工具；只执行任务需要且角色允许的操作。
 4. 严格限制在你被分配的任务范围内。
 5. 最终报告控制在 500 字以内，格式如下：
 
@@ -35,6 +36,8 @@ class ForkError(Exception):
 def build_forked_messages(
     conversation: ConversationManager,
     task: str,
+    *,
+    child_instructions: str = "",
 ) -> ConversationManager:
     for msg in conversation.history:
         if FORK_BOILERPLATE_TAG in msg.content:
@@ -82,6 +85,17 @@ def build_forked_messages(
                     )
                 )
 
+    if child_instructions:
+        fork_conv.add_user_message(
+            "<system-reminder>\n"
+            f"{FORK_CHILD_INSTRUCTIONS_TAG}\n"
+            "These instructions define the selected child role and apply only "
+            "to this forked agent. Follow them in addition to the inherited "
+            "project instructions.\n\n"
+            f"{child_instructions}\n"
+            f"</fork_child_instructions>\n"
+            "</system-reminder>"
+        )
+
     fork_conv.add_user_message(f"{FORK_BOILERPLATE}\n\n你的任务：\n{task}")
     return fork_conv
-

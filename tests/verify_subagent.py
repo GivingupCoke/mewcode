@@ -457,6 +457,9 @@ def verify_agent_tool():
     check("必填参数 prompt", params.prompt == "探索项目结构")
     check("必填参数 description", params.description == "代码探索")
     check("可选 subagent_type", params.subagent_type == "Explore")
+    defaults = AgentToolParams(prompt="test", description="test")
+    check("subagent_type 默认角色", defaults.subagent_type == "general-purpose")
+    check("context_mode 默认 fresh", defaults.context_mode == "fresh")
     check("可选 model", params.model == "haiku")
     check("可选 run_in_background", params.run_in_background is True)
     check("可选 name", params.name == "my-explore")
@@ -467,6 +470,13 @@ def verify_agent_tool():
     check("prompt 是 required", "prompt" in required)
     check("description 是 required", "description" in required)
     check("subagent_type 不是 required", "subagent_type" not in required)
+    check("context_mode 不是 required", "context_mode" not in required)
+    check("Agent 参数拒绝未知字段", schema.get("additionalProperties") is False)
+    check(
+        "context_mode schema 说明 fresh/fork",
+        "fresh" in schema["properties"]["context_mode"]["description"]
+        and "fork" in schema["properties"]["context_mode"]["description"],
+    )
 
     # worktree 未实现
     params_wt = AgentToolParams(

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from mewcode.config import ConfigError, UntrustedProjectError, load_config
 from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
-from mewcode.hooks import HookConfigError, HookEngine, load_hooks
+from mewcode.hooks import HookConfigError, HookEngine, HookStateStore, load_project_hooks
 from mewcode.permissions import PermissionMode
 from mewcode.sandbox import SandboxManager, SandboxUnavailableError
 
@@ -97,7 +97,7 @@ def main() -> None:
         config.providers = [selected]
 
     try:
-        hooks = load_hooks(config.raw_hooks)
+        hooks = load_project_hooks(project_root)
     except HookConfigError as e:
         print(f"Hook config error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -133,6 +133,9 @@ def main() -> None:
             sandbox_policy=sandbox_manager.policy_for(permission_mode),
             working_directory=Path.cwd(),
             shell_dialect=config.shell_dialect,
+            authorization_required=True,
+            project_root=project_root,
+            state_store=HookStateStore(),
         )
         if hooks
         else None
@@ -311,7 +314,6 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     checker = PermissionChecker(
         detector=DangerousCommandDetector(), sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
-            user_rules_path=Path.home() / ".mewcode" / "permissions.yaml",
             project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
             local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
         ), mode=permission_mode, shell_dialect=config.shell_dialect,
@@ -408,7 +410,11 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     if agent_catalog:
         agent.set_agent_catalog(
             "## Available Sub-Agent Types\n\n"
-            + "\n".join(f"- {name}: {desc}" for name, desc in agent_catalog),
+            + "\n".join(f"- {name}: {desc}" for name, desc in agent_catalog)
+            + "\n\nUse subagent_type to select a role. context_mode='fresh' "
+            "(default) starts without parent conversation history; "
+            "context_mode='fork' inherits the current conversation and requires "
+            "enable_fork=true.",
             catalog_list=agent_catalog,
         )
     mcp_manager = None
@@ -450,10 +456,6 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     command_registry.register_sync(create_trace_command(trace_manager, agent.agent_id))
     register_skill_commands(command_registry, skill_loader, skill_executor)
     try:
-        if hook_engine is not None:
-            from mewcode.hooks import HookContext
-
-            await hook_engine.run_hooks("startup", HookContext(event_name="startup"))
         await LineTerminalRunner(
             agent,
             session=session,
@@ -538,14 +540,11 @@ async def _run_prompt(
         if child_context is not None
         else work_dir
     )
-    home = Path.home()
-
     mcp_policy = MCPToolPolicy(config.mcp_policy)
     checker = PermissionChecker(
         detector=DangerousCommandDetector(),
         sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
-            user_rules_path=home / ".mewcode" / "permissions.yaml",
             project_rules_path=Path(project_root) / ".mewcode" / "permissions.yaml",
             local_rules_path=Path(project_root) / ".mewcode" / "permissions.local.yaml",
         ),

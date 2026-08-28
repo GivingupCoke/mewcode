@@ -448,6 +448,18 @@ class TestCoordinatorMode:
         assert "Implementation" in prompt
         assert "Verification" in prompt
 
+    def test_system_prompt_explains_context_mode(self):
+        prompt = get_coordinator_system_prompt()
+        assert "subagent_type" in prompt
+        assert "context_mode=\"fresh\"" in prompt
+        assert "context_mode=\"fork\"" in prompt
+        assert "or omit subagent_type" not in prompt.lower()
+        assert "subagent_type `worker`" not in prompt
+        assert "subagent_type `general-purpose`" in prompt
+        assert "If Agent returns a Task ID" in prompt
+        assert "inline fresh result" in prompt
+        assert "Workers are async" not in prompt
+
     def test_system_prompt_anti_pattern(self):
         prompt = get_coordinator_system_prompt()
         assert "based on your findings" in prompt.lower()

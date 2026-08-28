@@ -38,6 +38,22 @@ MewCode 当前以本机 WSL2 中的 Linux 环境作为主要开发和验证环�
 - 原生 Windows 当前没有 restricted-token/ACL 或 AppContainer 运行时后端；Windows 上的路径检查和 Shell 静态分析不能被描述为 OS 级系统沙箱，也不能用 Linux Bubblewrap 测试结果代替 Windows 沙箱验证。
 - 从 WSL 启动时必须使用 Linux 的 `python`/`mewcode`，不得调用 `python.exe` 等 Windows 可执行文件，否则平台会被识别为 Windows 并失去 Bubblewrap 强制隔离。
 
+## 外部参考源码
+
+`external-references/` 保存可供 MewCode 设计、实现和安全分析参考的外部项目源码：
+
+- `external-references/openai-codex/`：OpenAI Codex CLI 源码，可用于参考 Agent 执行链、审批策略、Shell 策略与系统沙箱等实现。
+- `external-references/harness/`：Harness 源码，可用于参考 Agent harness、任务执行和相关基础设施设计。
+
+这些目录不是 MewCode 产品源码。默认只读，不直接修改，不把其中代码复制为本项目实现，也不纳入 MewCode 的格式化、静态检查、测试、覆盖率统计或提交范围。引用其设计时，应结合 MewCode 当前调用链和安全边界独立验证；描述行为差异时要明确区分外部项目与 MewCode，不能把参考源码中的行为当作本项目已实现或已验证的事实。
+
+## Git 提交策略
+
+- 以功能模块或一个完整工程问题为基本提交单位。实现、测试、文档和风险验证基本完成后，Agent 应主动提醒用户是否需要提交。
+- 未获得用户明确授权前不得创建提交或推送。用户授权提交后，默认把该模块相关的实现、测试和文档作为整体提交，不必为了保留过细的过程拆成多个提交。
+- 当工作区同时包含多个已经完成的模块时，只有用户明确要求“一并提交”或等价表述后，才能把这些模块放进同一次提交；否则仍需排除与当前模块无关的用户改动。
+- 提交前必须检查 `git status`、暂存差异和与风险相匹配的测试结果，提交信息应概括最终完成的模块。创建本地提交不等于授权 `git push`、创建 PR 或合并。
+
 ## Codex Agent 路由
 
 项目默认使用 GPT-5.6 Luna。需要多 Agent 协作时，主 Agent 只负责协调、调用角色、整合结果和与用户沟通，并按以下顺序路由：

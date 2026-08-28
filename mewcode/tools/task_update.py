@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -16,12 +16,36 @@ if TYPE_CHECKING:
 
 
 class TaskUpdateParams(BaseModel):
-    task_id: str
-    status: str | None = None
-    assignee: str | None = None
-    description: str | None = None
-    add_blocks: list[str] | None = None
-    add_blocked_by: list[str] | None = None
+    task_id: str = Field(description="ID of the shared task to update.")
+    status: str | None = Field(
+        default=None,
+        description=(
+            "New task status: 'pending', 'in_progress', 'completed', or 'blocked'. "
+            "Omit to leave the status unchanged."
+        ),
+    )
+    assignee: str | None = Field(
+        default=None,
+        description=(
+            "New assignee teammate name. Use an empty string to unassign the task; "
+            "omit to leave the assignee unchanged."
+        ),
+    )
+    description: str | None = Field(
+        default=None,
+        description=(
+            "Replacement task description. Use an empty string to clear it; omit "
+            "to leave it unchanged."
+        ),
+    )
+    add_blocks: list[str] | None = Field(
+        default=None,
+        description="Task IDs to add to the set of tasks blocked by this task.",
+    )
+    add_blocked_by: list[str] | None = Field(
+        default=None,
+        description="Task IDs to add as prerequisites that block this task.",
+    )
 
 
 VALID_STATUSES = {"pending", "in_progress", "completed", "blocked"}

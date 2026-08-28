@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -16,8 +16,19 @@ if __import__("typing").TYPE_CHECKING:
 
 
 class ToolSearchParams(BaseModel):
-    query: str
-    max_results: int = 5
+    query: str = Field(
+        description=(
+            "Tool search query. Use 'select:<name>[,<name>...]' to load exact "
+            "deferred tool names, or use keywords to search by relevance."
+        )
+    )
+    max_results: int = Field(
+        default=5,
+        description=(
+            "Maximum number of relevance-search results to return. This limit is "
+            "not used when query selects exact tool names."
+        ),
+    )
 
 
 class ToolSearchTool(Tool):

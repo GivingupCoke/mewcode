@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -17,8 +17,17 @@ if TYPE_CHECKING:
 
 
 class TeamCreateParams(BaseModel):
-    team_name: str
-    description: str = ""
+    team_name: str = Field(
+        description=(
+            "Requested base name for the new team. It may be sanitized or given a "
+            "numeric suffix for uniqueness; use the actual team name returned by "
+            "TeamCreate in later team-scoped tool calls."
+        ),
+    )
+    description: str = Field(
+        default="",
+        description="Optional human-readable summary of the team's shared objective.",
+    )
 
 
 class TeamCreateTool(Tool):

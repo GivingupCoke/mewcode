@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 class TaskGetParams(BaseModel):
-    task_id: str
+    task_id: str = Field(description="ID of the shared task to retrieve.")
 
 
 class TaskGetTool(Tool):

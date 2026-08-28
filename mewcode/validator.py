@@ -60,6 +60,7 @@ def validate_providers(raw_providers: list) -> list[dict]:
         raise ConfigError("At least one provider must be configured")
 
     providers: list[dict] = []
+    provider_names: set[str] = set()
     for i, entry in enumerate(raw_providers):
         if not isinstance(entry, dict):
             raise ConfigError(f"Provider #{i + 1}: must be a mapping")
@@ -67,6 +68,13 @@ def validate_providers(raw_providers: list) -> list[dict]:
         missing = [f for f in ("name", "protocol", "base_url", "model") if f not in entry]
         if missing:
             raise ConfigError(f"Provider #{i + 1}: missing fields: {', '.join(missing)}")
+
+        name = entry["name"]
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"Provider #{i + 1}: name must be a non-empty string")
+        if name in provider_names:
+            raise ConfigError(f"Provider #{i + 1}: provider name must be unique")
+        provider_names.add(name)
 
         protocol = entry["protocol"]
         if protocol not in VALID_PROTOCOLS:
@@ -97,7 +105,7 @@ def validate_providers(raw_providers: list) -> list[dict]:
 
         providers.append(
             {
-                "name": entry["name"],
+                "name": name,
                 "protocol": protocol,
                 "base_url": entry["base_url"],
                 "model": entry["model"],
@@ -109,6 +117,51 @@ def validate_providers(raw_providers: list) -> list[dict]:
         )
 
     return providers
+
+
+def validate_provider_models(raw_provider_models: object) -> list[dict[str, str]]:
+    """Validate project-only model overrides without exposing field values."""
+    if not isinstance(raw_provider_models, list):
+        raise ConfigError("'provider_models' must be a list")
+
+    provider_models: list[dict[str, str]] = []
+    provider_names: set[str] = set()
+    allowed_fields = {"name", "model"}
+    for i, entry in enumerate(raw_provider_models):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"Provider model override #{i + 1}: must be a mapping")
+
+        extra_fields = set(entry) - allowed_fields
+        if extra_fields:
+            field = sorted(str(name) for name in extra_fields)[0]
+            raise ConfigError(
+                f"Provider model override #{i + 1}: unknown field '{field}'"
+            )
+        missing_fields = allowed_fields - set(entry)
+        if missing_fields:
+            field = sorted(missing_fields)[0]
+            raise ConfigError(
+                f"Provider model override #{i + 1}: missing field '{field}'"
+            )
+
+        name = entry["name"]
+        model = entry["model"]
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(
+                f"Provider model override #{i + 1}: name must be a non-empty string"
+            )
+        if not isinstance(model, str) or not model.strip():
+            raise ConfigError(
+                f"Provider model override #{i + 1}: model must be a non-empty string"
+            )
+        if name in provider_names:
+            raise ConfigError(
+                f"Provider model override #{i + 1}: provider name must be unique"
+            )
+        provider_names.add(name)
+        provider_models.append({"name": name, "model": model})
+
+    return provider_models
 
 
 def validate_permission_mode(mode: str) -> str:
@@ -195,7 +248,8 @@ def validate_mcp_servers(raw_mcp: list | dict | None) -> list[dict]:
     return servers
 
 
-_MCP_APPROVALS = {"auto", "prompt", "deny"}
+_MCP_APPROVALS = {"allow", "ask", "deny", "auto", "prompt"}
+_MCP_APPROVAL_ALIASES = {"auto": "allow", "prompt": "ask"}
 _MCP_POLICIES = {"cautious", "balanced", "service_hints"}
 _MCP_MIGRATION_EXAMPLE = (
     "\nMigration example:\n"
@@ -209,8 +263,8 @@ _MCP_MIGRATION_EXAMPLE = (
     "        policy: balanced\n"
     "        disabled_tools: [delete_file]\n"
     "        tools:\n"
-    "          read_file: auto\n"
-    "          write_file: prompt\n"
+    "          read_file: allow\n"
+    "          write_file: ask\n"
     "          delete_file: deny"
 )
 
@@ -218,10 +272,10 @@ _MCP_MIGRATION_EXAMPLE = (
 def _validate_mcp_approval(value: object, field: str) -> str:
     if not isinstance(value, str) or value not in _MCP_APPROVALS:
         raise ConfigError(
-            f"'{field}' must be one of: auto | prompt | deny"
+            f"'{field}' must be one of: allow | ask | deny"
             + _MCP_MIGRATION_EXAMPLE
         )
-    return value
+    return _MCP_APPROVAL_ALIASES.get(value, value)
 
 
 def _validate_mcp_service_policy(value: object, field: str) -> str:
@@ -320,7 +374,7 @@ def validate_mcp_policy(raw_policy: object, *, project_layer: bool = False) -> d
             if not isinstance(raw_tool, str):
                 raise ConfigError(
                     f"MCP policy tool '{server_name}.{tool_name}' must be one of: "
-                    "auto | prompt | deny; effect is now classified internally"
+                    "allow | ask | deny; effect is now classified internally"
                     + _MCP_MIGRATION_EXAMPLE
                 )
             approval = _validate_mcp_approval(
@@ -415,13 +469,109 @@ def validate_unified_mcp(raw_mcp: object, *, project_layer: bool = False) -> dic
     }
 
 
-def validate_hooks(raw_hooks: list | None) -> list:
-    """校验 hooks 配置段。"""
-    if raw_hooks is None:
-        return []
-    if not isinstance(raw_hooks, list):
-        raise ConfigError("'hooks' must be a list of hook definitions")
-    return raw_hooks
+_MCP_FILE_FIELDS = {"version", "default_policy", "servers"}
+_MCP_FILE_SERVER_FIELDS = {"command", "args", "url", "headers", "env", "authorization"}
+
+
+def validate_mcp_file_structure(raw: object, *, project_layer: bool = False) -> dict:
+    """Validate the standalone ``mcp.yaml`` schema.
+
+    Standalone MCP files intentionally contain only MCP data at the document
+    root.  They use the same connection and authorization shapes as the
+    legacy ``config.yaml:mcp`` block, but do not permit the legacy wrapper or
+    the unscoped ``trusted`` flag.  Server trust is established separately by
+    the MCP trust store.
+    """
+    if not isinstance(raw, dict):
+        raise ConfigError("MCP config must be a mapping")
+
+    unknown_fields = set(raw) - _MCP_FILE_FIELDS
+    if unknown_fields:
+        name = sorted(str(field) for field in unknown_fields)[0]
+        if name == "mcp":
+            raise ConfigError(
+                "Standalone mcp.yaml must use top-level version/default_policy/servers; "
+                "do not nest the configuration under 'mcp'"
+            )
+        raise ConfigError(
+            f"MCP config has unknown top-level field '{name}'; "
+            "expected version, default_policy, or servers"
+        )
+
+    if "version" not in raw:
+        raise ConfigError("MCP config must contain top-level 'version'")
+    version = raw["version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ConfigError("MCP config 'version' must be integer 1")
+    if version != 1:
+        raise ConfigError(f"Unsupported MCP config version {version}; expected 1")
+
+    default_policy = _validate_mcp_service_policy(
+        raw.get("default_policy", "cautious"),
+        "default_policy",
+    )
+    raw_servers = raw.get("servers", {})
+    if not isinstance(raw_servers, dict):
+        raise ConfigError("MCP config 'servers' must be a mapping")
+
+    connections: list[dict] = []
+    policy_servers: dict[str, object] = {}
+    declared_servers: list[str] = []
+    for server_name, raw_server in raw_servers.items():
+        if not isinstance(server_name, str) or not server_name:
+            raise ConfigError("MCP server names must be non-empty strings")
+        if not isinstance(raw_server, dict):
+            raise ConfigError(f"MCP server '{server_name}' must be a mapping")
+
+        unknown_server_fields = set(raw_server) - _MCP_FILE_SERVER_FIELDS
+        if unknown_server_fields:
+            name = sorted(str(field) for field in unknown_server_fields)[0]
+            raise ConfigError(
+                f"MCP server '{server_name}' has unknown field '{name}'"
+            )
+
+        declared_servers.append(server_name)
+        connection = {
+            name: value
+            for name, value in raw_server.items()
+            if name in {"command", "args", "url", "headers", "env"}
+        }
+        if connection:
+            connections.extend(validate_mcp_servers({server_name: connection}))
+
+        if "authorization" not in raw_server:
+            if not connection:
+                raise ConfigError(
+                    f"MCP server '{server_name}' must define a connection or authorization"
+                )
+            continue
+
+        authorization = raw_server["authorization"]
+        if not isinstance(authorization, dict):
+            raise ConfigError(
+                f"MCP server '{server_name}'.authorization must be a mapping"
+            )
+        if "trusted" in authorization:
+            raise ConfigError(
+                f"Standalone mcp.yaml cannot set MCP server '{server_name}'.trusted; "
+                "trust is managed by the MCP trust store"
+            )
+        policy_servers[server_name] = authorization
+
+    # Reuse the established policy validator so aliases are canonicalized in
+    # exactly the same way as the legacy compatibility path.  The trusted
+    # field was rejected above, so this call always yields trusted=None.
+    raw_policy: dict[str, object] = {"servers": policy_servers}
+    if "default_policy" in raw:
+        raw_policy["default_policy"] = raw["default_policy"]
+    policy = validate_mcp_policy(raw_policy, project_layer=project_layer)
+    return {
+        "version": version,
+        "servers": connections,
+        "policy": policy,
+        "policy_explicit": "default_policy" in raw or bool(policy_servers),
+        "declared_servers": declared_servers,
+    }
 
 
 def validate_bool_field(value: object, field_name: str) -> bool:
@@ -478,14 +628,23 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
     返回的字典包含 providers、permission_mode、shell_dialect、MCP 连接与
-    授权配置、hooks、worktree 和 Agent/团队功能开关。
+    授权配置、worktree 和 Agent/团队功能开关。
     """
     if not isinstance(raw, dict):
         raise ConfigError("Config must be a mapping")
+    if "hooks" in raw:
+        raise ConfigError(
+            "Legacy 'hooks' configuration is no longer supported; migrate to "
+            "<project>/.mewcode/hooks/hooks.yaml"
+        )
     if project_layer and "providers" in raw:
         raise ConfigError(
             "project configuration cannot declare 'providers'; configure providers "
             "and API keys only in ~/.mewcode/config.yaml"
+        )
+    if not project_layer and "provider_models" in raw:
+        raise ConfigError(
+            "'provider_models' is only allowed in project configuration"
         )
     if not project_layer and "providers" not in raw:
         raise ConfigError("Config must contain a 'providers' list")
@@ -519,6 +678,11 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
 
     return {
         "providers": validate_providers(raw["providers"]) if "providers" in raw else [],
+        "provider_models": (
+            validate_provider_models(raw["provider_models"])
+            if "provider_models" in raw
+            else []
+        ),
         "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
         "sandbox": validate_sandbox(raw.get("sandbox")),
         "shell_dialect": validate_shell_dialect(
@@ -528,7 +692,6 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
         "mcp_policy": mcp_policy,
         "mcp_policy_explicit": mcp_policy_explicit,
         "mcp_declared_servers": mcp_declared_servers,
-        "hooks": validate_hooks(raw.get("hooks")),
         "enable_fork": validate_bool_field(raw.get("enable_fork", False), "enable_fork"),
         "enable_verification_agent": validate_bool_field(
             raw.get("enable_verification_agent", False), "enable_verification_agent"

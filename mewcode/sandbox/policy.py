@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+import tempfile
 
 
 class SandboxMode(str, Enum):
@@ -23,6 +24,7 @@ class SandboxPolicy:
     workspace_roots: tuple[Path, ...]
     session_tmp: Path
     protected_paths: tuple[Path, ...] = ()
+    protected_directories: tuple[Path, ...] = ()
     deny_read: tuple[Path, ...] = ()
     additional_writable_paths: tuple[Path, ...] = ()
     network_access: bool = False
@@ -44,11 +46,26 @@ class SandboxPolicy:
         )
 
     @classmethod
-    def unrestricted(cls, cwd: str | Path) -> SandboxPolicy:
+    def unrestricted(
+        cls,
+        cwd: str | Path,
+        *,
+        session_tmp: str | Path | None = None,
+    ) -> SandboxPolicy:
         root = Path(cwd).expanduser().resolve(strict=False)
+        temp_root = (
+            Path(session_tmp).expanduser().resolve(strict=False)
+            if session_tmp is not None
+            else Path(tempfile.mkdtemp(prefix="mewcode-full-access-"))
+        )
+        if temp_root == root:
+            raise ValueError("full-access session_tmp must be dedicated to the session")
         return cls(
             workspace_roots=(root,),
-            session_tmp=root,
+            session_tmp=temp_root,
+            protected_paths=(),
+            protected_directories=(),
+            deny_read=(),
             network_access=True,
             mode=SandboxMode.FULL_ACCESS,
         )

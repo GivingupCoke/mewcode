@@ -43,6 +43,10 @@ _ENV_KEY_MAP = {
 
 _ENV_VAR_RE = re.compile(r"\$\{([^}]+)\}")
 
+_MCP_CONNECTION_SOURCE_USER = "user"
+_MCP_CONNECTION_SOURCE_PROJECT = "project"
+_MCP_CONNECTION_SOURCE_PROJECT_LOCAL = "project_local"
+
 
 @dataclass
 class ProviderConfig:
@@ -174,21 +178,38 @@ class AppConfig:
         default_factory=MCPPolicyPresence, repr=False
     )
     mcp_declared_servers: set[str] = field(default_factory=set, repr=False)
-    raw_hooks: list[dict] = field(default_factory=list)
+    # Track where each concrete connection came from.  A project layer may
+    # replace its own shared connection from mcp.yaml in mcp.local.yaml, but
+    # neither project layer may replace a user-owned connection.
+    mcp_connection_sources: dict[str, str] = field(default_factory=dict, repr=False)
     enable_fork: bool = False
     enable_verification_agent: bool = False
     worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
+    provider_models: list[dict[str, str]] = field(default_factory=list, repr=False)
 
 
-def _load_single_file(path: Path, *, project_layer: bool = False) -> AppConfig:
+def _load_single_file(
+    path: Path,
+    *,
+    project_layer: bool = False,
+    include_mcp: bool = True,
+    mcp_connection_source: str = _MCP_CONNECTION_SOURCE_USER,
+) -> AppConfig:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
         raise ConfigError(f"Failed to parse config {path}: {e}") from e
 
-    validated = validate_config_structure(raw, project_layer=project_layer)
+    validation_raw = raw
+    if not include_mcp and isinstance(raw, dict):
+        # A sibling standalone mcp.yaml is authoritative for this config
+        # layer.  Keep validating all other fields (including removed legacy
+        # mcp_servers/mcp_policy sections) instead of silently accepting an
+        # unrelated old schema.
+        validation_raw = {key: value for key, value in raw.items() if key != "mcp"}
+    validated = validate_config_structure(validation_raw, project_layer=project_layer)
 
     providers = [
         ProviderConfig(
@@ -259,6 +280,7 @@ def _load_single_file(path: Path, *, project_layer: bool = False) -> AppConfig:
 
     return AppConfig(
         providers=providers,
+        provider_models=validated["provider_models"],
         permission_mode=validated["permission_mode"],
         permission_mode_explicit="permission_mode" in raw,
         shell_dialect=ShellDialect(validated["shell_dialect"]),
@@ -273,7 +295,9 @@ def _load_single_file(path: Path, *, project_layer: bool = False) -> AppConfig:
         mcp_policy_explicit=validated["mcp_policy_explicit"],
         mcp_policy_presence=mcp_policy_presence,
         mcp_declared_servers=set(validated["mcp_declared_servers"]),
-        raw_hooks=validated["hooks"],
+        mcp_connection_sources={
+            server.name: mcp_connection_source for server in mcp_servers
+        },
         enable_fork=validated["enable_fork"],
         enable_verification_agent=validated["enable_verification_agent"],
         worktree=worktree_cfg,
@@ -282,9 +306,85 @@ def _load_single_file(path: Path, *, project_layer: bool = False) -> AppConfig:
     )
 
 
+def _apply_mcp_layer(
+    config: AppConfig,
+    layer: object,
+    *,
+    mcp_connection_source: str = _MCP_CONNECTION_SOURCE_USER,
+) -> AppConfig:
+    """Copy a validated standalone MCP layer into the runtime AppConfig."""
+    raw_mcp_policy = layer.policy
+    config.mcp_servers = [
+        MCPServerConfig(
+            name=server["name"],
+            command=server["command"],
+            args=server["args"],
+            url=server["url"],
+            headers=server["headers"],
+            env=server["env"],
+        )
+        for server in layer.servers
+    ]
+    config.mcp_policy = MCPPolicyConfig(
+        default_policy=raw_mcp_policy["default_policy"],
+        servers={
+            server_name: MCPServerPolicyConfig(
+                trusted=server["trusted"],
+                policy=server["policy"],
+                enabled_tools=(
+                    tuple(server["enabled_tools"])
+                    if server["enabled_tools"] is not None
+                    else None
+                ),
+                disabled_tools=tuple(server["disabled_tools"]),
+                tools={
+                    tool_name: MCPToolOverride(approval)
+                    for tool_name, approval in server["tools"].items()
+                },
+            )
+            for server_name, server in raw_mcp_policy["servers"].items()
+        },
+    )
+    config.mcp_policy_presence = MCPPolicyPresence(
+        default_policy=raw_mcp_policy["default_policy_explicit"],
+        servers={
+            server_name: MCPServerPolicyPresence(
+                trusted=server["trusted_explicit"],
+                policy=server["policy_explicit"],
+                enabled_tools=server["enabled_tools_explicit"],
+                disabled_tools=server["disabled_tools_explicit"],
+            )
+            for server_name, server in raw_mcp_policy["servers"].items()
+        },
+    )
+    config.mcp_policy_explicit = layer.policy_explicit
+    config.mcp_declared_servers = set(layer.declared_servers)
+    config.mcp_connection_sources = {
+        server["name"]: mcp_connection_source for server in layer.servers
+    }
+    return config
+
+
+def _load_mcp_layer(path: Path, *, project_layer: bool) -> object:
+    # Import lazily because mewcode.mcp.__init__ exposes MCPManager, which
+    # imports this module's MCPServerConfig during package initialization.
+    from mewcode.mcp.config_loader import load_mcp_config
+
+    return load_mcp_config(path, project_layer=project_layer)
+
+
 def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     if override.providers:
         base.providers = override.providers
+    if override.provider_models:
+        providers_by_name = {provider.name: provider for provider in base.providers}
+        for provider_model in override.provider_models:
+            provider = providers_by_name.get(provider_model["name"])
+            if provider is None:
+                raise ConfigError(
+                    "project provider_models references an unknown user provider"
+                )
+            provider.model = provider_model["model"]
     if override.permission_mode_explicit:
         if override.permission_mode == "bypassPermissions":
             raise ConfigError(
@@ -321,14 +421,35 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     if override.mcp_servers:
         by_name = {s.name: i for i, s in enumerate(base.mcp_servers)}
         for s in override.mcp_servers:
+            override_source = override.mcp_connection_sources.get(
+                s.name, _MCP_CONNECTION_SOURCE_PROJECT
+            )
             if s.name in by_name:
+                existing_source = base.mcp_connection_sources.get(
+                    s.name, _MCP_CONNECTION_SOURCE_USER
+                )
+                if (
+                    existing_source == _MCP_CONNECTION_SOURCE_PROJECT
+                    and override_source == _MCP_CONNECTION_SOURCE_PROJECT_LOCAL
+                ):
+                    # Keep the original position for deterministic server
+                    # ordering while replacing only the project connection.
+                    base.mcp_servers[by_name[s.name]] = s
+                    base.mcp_connection_sources[s.name] = override_source
+                    continue
+                if existing_source == _MCP_CONNECTION_SOURCE_USER:
+                    raise ConfigError(
+                        "project configuration cannot override a user MCP connection: "
+                        f"{s.name}"
+                    )
                 raise ConfigError(
-                    "project configuration cannot override a user MCP connection: "
+                    "project configuration cannot redefine an MCP connection: "
                     f"{s.name}"
                 )
             else:
                 base.mcp_servers.append(s)
                 by_name[s.name] = len(base.mcp_servers) - 1
+                base.mcp_connection_sources[s.name] = override_source
 
     if override.mcp_policy_explicit:
         merged_default = (
@@ -440,7 +561,6 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
         base.mcp_policy_explicit = True
     base.mcp_declared_servers.update(override.mcp_declared_servers)
 
-    base.raw_hooks.extend(override.raw_hooks)
     if override.enable_fork:
         base.enable_fork = True
     if override.enable_verification_agent:
@@ -472,16 +592,37 @@ def load_config(
     if path is not None:
         if not path.exists():
             raise ConfigError(f"Config file not found: {path}")
-        return _validate_final_mcp_config(_load_single_file(path))
+        path = Path(path)
+        sibling_mcp = None
+        if path.name == "config.yaml":
+            sibling_mcp = path.with_name("mcp.yaml")
+        elif path.name == "config.local.yaml":
+            sibling_mcp = path.with_name("mcp.local.yaml")
+        has_standalone_mcp = sibling_mcp is not None and sibling_mcp.is_file()
+        config = _load_single_file(
+            path,
+            include_mcp=not has_standalone_mcp,
+            mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
+        )
+        if has_standalone_mcp:
+            config = _apply_mcp_layer(
+                config,
+                _load_mcp_layer(sibling_mcp, project_layer=False),
+                mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
+            )
+        return _validate_final_mcp_config(config)
 
     cwd = (project_root or Path.cwd()).expanduser().resolve()
     home = Path.home()
     user_config = home / ".mewcode" / "config.yaml"
     project_configs = [
-        cwd / ".mewcode" / "config.yaml",
-        cwd / ".mewcode" / "config.local.yaml",
+        (cwd / ".mewcode" / "config.yaml", cwd / ".mewcode" / "mcp.yaml"),
+        (
+            cwd / ".mewcode" / "config.local.yaml",
+            cwd / ".mewcode" / "mcp.local.yaml",
+        ),
     ]
-    existing_project_configs = [p for p in project_configs if p.exists()]
+    existing_project_configs = [p for p, _ in project_configs if p.exists()]
     requires_project_trust = project_requires_trust(cwd)
     active_trust_store = trust_store or ProjectTrustStore()
     if requires_project_trust and not active_trust_store.is_trusted(cwd):
@@ -491,13 +632,51 @@ def load_config(
             "Review it and run mewcode --trust-project explicitly."
         )
 
-    candidates = [user_config, *project_configs]
+    candidates = [
+        (
+            user_config,
+            home / ".mewcode" / "mcp.yaml",
+            False,
+            _MCP_CONNECTION_SOURCE_USER,
+        ),
+        *[
+            (
+                config_path,
+                mcp_path,
+                True,
+                (
+                    _MCP_CONNECTION_SOURCE_PROJECT_LOCAL
+                    if config_path.name == "config.local.yaml"
+                    else _MCP_CONNECTION_SOURCE_PROJECT
+                ),
+            )
+            for config_path, mcp_path in project_configs
+        ],
+    ]
 
     merged: AppConfig | None = None
-    for p in candidates:
-        if not p.exists():
+    for config_path, mcp_path, project_layer, mcp_connection_source in candidates:
+        has_config = config_path.is_file()
+        has_standalone_mcp = mcp_path.is_file()
+        if not has_config and not has_standalone_mcp:
             continue
-        layer = _load_single_file(p, project_layer=p in existing_project_configs)
+
+        layer = (
+            _load_single_file(
+                config_path,
+                project_layer=project_layer,
+                include_mcp=not has_standalone_mcp,
+                mcp_connection_source=mcp_connection_source,
+            )
+            if has_config
+            else AppConfig(providers=[])
+        )
+        if has_standalone_mcp:
+            layer = _apply_mcp_layer(
+                layer,
+                _load_mcp_layer(mcp_path, project_layer=project_layer),
+                mcp_connection_source=mcp_connection_source,
+            )
         if merged is None:
             merged = layer
         else:

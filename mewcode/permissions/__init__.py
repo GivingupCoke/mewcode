@@ -7,6 +7,12 @@
 from mewcode.permissions.checker import Decision, PermissionChecker
 from mewcode.permissions.dangerous import DangerousCommandDetector
 from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
+from mewcode.permissions.protected import (
+    is_exact_project_hook_config_path,
+    is_protected_rule_path,
+    project_hook_config_path,
+    shell_may_modify_protected_rules,
+)
 from mewcode.permissions.resources import AccessKind, ResourceAccess
 from mewcode.permissions.rules import (
     HostExecutable,
@@ -28,6 +34,7 @@ from mewcode.permissions.mcp_policy import (
     MCPServerIdentity,
     MCPServerPolicyConfig,
     MCPServerTrustStore,
+    MCPStateStore,
     MCPToolAssessment,
     MCPToolHints,
     MCPToolIdentity,
@@ -52,6 +59,7 @@ __all__ = [
     "MCPServerIdentity",
     "MCPServerPolicyConfig",
     "MCPServerTrustStore",
+    "MCPStateStore",
     "MCPToolAssessment",
     "MCPToolHints",
     "MCPToolIdentity",
@@ -62,6 +70,10 @@ __all__ = [
     "PrefixRule",
     "PermissionChecker",
     "PermissionMode",
+    "is_exact_project_hook_config_path",
+    "is_protected_rule_path",
+    "project_hook_config_path",
+    "shell_may_modify_protected_rules",
     "Rule",
     "RuleEngine",
     "ResourceAccess",

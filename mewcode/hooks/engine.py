@@ -12,6 +12,9 @@ from pathlib import Path
 
 from mewcode.hooks.executors import execute_action
 from mewcode.hooks.models import ActionResult, Hook, HookContext, ToolRejectedError
+from mewcode.hooks.loader import hook_fingerprint, project_fingerprint
+from mewcode.hooks.state import HookStateStore
+from mewcode.permissions import PermissionMode
 from mewcode.sandbox import ProcessExecutor, SandboxPolicy
 from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
 from mewcode.shell_analysis import ShellDialect
@@ -37,6 +40,9 @@ class HookEngine:
         working_directory: str | Path = ".",
         shell_dialect: ShellDialect | str | None = None,
         task_supervisor: BackgroundTaskSupervisor | None = None,
+        authorization_required: bool = False,
+        project_root: str | Path | None = None,
+        state_store: HookStateStore | None = None,
     ) -> None:
         self.hooks: list[Hook] = hooks or []
         self.process_executor = process_executor
@@ -46,6 +52,18 @@ class HookEngine:
         self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
         self._prompt_messages: list[str] = []
         self._notifications: list[HookNotification] = []
+        self.permission_mode = PermissionMode.DEFAULT
+        self.authorization_required = (
+            authorization_required or project_root is not None or state_store is not None
+        )
+        self.project_root = (
+            Path(project_root).expanduser().resolve(strict=False)
+            if project_root is not None
+            else None
+        )
+        self.state_store = state_store
+        self._session_allowed: set[str] = set()
+        self._session_denied: set[str] = set()
 
 
     def find_matching_hooks(self, event: str, ctx: HookContext) -> list[Hook]:
@@ -53,12 +71,88 @@ class HookEngine:
         for hook in self.hooks:
             if hook.event != event:
                 continue
+            if not self._is_authorized(hook):
+                continue
             if not hook.should_run():
                 continue
             if hook.condition is not None and not hook.condition.evaluate(ctx):
                 continue
             matched.append(hook)
         return matched
+
+    def _is_authorized(self, hook: Hook) -> bool:
+        if not self.authorization_required:
+            return True
+        if self.permission_mode is PermissionMode.BYPASS:
+            return True
+        if hook.id in self._session_denied:
+            return False
+        if self.permission_mode is not PermissionMode.DONT_ASK and hook.id in self._session_allowed:
+            return True
+        if self.project_root is None or self.state_store is None:
+            return False
+        return self.state_store.is_allowed(
+            project_fingerprint(self.project_root),
+            hook.id,
+            hook_fingerprint(hook),
+        )
+
+    def pending_authorizations(self) -> list[Hook]:
+        """Return configured Hooks that still need a session decision."""
+        if not self.authorization_required or self.permission_mode is PermissionMode.BYPASS:
+            return []
+        return [
+            hook
+            for hook in self.hooks
+            if hook.id not in self._session_denied and not self._is_authorized(hook)
+        ]
+
+    def allow_for_session(self, hook_id: str) -> None:
+        self._session_denied.discard(hook_id)
+        self._session_allowed.add(hook_id)
+
+    def deny_for_session(self, hook_id: str) -> None:
+        self._session_allowed.discard(hook_id)
+        self._session_denied.add(hook_id)
+
+    def persist_allow(self, hook: Hook) -> bool:
+        if self.project_root is None or self.state_store is None:
+            return False
+        return self.state_store.allow_always(
+            project_fingerprint(self.project_root),
+            hook.id,
+            hook_fingerprint(hook),
+        )
+
+    def set_permission_mode(self, mode: PermissionMode | str) -> None:
+        # BYPASS is evaluated directly and never populates the session grant
+        # set, so returning to a normal mode cannot leak its authorization.
+        self.permission_mode = PermissionMode(mode)
+
+    def set_project_root(self, project_root: str | Path) -> None:
+        resolved = Path(project_root).expanduser().resolve(strict=False)
+        if self.project_root != resolved:
+            self._session_allowed.clear()
+            self._session_denied.clear()
+        self.project_root = resolved
+
+    def replace_hooks(
+        self,
+        hooks: list[Hook],
+        *,
+        project_root: str | Path | None = None,
+    ) -> None:
+        """Atomically replace project hooks and discard old session decisions."""
+
+        resolved = (
+            Path(project_root).expanduser().resolve(strict=False)
+            if project_root is not None
+            else self.project_root
+        )
+        self.hooks = list(hooks)
+        self.project_root = resolved
+        self._session_allowed.clear()
+        self._session_denied.clear()
 
 
     async def run_hooks(

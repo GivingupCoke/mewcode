@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen  # compatibility probe; never called in this process
 
 from mewcode.hooks.models import Action, ActionResult, HookContext
+from mewcode.permissions.dangerous import DangerousCommandDetector
 from mewcode.sandbox import (
     ProcessExecutor,
     SandboxPolicy,
@@ -41,6 +42,12 @@ async def execute_command(
     environment: Mapping[str, str] | None = None,
 ) -> ActionResult:
     command = ctx.expand(action.command)
+    dangerous, reason = DangerousCommandDetector().detect(command)
+    if dangerous:
+        return ActionResult(
+            output=f"Hook command blocked: {reason}",
+            success=False,
+        )
     dialect = ShellDialect(shell_dialect or default_shell_dialect())
     cwd = Path(working_directory).expanduser().resolve(strict=False)
     if process_executor is None:

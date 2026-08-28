@@ -128,13 +128,27 @@ def _single_static_command_argv(shell_ast: ShellAst | None) -> tuple[str, ...] |
     return command.argv
 
 
+def _nested_shells_have_static_structure(
+    shell_analysis: ShellAnalysis | None,
+) -> bool:
+    """Reject inline Shell syntax that a legacy text rule cannot bind safely."""
+    if shell_analysis is None:
+        return False
+    for nested in shell_analysis.nested_shells:
+        if _single_static_command_argv(nested.ast) is None:
+            return False
+        if not _nested_shells_have_static_structure(nested):
+            return False
+    return True
+
+
 def build_shell_prefix_rule(command: str, dialect: ShellDialect) -> PrefixRule | None:
     """仅为单个、静态、无重定向的完整 Shell 命令创建前缀规则。"""
     from mewcode.shell_analysis import analyze_shell_command
 
     analysis = analyze_shell_command(command, dialect)
     argv = _single_static_command_argv(analysis.ast)
-    if argv is None:
+    if argv is None or not _nested_shells_have_static_structure(analysis):
         return None
     return PrefixRule(pattern=argv, decision="allow")
 
@@ -366,12 +380,13 @@ class RuleEngine:
         project_rules_path: Path | None = None,
         local_rules_path: Path | None = None,
     ) -> None:
-        self._user_path = user_rules_path
+        # ``user_rules_path`` remains in the constructor for callers/plugins
+        # written against the old API.  Project permissions are intentionally
+        # self-contained now: a user-level rules file must not affect the
+        # authorization decision for the current project.
+        del user_rules_path
         self._project_path = project_rules_path
         self._local_path = local_rules_path
-        self._user_exec_dir = (
-            user_rules_path.parent / "rules" if user_rules_path is not None else None
-        )
         self._project_exec_dir = (
             project_rules_path.parent / "rules"
             if project_rules_path is not None
@@ -383,12 +398,16 @@ class RuleEngine:
             else None
         )
 
-    def _load_tiers(self) -> list[list[PolicyRule]]:
-        user_rules: list[PolicyRule] = (
-            _load_rules_file(self._user_path) if self._user_path else []
-        )
-        user_rules.extend(_load_exec_rules_dir(self._user_exec_dir))
+    @property
+    def project_root(self) -> Path | None:
+        """Return the configured project root when paths use .mewcode layout."""
 
+        for path in (self._local_path, self._project_path):
+            if path is not None and path.parent.name == ".mewcode":
+                return path.parent.parent.resolve(strict=False)
+        return None
+
+    def _load_tiers(self) -> list[list[PolicyRule]]:
         project_rules: list[PolicyRule] = (
             _load_rules_file(self._project_path) if self._project_path else []
         )
@@ -401,7 +420,10 @@ class RuleEngine:
         )
         if self._local_exec_path is not None:
             local_rules.extend(_load_exec_rules_file(self._local_exec_path))
-        return [user_rules, project_rules, local_rules]
+        # More-specific project-local rules must win over shared project
+        # rules.  ``auto.rules`` is excluded from the project tier and loaded
+        # as part of the local tier below.
+        return [local_rules, project_rules]
 
     def evaluate(
         self,
@@ -413,27 +435,59 @@ class RuleEngine:
         for rules in self._load_tiers():
             for rule in reversed(rules):
                 if isinstance(rule, Rule):
-                    if rule.matches(tool_name, content):
-                        return rule.effect
+                    if not rule.matches(tool_name, content):
+                        continue
+                    # Legacy YAML rules match the raw command text.  A raw-text
+                    # allow must not authorize shell syntax that was not
+                    # represented by the matched command itself (for example
+                    # redirections, command lists, or expansions).  The AST is
+                    # therefore a mandatory second gate for Bash allows.  A
+                    # legacy deny remains text-based so it can still fail
+                    # closed when parsing is unavailable or incomplete.
+                    if tool_name == "Bash" and rule.effect == "allow":
+                        ast = shell_analysis.ast if shell_analysis is not None else None
+                        if (
+                            _single_static_command_argv(ast) is None
+                            or not _nested_shells_have_static_structure(shell_analysis)
+                        ):
+                            continue
+                    return rule.effect
                 elif tool_name == "Bash" and rule.matches(
                     shell_analysis.ast if shell_analysis is not None else None
                 ):
+                    if rule.decision == "allow" and not _nested_shells_have_static_structure(
+                        shell_analysis
+                    ):
+                        continue
                     return _prefix_rule_effect(rule.decision)
         return None
 
-    def append_local_rule(self, rule: Rule) -> None:
+    def append_local_rule(self, rule: Rule) -> bool:
         if self._local_path is None:
-            return
-        self._local_path.parent.mkdir(parents=True, exist_ok=True)
+            return False
+        try:
+            self._local_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
         existing = _load_rules_file(self._local_path)
         existing.append(rule)
         entries = [
             {"rule": f"{r.tool_name}({r.pattern})", "effect": r.effect}
             for r in existing
         ]
-        self._local_path.write_text(
-            yaml.dump(entries, allow_unicode=True), encoding="utf-8"
-        )
+        temporary = self._local_path.with_suffix(".yaml.tmp")
+        try:
+            temporary.write_text(
+                yaml.dump(entries, allow_unicode=True), encoding="utf-8"
+            )
+            temporary.replace(self._local_path)
+        except OSError:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        return True
 
     def append_local_prefix_rule(self, rule: PrefixRule) -> bool:
         if self._local_exec_path is None:
@@ -448,7 +502,10 @@ class RuleEngine:
         if rule in existing:
             return True
         existing.append(rule)
-        self._local_exec_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._local_exec_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
         temporary = self._local_exec_path.with_suffix(".rules.tmp")
         try:
             temporary.write_text(_serialize_prefix_rules(existing), encoding="utf-8")

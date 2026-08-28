@@ -1,7 +1,7 @@
 name = "worker"
 description = "使用 Luna 执行边界明确的编码、测试、文件修改、信息整理和其他常规任务。"
-model = "gpt-5.6-sol"
-model_reasoning_effort = "medium"
+model = "gpt-5.6-luna"
+model_reasoning_effort = "max"
 sandbox_mode = "workspace-write"
 
 developer_instructions = """

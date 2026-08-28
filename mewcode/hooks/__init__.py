@@ -12,7 +12,13 @@ from mewcode.hooks.conditions import (
 )
 from mewcode.hooks.engine import HookEngine
 from mewcode.hooks.events import LifecycleEvent
-from mewcode.hooks.loader import HookConfigError, load_hooks
+from mewcode.hooks.loader import (
+    HookConfigError,
+    hook_fingerprint,
+    load_hooks,
+    load_project_hooks,
+    project_fingerprint,
+)
 from mewcode.hooks.models import (
     Action,
     ActionResult,
@@ -20,6 +26,7 @@ from mewcode.hooks.models import (
     HookContext,
     ToolRejectedError,
 )
+from mewcode.hooks.state import HookStateStore
 
 
 __all__ = [
@@ -32,9 +39,12 @@ __all__ = [
     "HookConfigError",
     "HookContext",
     "HookEngine",
+    "HookStateStore",
     "LifecycleEvent",
     "ToolRejectedError",
     "load_hooks",
+    "load_project_hooks",
+    "hook_fingerprint",
+    "project_fingerprint",
     "parse_condition",
 ]
-

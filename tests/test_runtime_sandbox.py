@@ -23,6 +23,7 @@ from mewcode.sandbox import (
     SandboxConfig,
     SandboxManager,
     SandboxMode,
+    SandboxPolicy,
     SandboxUnavailableError,
 )
 from mewcode.tools.base import ToolExecutionContext
@@ -113,7 +114,12 @@ def test_permission_modes_map_to_distinct_runtime_boundaries(tmp_path: Path) -> 
             manager.policy_for(PermissionMode.DONT_ASK).mode
             is SandboxMode.WORKSPACE_WRITE
         )
-        assert manager.policy_for(PermissionMode.BYPASS).mode is SandboxMode.FULL_ACCESS
+        bypass = manager.policy_for(PermissionMode.BYPASS)
+        assert bypass.mode is SandboxMode.FULL_ACCESS
+        assert bypass.network_access is True
+        assert bypass.protected_paths == ()
+        assert bypass.protected_directories == ()
+        assert bypass.deny_read == ()
     finally:
         manager.close()
 
@@ -183,6 +189,249 @@ def test_bubblewrap_policy_keeps_host_read_only_and_network_unshared(
     protected_indexes = [i for i, value in enumerate(command) if value == str(protected)]
     assert any(command[i - 1] == "--ro-bind" for i in protected_indexes)
     assert command[-3:] == ("/bin/sh", "-lc", "python malicious.py")
+
+
+def test_bubblewrap_full_access_returns_the_original_command(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    protected = workspace / ".mewcode" / "mcp.yaml"
+    protected.parent.mkdir()
+    protected.write_text("version: 1\nservers: {}\n", encoding="utf-8")
+    policy = SandboxPolicy(
+        workspace_roots=(workspace,),
+        session_tmp=tmp_path / "session",
+        protected_paths=(protected,),
+        network_access=True,
+        mode=SandboxMode.FULL_ACCESS,
+    )
+
+    command = BubblewrapBackend("/usr/bin/bwrap").build_command(
+        ("/bin/sh", "-lc", "echo changed > .mewcode/mcp.yaml"),
+        policy=policy,
+        cwd=workspace,
+    )
+
+    assert command == ("/bin/sh", "-lc", "echo changed > .mewcode/mcp.yaml")
+
+
+def test_bubblewrap_folds_protected_directories_before_plan_bind(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mewcode = workspace / ".mewcode"
+    mewcode.mkdir()
+    control = mewcode / "mcp.yaml"
+    control.write_text("version: 1\n", encoding="utf-8")
+    plan = mewcode / "plans" / "plan.md"
+    plan.parent.mkdir()
+    plan.write_text("# Plan\n", encoding="utf-8")
+    rules = mewcode / "rules"
+    hooks = mewcode / "hooks"
+    policy = SandboxPolicy(
+        workspace_roots=(workspace,),
+        session_tmp=tmp_path / "session",
+        protected_paths=(control, rules, hooks),
+        protected_directories=(mewcode, rules, hooks),
+        additional_writable_paths=(plan,),
+    )
+
+    command = BubblewrapBackend("/usr/bin/bwrap").build_command(
+        ("python", "-c", "pass"), policy=policy, cwd=workspace
+    )
+
+    mewcode_ro_bind = next(
+        index
+        for index in range(len(command) - 2)
+        if command[index : index + 3]
+        == ("--ro-bind", str(mewcode), str(mewcode))
+    )
+    plan_bind = max(
+        index
+        for index in range(len(command) - 2)
+        if command[index : index + 3]
+        == ("--bind", str(plan), str(plan))
+    )
+    assert command[mewcode_ro_bind : mewcode_ro_bind + 3] == (
+        "--ro-bind",
+        str(mewcode),
+        str(mewcode),
+    )
+    assert command[plan_bind : plan_bind + 3] == (
+        "--bind",
+        str(plan),
+        str(plan),
+    )
+    assert plan_bind > mewcode_ro_bind
+    assert str(rules) not in command
+    assert str(hooks) not in command
+
+
+def test_bubblewrap_uses_readonly_tmpfs_for_missing_protected_directory(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mewcode = workspace / ".mewcode"
+    rules = mewcode / "rules"
+    hooks = mewcode / "hooks"
+    policy = SandboxPolicy(
+        workspace_roots=(workspace,),
+        session_tmp=tmp_path / "session",
+        protected_directories=(mewcode, rules, hooks),
+    )
+
+    command = BubblewrapBackend("/usr/bin/bwrap").build_command(
+        ("python", "-c", "pass"), policy=policy, cwd=workspace
+    )
+
+    mewcode_index = command.index(str(mewcode))
+    assert command[mewcode_index - 1 : mewcode_index + 1] == (
+        "--tmpfs",
+        str(mewcode),
+    )
+    remount_index = command.index("--remount-ro")
+    assert command[remount_index + 1] == str(mewcode)
+    assert str(rules) not in command
+    assert str(hooks) not in command
+
+
+def test_bubblewrap_rejects_conflicting_additional_writable_paths(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mewcode = workspace / ".mewcode"
+    mewcode.mkdir()
+    control = mewcode / "mcp.yaml"
+    control.write_text("version: 1\n", encoding="utf-8")
+    rules = mewcode / "rules"
+    rules.mkdir()
+    hooks = mewcode / "hooks"
+    hooks.mkdir()
+    policy_kwargs = {
+        "workspace_roots": (workspace,),
+        "session_tmp": tmp_path / "session",
+        "protected_paths": (control, rules, hooks),
+        "protected_directories": (mewcode,),
+    }
+    conflicting_paths = (
+        control,
+        mewcode / "plans" / ".." / "mcp.yaml",
+        rules / "generated.rules",
+        hooks / "generated.py",
+        mewcode,
+        workspace,
+    )
+
+    for additional in conflicting_paths:
+        policy = SandboxPolicy(
+            **policy_kwargs,
+            additional_writable_paths=(additional,),
+        )
+        with pytest.raises(ValueError, match="additional writable path"):
+            BubblewrapBackend("/usr/bin/bwrap").build_command(
+                ("python", "-c", "pass"), policy=policy, cwd=workspace
+            )
+
+
+def test_bubblewrap_allows_narrow_writes_inside_broad_mewcode_container(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mewcode = workspace / ".mewcode"
+    mewcode.mkdir()
+    control = mewcode / "mcp.yaml"
+    control.write_text("version: 1\n", encoding="utf-8")
+    rules = mewcode / "rules"
+    hooks = mewcode / "hooks"
+    plan = mewcode / "plans" / "plan.md"
+    plan.parent.mkdir()
+    plan.write_text("# Plan\n", encoding="utf-8")
+    team = mewcode / "team"
+    team.mkdir()
+    policy = SandboxPolicy(
+        workspace_roots=(workspace,),
+        session_tmp=tmp_path / "session",
+        protected_paths=(control, rules, hooks),
+        protected_directories=(mewcode,),
+        additional_writable_paths=(plan, team),
+    )
+
+    command = BubblewrapBackend("/usr/bin/bwrap").build_command(
+        ("python", "-c", "pass"), policy=policy, cwd=workspace
+    )
+
+    for path in (plan, team):
+        assert ("--bind", str(path), str(path)) in zip(
+            command, command[1:], command[2:]
+        )
+
+
+def test_bubblewrap_allows_only_exact_project_hook_config_write(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mewcode = workspace / ".mewcode"
+    hooks = mewcode / "hooks"
+    hooks.mkdir(parents=True)
+    hook_config = hooks / "hooks.yaml"
+    hook_config.write_text("version: 1\nhooks: []\n", encoding="utf-8")
+    policy = SandboxPolicy(
+        workspace_roots=(workspace,),
+        session_tmp=tmp_path / "session",
+        protected_paths=(mewcode / "rules", hooks, mewcode / "mcp.yaml"),
+        protected_directories=(mewcode,),
+        additional_writable_paths=(hook_config,),
+    )
+
+    command = BubblewrapBackend("/usr/bin/bwrap").build_command(
+        ("python", "-c", "pass"), policy=policy, cwd=workspace
+    )
+
+    assert ("--bind", str(hook_config), str(hook_config)) in zip(
+        command, command[1:], command[2:]
+    )
+
+
+def test_permission_decision_adds_exact_hook_config_write_exception(
+    tmp_path: Path,
+) -> None:
+    hooks = tmp_path / ".mewcode" / "hooks"
+    hooks.mkdir(parents=True)
+    manager = SandboxManager(
+        tmp_path,
+        SandboxConfig(enabled=True, required=True),
+        backend=StubBackend(available=True),
+    )
+    try:
+        manager.initialize()
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect="bash",
+            sandbox_manager=manager,
+        )
+        hook_config = hooks / "hooks.yaml"
+        decision = checker.check(
+            create_default_registry().get("WriteFile"),  # type: ignore[arg-type]
+            {"file_path": str(hook_config), "content": "version: 1\n"},
+        )
+    finally:
+        manager.close()
+
+    assert decision.effect == "ask"
+    assert decision.execution_context is not None
+    assert decision.execution_context.sandbox_policy is not None
+    assert decision.execution_context.sandbox_policy.additional_writable_paths == (
+        hook_config.resolve(),
+    )
 
 
 @pytest.mark.asyncio
@@ -300,7 +549,9 @@ def test_sandbox_config_is_loaded_into_app_config(tmp_path: Path) -> None:
     )
 
 
-def test_full_access_policy_does_not_wrap_the_command(tmp_path: Path) -> None:
+def test_full_access_policy_returns_the_original_command(
+    tmp_path: Path,
+) -> None:
     manager = SandboxManager(
         tmp_path,
         SandboxConfig(enabled=True, required=True),
@@ -360,3 +611,52 @@ async def test_live_bubblewrap_blocks_permission_checker_bypass(tmp_path: Path) 
     assert b"outside-blocked" in result.stdout
     assert inside.read_text(encoding="utf-8") == "inside"
     assert not outside.exists()
+
+
+@pytest.mark.asyncio
+async def test_live_bubblewrap_full_access_preserves_host_access_and_controls(
+    tmp_path: Path,
+) -> None:
+    if platform.system() != "Linux" or shutil.which("bwrap") is None:
+        pytest.skip("live bubblewrap integration requires Linux/WSL2 and bwrap")
+    backend = BubblewrapBackend()
+    availability = backend.probe()
+    if not availability.available:
+        pytest.skip(availability.reason)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    protected = workspace / ".mewcode" / "mcp.yaml"
+    protected.parent.mkdir()
+    protected.write_text("version: 1\nservers: {}\n", encoding="utf-8")
+    missing_control = workspace / ".mewcode" / "mcp.local.yaml"
+    outside = tmp_path / "outside.txt"
+    manager = SandboxManager(
+        workspace,
+        SandboxConfig(enabled=True, required=True, network_access=True),
+        backend=backend,
+    )
+    try:
+        manager.initialize()
+        script = (
+            "from pathlib import Path\n"
+            f"Path({str(outside)!r}).write_text('host-write')\n"
+            f"Path({str(protected)!r}).write_text('changed')\n"
+            f"Path({str(missing_control)!r}).write_text('created')\n"
+            "print('controls-writable')\n"
+        )
+        result = await manager.executor.run(
+            (sys.executable, "-c", script),
+            policy=manager.policy_for(PermissionMode.BYPASS),
+            cwd=workspace,
+            env={"PATH": ""},
+            timeout=10,
+        )
+    finally:
+        manager.close()
+
+    assert result.returncode == 0
+    assert b"controls-writable" in result.stdout
+    assert outside.read_text(encoding="utf-8") == "host-write"
+    assert protected.read_text(encoding="utf-8") == "changed"
+    assert missing_control.read_text(encoding="utf-8") == "created"

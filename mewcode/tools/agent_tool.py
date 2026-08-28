@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -22,21 +22,76 @@ log = logging.getLogger(__name__)
 
 
 class AgentToolParams(BaseModel):
-    prompt: str
-    description: str
-    subagent_type: str | None = None
-    model: str | None = None
-    run_in_background: bool = False
-    name: str | None = None
-    isolation: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(
+        description=(
+            "Concrete task instructions for the child agent. In fresh mode this is "
+            "the first user task; in fork mode it is appended to the inherited "
+            "conversation."
+        ),
+    )
+    description: str = Field(
+        description=(
+            "Short human-readable summary of the delegated task. Keep it concise "
+            "and distinct from the detailed prompt."
+        ),
+    )
+    subagent_type: str = Field(
+        default="general-purpose",
+        min_length=1,
+        description=(
+            "Selects the child agent role only. Defaults to 'general-purpose'. "
+            "Use context_mode to control whether the child starts fresh or forks "
+            "the current conversation."
+        ),
+    )
+    context_mode: Literal["fresh", "fork"] = Field(
+        default="fresh",
+        description=(
+            "Child context mode: 'fresh' starts a new conversation with no parent "
+            "history; 'fork' copies the current conversation and appends the task. "
+            "Fork requires enable_fork and is unavailable for worktree isolation "
+            "and pane-based teammates."
+        ),
+    )
+    model: str | None = Field(
+        default=None,
+        description=(
+            "Optional model override for the child agent. When omitted, use the "
+            "selected role's configured model, or inherit the parent model."
+        ),
+    )
+    run_in_background: bool = Field(
+        default=False,
+        description=(
+            "Request asynchronous execution and return a task ID immediately. "
+            "Fork mode and roles configured for background execution run in the "
+            "background even when this is false."
+        ),
+    )
+    name: str | None = Field(
+        default=None,
+        description=(
+            "Optional human-readable child name. It labels background tasks and "
+            "is used as the base teammate name; otherwise subagent_type is used."
+        ),
+    )
+    isolation: Literal["worktree"] | None = Field(
+        default=None,
+        description=(
+            "Optional filesystem isolation. Set to 'worktree' to run in a separate "
+            "Git worktree. Worktree isolation requires context_mode='fresh'; a role "
+            "that requires worktree isolation cannot be downgraded here."
+        ),
+    )
     team_name: str | None = Field(
         default=None,
         description=(
-            "REQUIRED when creating team members. Spawns the agent as a long-running "
-            "teammate under this team (created via TeamCreate). Unlike regular sub-agents, "
-            "team members run in their own terminal, persist after the lead returns, and "
-            "communicate with each other via SendMessage. Without team_name the agent "
-            "runs as a one-shot sub-agent that blocks and returns inline."
+            "Existing team name when creating a persistent teammate (create the team "
+            "with TeamCreate first). Teammates can communicate through SendMessage; "
+            "their process or pane placement depends on the configured team backend. "
+            "When omitted, create a regular one-shot sub-agent."
         ),
     )
 
@@ -73,8 +128,11 @@ class AgentTool(Tool):
     name = "Agent"
     description = (
         "Launch a sub-agent to handle a task in an isolated context. "
-        "Use subagent_type to select a predefined agent type (e.g. Explore, Plan, general-purpose), "
-        "or leave it empty to fork the current conversation. "
+        "Use subagent_type to select a predefined agent role (defaults to "
+        "general-purpose). Use context_mode='fresh' for an independent child "
+        "conversation or context_mode='fork' to inherit the current conversation. "
+        "Fork requires enable_fork and cannot be combined with worktree isolation "
+        "or pane-based teammates. "
         "Use team_name to spawn a teammate in an existing team."
     )
     params_model = AgentToolParams
@@ -108,11 +166,36 @@ class AgentTool(Tool):
         if p.team_name:
             return await self._execute_as_teammate(p)
 
-        isolation = ""
-        if p.subagent_type:
-            defn = self._agent_loader.get(p.subagent_type)
-            if defn and defn.isolation:
-                isolation = defn.isolation
+        definition = self._agent_loader.get(p.subagent_type)
+        if definition is None:
+            return ToolResult(
+                output=f"Unknown agent type: '{p.subagent_type}'. "
+                f"Available types: {', '.join(t for t, _ in self._agent_loader.list_agents())}",
+                is_error=True,
+            )
+
+        isolation = (
+            "worktree"
+            if p.isolation == "worktree" or definition.isolation == "worktree"
+            else definition.isolation
+        )
+        is_fork = p.context_mode == "fork"
+        if is_fork and not self._enable_fork:
+            return ToolResult(
+                output=(
+                    "Fork mode is not enabled. Set 'enable_fork: true' in "
+                    "config.yaml to use context_mode='fork'."
+                ),
+                is_error=True,
+            )
+        if is_fork and isolation == "worktree":
+            return ToolResult(
+                output=(
+                    "Fork context is not supported with worktree isolation. "
+                    "Use context_mode='fresh' for a worktree agent."
+                ),
+                is_error=True,
+            )
 
         if isolation == "worktree":
             return await self._execute_with_worktree(p)
@@ -131,26 +214,8 @@ class AgentTool(Tool):
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
 
-        definition: AgentDef | None = None
         conversation: ConversationManager
-
-        if p.subagent_type:
-            definition = self._agent_loader.get(p.subagent_type)
-            if definition is None:
-                return ToolResult(
-                    output=f"Unknown agent type: '{p.subagent_type}'. "
-                    f"Available types: {', '.join(t for t, _ in self._agent_loader.list_agents())}",
-                    is_error=True,
-                )
-            conversation = ConversationManager()
-        else:
-            if not self._enable_fork:
-                return ToolResult(
-                    output="Fork mode is not enabled. "
-                    "Set 'enable_fork: true' in config.yaml to use fork, "
-                    "or specify a subagent_type parameter.",
-                    is_error=True,
-                )
+        if is_fork:
             try:
                 parent_conv = getattr(self._parent_agent, '_current_conversation', None)
                 if parent_conv is None:
@@ -158,28 +223,21 @@ class AgentTool(Tool):
                         output="Cannot fork: no active conversation in parent agent.",
                         is_error=True,
                     )
-                conversation = build_forked_messages(parent_conv, p.prompt)
+                conversation = build_forked_messages(
+                    parent_conv,
+                    p.prompt,
+                    child_instructions=definition.system_prompt,
+                )
             except ForkError as e:
                 return ToolResult(output=str(e), is_error=True)
-
-            definition = AgentDef(
-                agent_type="fork",
-                when_to_use="Forked from parent agent",
-                system_prompt="",
-                disallowed_tools=[],
-                model="inherit",
-                max_turns=self._parent_agent.max_iterations,
-                permission_mode="dontAsk",
-                source="builtin",
-            )
+        else:
+            conversation = ConversationManager()
 
         # 选择 LLM 客户端
         client = self._select_llm(p, definition)
 
         # 判断是否后台运行
-        is_background = p.run_in_background or definition.background
-        if self._enable_fork:
-            is_background = True
+        is_background = p.run_in_background or definition.background or is_fork
 
         # 过滤工具（coordinator 模式可能缩减了注册表，这里用完整注册表）
         _base_registry = getattr(self._parent_agent, '_full_registry', None) or self._parent_agent.registry
@@ -235,7 +293,7 @@ class AgentTool(Tool):
 
         # fork 子 agent 继承父 agent 的替换状态，确保共享的 tool_use_id 做出一致的
         # 决策——这样父子共享的 prompt cache 前缀才能保持字节级一致
-        if p.subagent_type is None:
+        if is_fork:
             from mewcode.context import clone_replacement_state
             sub_agent.replacement_state = clone_replacement_state(
                 self._parent_agent.replacement_state
@@ -250,7 +308,6 @@ class AgentTool(Tool):
         sub_agent.agent_id = trace_node.agent_id
 
         agent_name = p.name or p.subagent_type or f"agent-{trace_node.agent_id}"
-        is_fork = p.subagent_type is None
 
         if is_background:
             if is_fork:
@@ -266,6 +323,7 @@ class AgentTool(Tool):
                 f"Task ID: {task_id}\n"
                 f"Agent: {agent_name}\n"
                 f"Type: {definition.agent_type}\n"
+                f"Context: {p.context_mode}\n"
                 f"The system will notify automatically when it completes.\n"
                 f"Do NOT wait, sleep, or poll. Report the task ID to the user and move on.",
             )
@@ -289,7 +347,12 @@ class AgentTool(Tool):
         )
         self._trace_manager.complete(trace_node.agent_id, "completed")
 
-        return ToolResult(output=result_text or "(sub-agent returned no output)")
+        return ToolResult(
+            output=(
+                f"Context: {p.context_mode}\n"
+                f"{result_text or '(sub-agent returned no output)'}"
+            )
+        )
 
     async def _execute_as_teammate(self, p: AgentToolParams) -> ToolResult:
         if self._team_manager is None:
@@ -329,37 +392,49 @@ class AgentTool(Tool):
         # 1. 加载 agent 定义
         definition: AgentDef
         conversation: ConversationManager | None = None
-        is_fork = False
+        definition = self._agent_loader.get(p.subagent_type)
+        if definition is None:
+            return ToolResult(
+                output=f"Unknown agent type: '{p.subagent_type}'. "
+                f"Available: {', '.join(t for t, _ in self._agent_loader.list_agents())}",
+                is_error=True,
+            )
 
-        if p.subagent_type:
-            defn = self._agent_loader.get(p.subagent_type)
-            if defn is None:
-                return ToolResult(
-                    output=f"Unknown agent type: '{p.subagent_type}'. "
-                    f"Available: {', '.join(t for t, _ in self._agent_loader.list_agents())}",
-                    is_error=True,
+        is_fork = p.context_mode == "fork"
+        if is_fork and not self._enable_fork:
+            return ToolResult(
+                output=(
+                    "Fork mode is not enabled. Set 'enable_fork: true' in "
+                    "config.yaml to use context_mode='fork'."
+                ),
+                is_error=True,
+            )
+
+        if is_fork:
+            try:
+                parent_conv = getattr(self._parent_agent, '_current_conversation', None)
+                if parent_conv is None:
+                    return ToolResult(output="Cannot fork: no active conversation.", is_error=True)
+                conversation = build_forked_messages(
+                    parent_conv,
+                    p.prompt,
+                    child_instructions=(definition.system_prompt or "")
+                    + TEAMMATE_ADDENDUM,
                 )
-            definition = defn
-        else:
-            if self._enable_fork:
-                try:
-                    parent_conv = getattr(self._parent_agent, '_current_conversation', None)
-                    if parent_conv is None:
-                        return ToolResult(output="Cannot fork: no active conversation.", is_error=True)
-                    conversation = build_forked_messages(parent_conv, p.prompt)
-                    is_fork = True
-                except ForkError as e:
-                    return ToolResult(output=str(e), is_error=True)
+            except ForkError as e:
+                return ToolResult(output=str(e), is_error=True)
 
-            definition = AgentDef(
-                agent_type="teammate",
-                when_to_use="Team member",
-                system_prompt="",
-                disallowed_tools=[],
-                model="inherit",
-                max_turns=self._parent_agent.max_iterations,
-                permission_mode="dontAsk",
-                source="builtin",
+        # Detect the backend before creating the worktree. Pane teammates cannot
+        # carry an in-process fork conversation into a separate terminal.
+        backend = self._team_manager.detect_backend()
+        from mewcode.teams.models import BackendType
+        if is_fork and backend in (BackendType.TMUX, BackendType.ITERM2):
+            return ToolResult(
+                output=(
+                    f"Fork context is not supported for {backend.value} teammates. "
+                    "Use context_mode='fresh' or teammate_mode='in-process'."
+                ),
+                is_error=True,
             )
 
         # 2. 创建 worktree
@@ -371,9 +446,6 @@ class AgentTool(Tool):
 
         # 3. 选择 LLM
         client = self._select_llm(p, definition)
-
-        # 4. 检测后端类型
-        backend = self._team_manager.detect_backend()
 
         # 5. 构建队友的工具集
         trace_node = self._trace_manager.create(
@@ -448,6 +520,11 @@ class AgentTool(Tool):
         sub_agent.agent_id = agent_id
         sub_agent.team_name = p.team_name
         sub_agent._team_manager = self._team_manager
+        if is_fork:
+            from mewcode.context import clone_replacement_state
+            sub_agent.replacement_state = clone_replacement_state(
+                self._parent_agent.replacement_state
+            )
 
         # 7. 注册名称和成员信息
         AgentNameRegistry.instance().register(teammate_name, agent_id)
@@ -493,6 +570,7 @@ class AgentTool(Tool):
                 f"Backend: {backend.value}\n"
                 f"Worktree: {wt.path}\n"
                 f"Task ID: {task_id}\n"
+                f"Context: {p.context_mode}\n"
                 f"The system will notify when it completes."
             )
         )
@@ -601,6 +679,14 @@ class AgentTool(Tool):
 
 
     async def _execute_with_worktree(self, p: AgentToolParams) -> ToolResult:
+        if p.context_mode == "fork":
+            return ToolResult(
+                output=(
+                    "Fork context is not supported with worktree isolation. "
+                    "Use context_mode='fresh' for a worktree agent."
+                ),
+                is_error=True,
+            )
         if self._worktree_manager is None:
             return ToolResult(
                 output="Worktree isolation is not available: WorktreeManager not configured.",

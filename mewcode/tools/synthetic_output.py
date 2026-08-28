@@ -7,13 +7,19 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
 
 class SyntheticOutputParams(BaseModel):
-    output: dict[str, Any] | list[Any] | str
+    output: dict[str, Any] | list[Any] | str = Field(
+        description=(
+            "Final structured result to return. When an output JSON Schema is "
+            "configured, the current validator enforces its top-level type and "
+            "required fields."
+        ),
+    )
 
 
 class SyntheticOutputTool(Tool):

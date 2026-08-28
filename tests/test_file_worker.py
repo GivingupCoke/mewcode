@@ -19,6 +19,7 @@ from mewcode.file_worker import (
     FileWorkerProtocolError,
     RemoteFileHistory,
 )
+from mewcode.file_worker.client import _Boundary
 from mewcode.filehistory import FileHistory
 from mewcode.sandbox import (
     BackendAvailability,
@@ -27,6 +28,7 @@ from mewcode.sandbox import (
     SandboxManager,
     SandboxUnavailableError,
     SandboxMode,
+    SandboxPolicy,
 )
 from mewcode.tools import create_default_registry
 from mewcode.tools.base import ToolExecutionContext
@@ -380,7 +382,7 @@ async def test_history_configuration_follows_worktree_boundary(
 
 
 @pytest.mark.asyncio
-async def test_full_access_file_worker_still_launches_through_bubblewrap_policy(
+async def test_full_access_file_worker_preserves_unrestricted_policy(
     tmp_path: Path, sandbox_manager: SandboxManager
 ) -> None:
     class RecordingBubblewrap(PassthroughBackend):
@@ -395,18 +397,136 @@ async def test_full_access_file_worker_still_launches_through_bubblewrap_policy(
 
     backend = RecordingBubblewrap()
     worker = FileWorkerClient(backend)
+    policy = sandbox_manager.policy_for(
+        PermissionMode.BYPASS, workspace_root=tmp_path
+    )
     context = ToolExecutionContext(
         working_directory=str(tmp_path),
-        sandbox_policy=sandbox_manager.policy_for(PermissionMode.BYPASS, workspace_root=tmp_path),
+        sandbox_policy=policy,
     )
     (tmp_path / "value.txt").write_text("ok", encoding="utf-8")
     try:
         result = await worker.execute("ReadFile", {"file_path": "value.txt"}, context)
         assert not result.is_error
-        assert backend.policies[0].mode is SandboxMode.WORKSPACE_WRITE
-        assert backend.policies[0].workspace_roots == (Path("/"),)
+        assert backend.policies[0].mode is SandboxMode.FULL_ACCESS
+        assert backend.policies[0].workspace_roots == (tmp_path.resolve(),)
+        assert backend.policies[0].network_access is True
+        assert backend.policies[0].protected_paths == ()
+        assert backend.policies[0].protected_directories == ()
+        assert backend.policies[0].deny_read == ()
     finally:
         await worker.close()
+
+
+def test_file_worker_boundary_preserves_protected_directories(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    directories = (tmp_path / ".mewcode", tmp_path / ".mewcode" / "rules")
+    policy = SandboxPolicy(
+        workspace_roots=(tmp_path,),
+        session_tmp=sandbox_manager.session_tmp,
+        protected_directories=directories,
+        network_access=True,
+        mode=SandboxMode.FULL_ACCESS,
+    )
+    context = ToolExecutionContext(
+        working_directory=str(tmp_path), sandbox_policy=policy
+    )
+
+    boundary = _Boundary.from_context(context, None)
+    encoded = json.loads(boundary.to_json())
+    assert encoded["protected_directories"] == [str(path) for path in directories]
+    assert encoded["network_access"] is True
+
+    restored = FileWorkerClient._policy_from_boundary(boundary)
+    assert restored.protected_directories == directories
+    assert restored.network_access is True
+
+
+def test_file_worker_boundary_preserves_additional_writable_paths(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    hook_config = tmp_path / ".mewcode" / "hooks" / "hooks.yaml"
+    policy = SandboxPolicy(
+        workspace_roots=(tmp_path,),
+        session_tmp=sandbox_manager.session_tmp,
+        protected_paths=(hook_config.parent,),
+        protected_directories=(tmp_path / ".mewcode",),
+        additional_writable_paths=(hook_config,),
+        mode=SandboxMode.WORKSPACE_WRITE,
+    )
+    boundary = _Boundary.from_context(
+        ToolExecutionContext(working_directory=str(tmp_path), sandbox_policy=policy),
+        None,
+    )
+
+    encoded = json.loads(boundary.to_json())
+    assert encoded["additional_writable_paths"] == [str(hook_config)]
+    restored = FileWorkerClient._policy_from_boundary(boundary)
+    assert restored.additional_writable_paths == (hook_config,)
+
+
+@pytest.mark.asyncio
+async def test_real_bubblewrap_worker_allows_only_approved_hook_config(
+    tmp_path: Path,
+) -> None:
+    hooks = tmp_path / ".mewcode" / "hooks"
+    hooks.mkdir(parents=True)
+    manager = SandboxManager(
+        tmp_path,
+        SandboxConfig(enabled=True, required=True, network_access=False),
+    )
+    try:
+        try:
+            manager.initialize()
+        except SandboxUnavailableError as exc:
+            pytest.skip(str(exc))
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect="bash",
+            sandbox_manager=manager,
+        )
+        hook_config = hooks / "hooks.yaml"
+        decision = checker.check(
+            create_default_registry().get("WriteFile"),  # type: ignore[arg-type]
+            {"file_path": str(hook_config), "content": "version: 1\nhooks: []\n"},
+        )
+        assert decision.effect == "ask"
+        assert decision.execution_context is not None
+
+        worker = FileWorkerClient(manager.backend)
+        try:
+            allowed = await worker.execute(
+                "WriteFile",
+                {"file_path": str(hook_config), "content": "version: 1\nhooks: []\n"},
+                decision.execution_context,
+            )
+            sibling = await worker.execute(
+                "WriteFile",
+                {"file_path": str(hooks / "sibling.yaml"), "content": "escape"},
+                decision.execution_context,
+            )
+            rules = await worker.execute(
+                "WriteFile",
+                {
+                    "file_path": str(tmp_path / ".mewcode" / "rules" / "x.rules"),
+                    "content": "escape",
+                },
+                decision.execution_context,
+            )
+        finally:
+            await worker.close()
+    finally:
+        manager.close()
+
+    assert not allowed.is_error
+    assert hook_config.read_text(encoding="utf-8") == "version: 1\nhooks: []\n"
+    assert sibling.is_error
+    assert rules.is_error
+    assert not (hooks / "sibling.yaml").exists()
 
 
 def test_file_history_rejects_backup_paths_outside_session_storage(

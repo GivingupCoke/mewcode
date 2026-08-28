@@ -823,8 +823,54 @@ class TestAgentToolParams:
         from mewcode.tools.agent_tool import AgentToolParams
         params = AgentToolParams(prompt="do this", description="test")
         assert params.prompt == "do this"
-        assert params.subagent_type is None
+        assert params.subagent_type == "general-purpose"
+        assert params.context_mode == "fresh"
         assert params.run_in_background is False
+
+    def test_context_mode_schema_is_explicit(self):
+        from mewcode.tools.agent_tool import AgentToolParams
+
+        schema = AgentToolParams.model_json_schema()
+        properties = schema["properties"]
+        expected_descriptions = {
+            "prompt",
+            "description",
+            "subagent_type",
+            "context_mode",
+            "model",
+            "run_in_background",
+            "name",
+            "isolation",
+            "team_name",
+        }
+        assert expected_descriptions == properties.keys()
+        for field_name in expected_descriptions:
+            assert properties[field_name]["description"].strip()
+        assert properties["subagent_type"]["default"] == "general-purpose"
+        assert properties["context_mode"]["default"] == "fresh"
+        assert "fresh" in properties["context_mode"]["description"]
+        assert "fork" in properties["context_mode"]["description"]
+        assert schema["additionalProperties"] is False
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"subagent_type": ""},
+            {"subagent_type": None},
+            {"fork": True},
+            {"context_mode": "clone"},
+            {"isolation": "shared"},
+        ],
+    )
+    def test_rejects_invalid_or_legacy_fields(self, overrides):
+        from pydantic import ValidationError
+
+        from mewcode.tools.agent_tool import AgentToolParams
+
+        payload = {"prompt": "do", "description": "test"}
+        payload.update(overrides)
+        with pytest.raises(ValidationError):
+            AgentToolParams(**payload)
 
     def test_optional_fields(self):
         from mewcode.tools.agent_tool import AgentToolParams
@@ -842,6 +888,394 @@ class TestAgentToolParams:
         assert params.run_in_background is True
         assert params.name == "my-agent"
         assert params.isolation == "worktree"
+
+    @pytest.mark.asyncio
+    async def test_named_role_fork_uses_parent_context_and_background_task(
+        self, tmp_path: Path
+    ):
+        from mewcode.context import create_replacement_state
+        from mewcode.permissions import PermissionMode
+        from mewcode.shell_analysis import ShellDialect
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        definition = AgentDef(
+            agent_type="Explore",
+            when_to_use="explore",
+            permission_mode="default",
+            system_prompt="ROLE_INSTRUCTIONS_UNIQUE",
+            tools=["ReadFile"],
+            disallowed_tools=["Bash"],
+        )
+        loader = MagicMock()
+        loader.get.return_value = definition
+        parent = MagicMock()
+        parent.permission_mode = PermissionMode.DEFAULT
+        parent.permission_checker.shell_dialect = ShellDialect.BASH
+        parent.permission_checker.mcp_policy = None
+        parent.permission_checker.sandbox_manager = None
+        parent.registry = make_registry("ReadFile", "Bash")
+        parent._full_registry = None
+        parent.protocol = "anthropic"
+        parent.work_dir = str(tmp_path)
+        parent.max_iterations = 10
+        parent.context_window = 1000
+        parent.hook_engine = None
+        parent.task_supervisor = None
+        parent.agent_id = "parent"
+        parent.trace_id = "trace"
+        parent.client = MagicMock()
+        parent.replacement_state = create_replacement_state()
+        parent.replacement_state.seen_ids.add("parent-tool")
+        parent.replacement_state.replacements["parent-tool"] = "parent-value"
+        parent._current_conversation = ConversationManager()
+        parent._current_conversation.add_user_message("earlier context")
+
+        task_manager = MagicMock()
+        task_manager.launch.return_value = "task-1"
+        trace_manager = MagicMock()
+        trace_manager.create.return_value = MagicMock(agent_id="child")
+        captured: dict[str, object] = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured["agent"] = self
+                captured["registry"] = kwargs["registry"]
+                self.replacement_state = create_replacement_state()
+                self.parent_id = None
+                self.trace_id = None
+                self.agent_id = "child"
+                self.total_input_tokens = 0
+                self.total_output_tokens = 0
+
+        tool = AgentTool(
+            agent_loader=loader,
+            task_manager=task_manager,
+            trace_manager=trace_manager,
+            parent_agent=parent,
+            enable_fork=True,
+        )
+        tool._select_llm = MagicMock(return_value=MagicMock())
+
+        with patch("mewcode.agent.Agent", FakeAgent):
+            result = await tool.execute(
+                AgentToolParams(
+                    prompt="inspect the earlier result",
+                    description="inspect",
+                    subagent_type="Explore",
+                    context_mode="fork",
+                )
+            )
+
+        assert result.is_error is False
+        assert "Context: fork" in result.output
+        task_manager.launch.assert_called_once()
+        launch_kwargs = task_manager.launch.call_args.kwargs
+        assert launch_kwargs["task"] == ""
+        fork_conversation = launch_kwargs["fork_conversation"]
+        assert fork_conversation is not None
+        assert "earlier context" in fork_conversation.history[0].content
+        assert "inspect the earlier result" in fork_conversation.history[-1].content
+        fork_text = chr(10).join(
+            message.content for message in fork_conversation.history
+        )
+        assert "ROLE_INSTRUCTIONS_UNIQUE" in fork_text
+        assert [tool.name for tool in captured["registry"].list_tools()] == ["ReadFile"]
+        assert captured["agent"].replacement_state is not parent.replacement_state
+        assert captured["agent"].replacement_state.seen_ids == {"parent-tool"}
+        assert captured["agent"].replacement_state.replacements == {
+            "parent-tool": "parent-value"
+        }
+        captured["agent"].replacement_state.seen_ids.add("child-tool")
+        captured["agent"].replacement_state.replacements["parent-tool"] = "child-value"
+        assert "child-tool" not in parent.replacement_state.seen_ids
+        assert parent.replacement_state.replacements["parent-tool"] == "parent-value"
+
+    @pytest.mark.asyncio
+    async def test_fresh_role_runs_inline_even_when_fork_enabled(self, tmp_path: Path):
+        from mewcode.context import create_replacement_state
+        from mewcode.permissions import PermissionMode
+        from mewcode.shell_analysis import ShellDialect
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        definition = AgentDef(
+            agent_type="Explore",
+            when_to_use="explore",
+            permission_mode="default",
+            system_prompt="TEAM_ROLE_INSTRUCTIONS_UNIQUE",
+        )
+        loader = MagicMock()
+        loader.get.return_value = definition
+        parent = MagicMock()
+        parent.permission_mode = PermissionMode.DEFAULT
+        parent.permission_checker.shell_dialect = ShellDialect.BASH
+        parent.permission_checker.mcp_policy = None
+        parent.permission_checker.sandbox_manager = None
+        parent.registry = make_registry("ReadFile")
+        parent._full_registry = None
+        parent.protocol = "anthropic"
+        parent.work_dir = str(tmp_path)
+        parent.max_iterations = 10
+        parent.context_window = 1000
+        parent.hook_engine = None
+        parent.task_supervisor = None
+        parent.agent_id = "parent"
+        parent.trace_id = "trace"
+        parent.client = MagicMock()
+        parent.replacement_state = create_replacement_state()
+        task_manager = MagicMock()
+        trace_manager = MagicMock()
+        trace_manager.create.return_value = MagicMock(agent_id="child")
+        captured: dict[str, object] = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured["agent"] = self
+                self.replacement_state = create_replacement_state()
+                self.parent_id = None
+                self.trace_id = None
+                self.agent_id = "child"
+                self.total_input_tokens = 0
+                self.total_output_tokens = 0
+
+            async def run_to_completion(self, prompt: str) -> str:
+                captured["prompt"] = prompt
+                return "done"
+
+        tool = AgentTool(
+            agent_loader=loader,
+            task_manager=task_manager,
+            trace_manager=trace_manager,
+            parent_agent=parent,
+            enable_fork=True,
+        )
+        tool._select_llm = MagicMock(return_value=MagicMock())
+
+        with patch("mewcode.agent.Agent", FakeAgent):
+            result = await tool.execute(
+                AgentToolParams(
+                    prompt="independent inspection",
+                    description="inspect",
+                    subagent_type="Explore",
+                )
+            )
+
+        assert "Context: fresh" in result.output
+        assert result.output.endswith("done")
+        task_manager.launch.assert_not_called()
+        assert captured["prompt"] == "independent inspection"
+        assert captured["agent"].replacement_state is not parent.replacement_state
+
+    @pytest.mark.asyncio
+    async def test_worktree_fork_fails_before_creating_worktree(self, tmp_path: Path):
+        from mewcode.permissions import PermissionMode
+        from mewcode.shell_analysis import ShellDialect
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        definition = AgentDef(
+            agent_type="worker",
+            when_to_use="worker",
+            permission_mode="default",
+            isolation="worktree",
+        )
+        loader = MagicMock()
+        loader.get.return_value = definition
+        worktree_manager = MagicMock()
+        parent = MagicMock()
+        parent.permission_mode = PermissionMode.DEFAULT
+        parent.permission_checker.shell_dialect = ShellDialect.BASH
+        parent.registry = make_registry("ReadFile")
+        parent.work_dir = str(tmp_path)
+
+        tool = AgentTool(
+            agent_loader=loader,
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=parent,
+            enable_fork=True,
+            worktree_manager=worktree_manager,
+        )
+
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="fork in worktree",
+                description="test",
+                subagent_type="worker",
+                context_mode="fork",
+            )
+        )
+
+        assert result.is_error is True
+        assert "fork" in result.output.lower()
+        worktree_manager.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_in_process_teammate_fork_keeps_named_role(self, tmp_path: Path):
+        from mewcode.context import create_replacement_state
+        from mewcode.permissions import PermissionMode
+        from mewcode.shell_analysis import ShellDialect
+        from mewcode.teams.models import AgentTeam, BackendType
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        definition = AgentDef(
+            agent_type="Explore",
+            when_to_use="explore",
+            permission_mode="default",
+            system_prompt="TEAM_ROLE_INSTRUCTIONS_UNIQUE",
+        )
+        loader = MagicMock()
+        loader.get.return_value = definition
+        team = AgentTeam(name="team", lead_agent_id="parent")
+        team_manager = MagicMock()
+        team_manager.get_team.return_value = team
+        team_manager.detect_backend.return_value = BackendType.IN_PROCESS
+        worktree_manager = MagicMock()
+        worktree_manager.create = AsyncMock(
+            return_value=MagicMock(path=str(tmp_path / "worktree"))
+        )
+
+        parent = MagicMock()
+        parent.permission_mode = PermissionMode.DEFAULT
+        parent.permission_checker.shell_dialect = ShellDialect.BASH
+        parent.permission_checker.mcp_policy = None
+        parent.permission_checker.sandbox_manager = None
+        parent.registry = make_registry("ReadFile", "Bash")
+        parent._full_registry = None
+        parent.protocol = "anthropic"
+        parent.work_dir = str(tmp_path)
+        parent.max_iterations = 10
+        parent.context_window = 1000
+        parent.hook_engine = None
+        parent.task_supervisor = None
+        parent.agent_id = "parent"
+        parent.trace_id = "trace"
+        parent.client = MagicMock()
+        parent.replacement_state = create_replacement_state()
+        parent.replacement_state.seen_ids.add("team-parent-tool")
+        parent.replacement_state.replacements["team-parent-tool"] = "parent-value"
+        parent._current_conversation = ConversationManager()
+        parent._current_conversation.add_user_message("team context")
+
+        task_manager = MagicMock()
+        task_manager.launch.return_value = "task-1"
+        trace_manager = MagicMock()
+        trace_manager.create.return_value = MagicMock(agent_id="child")
+        captured: dict[str, object] = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured["agent"] = self
+                self.replacement_state = create_replacement_state()
+                self.parent_id = None
+                self.trace_id = None
+                self.agent_id = "child"
+                self.total_input_tokens = 0
+                self.total_output_tokens = 0
+
+        tool = AgentTool(
+            agent_loader=loader,
+            task_manager=task_manager,
+            trace_manager=trace_manager,
+            parent_agent=parent,
+            enable_fork=True,
+            worktree_manager=worktree_manager,
+            team_manager=team_manager,
+        )
+        tool._select_llm = MagicMock(return_value=MagicMock(model="test-model"))
+
+        with patch("mewcode.agent.Agent", FakeAgent):
+            result = await tool.execute(
+                AgentToolParams(
+                    prompt="continue the team context",
+                    description="continue",
+                    subagent_type="Explore",
+                    context_mode="fork",
+                    team_name="team",
+                )
+            )
+
+        assert result.is_error is False
+        worktree_manager.create.assert_awaited_once()
+        task_manager.launch.assert_called_once()
+        launch_kwargs = task_manager.launch.call_args.kwargs
+        assert launch_kwargs["task"] == ""
+        assert launch_kwargs["fork_conversation"] is not None
+        fork_conversation = launch_kwargs["fork_conversation"]
+        assert "team context" in fork_conversation.history[0].content
+        assert "continue the team context" in fork_conversation.history[-1].content
+        fork_text = chr(10).join(message.content for message in fork_conversation.history)
+        assert "TEAM_ROLE_INSTRUCTIONS_UNIQUE" in fork_text
+        assert "You are running as an agent in a team" in fork_text
+        assert captured["agent"].replacement_state is not parent.replacement_state
+        assert captured["agent"].replacement_state.seen_ids == {"team-parent-tool"}
+        assert captured["agent"].replacement_state.replacements == {
+            "team-parent-tool": "parent-value"
+        }
+        captured["agent"].replacement_state.seen_ids.add("team-child-tool")
+        captured["agent"].replacement_state.replacements["team-parent-tool"] = (
+            "child-value"
+        )
+        assert "team-child-tool" not in parent.replacement_state.seen_ids
+        assert (
+            parent.replacement_state.replacements["team-parent-tool"]
+            == "parent-value"
+        )
+        assert team_manager.register_member.call_args.args[1].agent_type == "Explore"
+
+    @pytest.mark.asyncio
+    async def test_pane_teammate_fork_rejected_before_worktree_creation(
+        self, tmp_path: Path
+    ):
+        from mewcode.permissions import PermissionMode
+        from mewcode.shell_analysis import ShellDialect
+        from mewcode.teams.models import AgentTeam, BackendType
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        definition = AgentDef(
+            agent_type="Explore",
+            when_to_use="explore",
+            permission_mode="default",
+        )
+        loader = MagicMock()
+        loader.get.return_value = definition
+        team = AgentTeam(name="team", lead_agent_id="parent")
+        team_manager = MagicMock()
+        team_manager.get_team.return_value = team
+        team_manager.detect_backend.return_value = BackendType.TMUX
+        worktree_manager = MagicMock()
+        worktree_manager.create = AsyncMock()
+
+        parent = MagicMock()
+        parent.permission_mode = PermissionMode.DEFAULT
+        parent.permission_checker.shell_dialect = ShellDialect.BASH
+        parent.registry = make_registry("ReadFile")
+        parent.work_dir = str(tmp_path)
+        parent._current_conversation = ConversationManager()
+        parent._current_conversation.add_user_message("pane context")
+
+        tool = AgentTool(
+            agent_loader=loader,
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=parent,
+            enable_fork=True,
+            worktree_manager=worktree_manager,
+            team_manager=team_manager,
+        )
+
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="fork pane teammate",
+                description="test",
+                subagent_type="Explore",
+                context_mode="fork",
+                team_name="team",
+            )
+        )
+
+        assert result.is_error is True
+        assert "fork" in result.output.lower()
+        worktree_manager.create.assert_not_awaited()
+        team_manager.register_member.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_plan_parent_forces_child_plan_mode_and_shell_dialect(

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from mewcode.permissions.protected import is_exact_project_hook_config_path
 from mewcode.sandbox.policy import SandboxMode, SandboxPolicy
 
 
@@ -163,6 +164,8 @@ class BubblewrapBackend(SandboxBackend):
         if not policy.network_access:
             command.append("--unshare-net")
 
+        additional_writable_paths = _validate_additional_writable_paths(policy)
+
         # 先把主机根目录只读挂载，再只对精确授权根提升为可写。
         command.extend(("--ro-bind", "/", "/"))
         for root in policy.writable_roots:
@@ -175,6 +178,24 @@ class BubblewrapBackend(SandboxBackend):
             if path.exists():
                 value = str(path)
                 command.extend(("--ro-bind", value, value))
+
+        # Protect not-yet-created control trees too.  Fold descendants into
+        # their already protected ancestor so a readonly parent is not
+        # followed by an attempt to create a child below that mount.
+        for path in _fold_protected_directories(policy.protected_directories):
+            value = str(path)
+            if path.exists():
+                command.extend(("--ro-bind", value, value))
+                continue
+            command.extend(("--tmpfs", value, "--remount-ro", value))
+
+        # Plan and other narrowly authorized writes must be rebound after all
+        # broad and exact protections, otherwise a protected parent wins.
+        for path in additional_writable_paths:
+            if not path.exists():
+                continue
+            value = str(path)
+            command.extend(("--bind", value, value))
 
         # 只读根仍可读取宿主文件；敏感资源必须显式遮蔽。
         for path in policy.deny_read:
@@ -189,6 +210,70 @@ class BubblewrapBackend(SandboxBackend):
         command.extend(("--chdir", str(Path(cwd).resolve(strict=False)), "--"))
         command.extend(str(part) for part in argv)
         return tuple(command)
+
+
+def _fold_protected_directories(
+    paths: Sequence[Path],
+) -> tuple[Path, ...]:
+    """Keep only the shortest protected directory for each subtree."""
+
+    ordered = sorted(
+        {Path(path).resolve(strict=False) for path in paths},
+        key=lambda path: (len(path.parts), str(path)),
+    )
+    folded: list[Path] = []
+    for path in ordered:
+        if any(path == parent or path.is_relative_to(parent) for parent in folded):
+            continue
+        folded.append(path)
+    return tuple(folded)
+
+
+def _validate_additional_writable_paths(
+    policy: SandboxPolicy,
+) -> tuple[Path, ...]:
+    """Reject bind paths that could shadow or enter strict protections."""
+
+    protected_paths = tuple(
+        Path(path).expanduser().resolve(strict=False)
+        for path in policy.protected_paths
+    )
+    protected_directories = tuple(
+        Path(path).expanduser().resolve(strict=False)
+        for path in policy.protected_directories
+    )
+    additional: list[Path] = []
+    for raw_path in policy.additional_writable_paths:
+        path = Path(raw_path).expanduser().resolve(strict=False)
+        for protected in protected_paths:
+            if _is_same_or_descendant(path, protected) or _is_same_or_descendant(
+                protected, path
+            ):
+                if (
+                    _is_same_or_descendant(path, protected)
+                    and path != protected
+                    and path.parent == protected
+                    and any(
+                        is_exact_project_hook_config_path(root, path)
+                        for root in policy.workspace_roots
+                    )
+                ):
+                    continue
+                raise ValueError(
+                    f"additional writable path conflicts with protected path: {path}"
+                )
+        for protected in protected_directories:
+            if path == protected or _is_same_or_descendant(protected, path):
+                raise ValueError(
+                    "additional writable path conflicts with protected directory: "
+                    f"{path}"
+                )
+        additional.append(path)
+    return tuple(additional)
+
+
+def _is_same_or_descendant(path: Path, parent: Path) -> bool:
+    return path == parent or path.is_relative_to(parent)
 
 
 def select_backend() -> SandboxBackend:

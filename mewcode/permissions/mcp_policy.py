@@ -8,19 +8,46 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
+try:  # POSIX/WSL: advisory file locks provide cross-process serialization.
+    import fcntl
+except ImportError:  # pragma: no cover - exercised only on non-POSIX hosts.
+    fcntl = None
+
+try:  # Native Windows: lock one byte in the stable sidecar file.
+    import msvcrt
+except ImportError:  # pragma: no cover - exercised only on non-Windows hosts.
+    msvcrt = None
+
 from mewcode.permissions.modes import DecisionEffect, PermissionMode
 
-MCPApproval = Literal["auto", "prompt", "deny"]
+# MCP approval values use the same public vocabulary as ordinary tools.
+# ``auto`` and ``prompt`` remain accepted as legacy aliases at the model
+# boundary so existing in-memory callers and older config files continue to
+# work while all new configuration is canonicalized to allow/ask/deny.
+MCPApproval = Literal["allow", "ask", "deny"]
+_MCP_APPROVAL_ALIASES = {"auto": "allow", "prompt": "ask"}
 MCPServicePolicy = Literal["cautious", "balanced", "service_hints"]
 MCPEffect = Literal["read", "write", "destructive", "unknown"]
 MCPAssessmentSource = Literal["local_profile", "service_hint", "unknown"]
 MCPServerTrustState = Literal["allow", "deny", "ask"]
+
+_FALLBACK_STATE_LOCKS: dict[str, threading.Lock] = {}
+_FALLBACK_STATE_LOCKS_GUARD = threading.Lock()
+
+
+def _fallback_state_lock(path: Path) -> threading.Lock:
+    """Return a process-local lock for hosts without POSIX ``flock``."""
+    key = os.path.abspath(os.fspath(path))
+    with _FALLBACK_STATE_LOCKS_GUARD:
+        return _FALLBACK_STATE_LOCKS.setdefault(key, threading.Lock())
 
 
 @dataclass(frozen=True)
@@ -48,6 +75,12 @@ class MCPToolHints:
 @dataclass(frozen=True)
 class MCPToolOverride:
     approval: MCPApproval
+
+    def __post_init__(self) -> None:
+        canonical = _MCP_APPROVAL_ALIASES.get(self.approval, self.approval)
+        if canonical not in {"allow", "ask", "deny"}:
+            raise ValueError("MCP tool approval must be allow, ask, or deny")
+        object.__setattr__(self, "approval", canonical)
 
 
 @dataclass(frozen=True)
@@ -447,6 +480,326 @@ class MCPRuleStore:
         return True
 
 
+class MCPStateStore:
+    """Unified, user-owned MCP trust and persistent approval state.
+
+    The state file is intentionally separate from MCP connection configuration.
+    It contains only server/tool identities and their fingerprints; connection
+    arguments, environment variables, headers, and call arguments never enter
+    this store.
+
+    Existing installations are read from the two legacy stores only until the
+    first successful write creates ``mcp-state.yaml``.  Once that file exists,
+    it is the sole source of persisted state, including when it is malformed:
+    malformed state fails closed rather than falling back to stale files.
+    """
+
+    _VERSION = 1
+    _STATE_FIELDS = frozenset({"version", "trusted_servers", "allowed_tools"})
+    _TRUSTED_ENTRY_FIELDS = frozenset(
+        {"server", "server_fingerprint", "decision"}
+    )
+    _ALLOWED_ENTRY_FIELDS = frozenset(
+        {
+            "server",
+            "tool",
+            "server_fingerprint",
+            "tool_definition_fingerprint",
+            "decision",
+        }
+    )
+
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        trust_path: str | Path | None = None,
+        rules_path: str | Path | None = None,
+        legacy_trust_path: str | Path | None = None,
+        legacy_rules_path: str | Path | None = None,
+    ) -> None:
+        if trust_path is not None and legacy_trust_path is not None:
+            raise TypeError("trust_path and legacy_trust_path are aliases")
+        if rules_path is not None and legacy_rules_path is not None:
+            raise TypeError("rules_path and legacy_rules_path are aliases")
+        self.path = Path(path or (Path.home() / ".mewcode" / "mcp-state.yaml"))
+        self.legacy_trust_path = Path(
+            legacy_trust_path
+            or trust_path
+            or (Path.home() / ".mewcode" / "mcp-trust.yaml")
+        )
+        self.legacy_rules_path = Path(
+            legacy_rules_path
+            or rules_path
+            or (Path.home() / ".mewcode" / "mcp-rules.yaml")
+        )
+
+    @staticmethod
+    def _valid_text(value: Any) -> bool:
+        return isinstance(value, str) and bool(value)
+
+    @classmethod
+    def _parse_trusted_servers(
+        cls, entries: Any
+    ) -> set[MCPServerIdentity] | None:
+        if not isinstance(entries, list):
+            return None
+        trusted: set[MCPServerIdentity] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            if set(entry) != cls._TRUSTED_ENTRY_FIELDS:
+                return None
+            server = entry.get("server")
+            fingerprint = entry.get("server_fingerprint")
+            decision = entry.get("decision")
+            if not cls._valid_text(server) or not cls._valid_text(fingerprint):
+                return None
+            if decision != "trust":
+                return None
+            trusted.add(MCPServerIdentity(server, fingerprint))
+        return trusted
+
+    @classmethod
+    def _parse_allowed_tools(cls, entries: Any) -> set[MCPToolIdentity] | None:
+        if not isinstance(entries, list):
+            return None
+        allowed: set[MCPToolIdentity] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            if set(entry) != cls._ALLOWED_ENTRY_FIELDS:
+                return None
+            server = entry.get("server")
+            tool = entry.get("tool")
+            fingerprint = entry.get("server_fingerprint")
+            definition = entry.get("tool_definition_fingerprint")
+            decision = entry.get("decision")
+            if not all(
+                cls._valid_text(value)
+                for value in (server, tool, fingerprint, definition)
+            ):
+                return None
+            if decision != "allow":
+                return None
+            allowed.add(MCPToolIdentity(server, tool, fingerprint, definition))
+        return allowed
+
+    def _read_state(
+        self,
+    ) -> tuple[bool, bool, set[MCPServerIdentity], set[MCPToolIdentity]]:
+        """Return ``(exists, valid, trusted, allowed)`` for the new file."""
+        # lexists treats a broken symlink or a directory at the state path as
+        # present.  Both must fail closed instead of enabling legacy fallback.
+        if not os.path.lexists(self.path):
+            return False, True, set(), set()
+        if not self.path.is_file():
+            return True, False, set(), set()
+        try:
+            raw = yaml.safe_load(self.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return True, False, set(), set()
+        if not isinstance(raw, dict):
+            return True, False, set(), set()
+        if set(raw) != self._STATE_FIELDS:
+            return True, False, set(), set()
+        version = raw.get("version")
+        if isinstance(version, bool) or not isinstance(version, int):
+            return True, False, set(), set()
+        if version != self._VERSION:
+            return True, False, set(), set()
+        trusted = self._parse_trusted_servers(raw.get("trusted_servers"))
+        allowed = self._parse_allowed_tools(raw.get("allowed_tools"))
+        if trusted is None or allowed is None:
+            return True, False, set(), set()
+        return True, True, trusted, allowed
+
+    def _load_legacy_trusted(self) -> set[MCPServerIdentity]:
+        return MCPServerTrustStore(self.legacy_trust_path).load_trusted()
+
+    def _load_legacy_allowed(self) -> set[MCPToolIdentity]:
+        return MCPRuleStore(self.legacy_rules_path).load_allowed()
+
+    def _snapshot(
+        self,
+    ) -> tuple[bool, bool, set[MCPServerIdentity], set[MCPToolIdentity]]:
+        exists, valid, trusted, allowed = self._read_state()
+        if exists:
+            return exists, valid, trusted, allowed
+        return (
+            False,
+            True,
+            self._load_legacy_trusted(),
+            self._load_legacy_allowed(),
+        )
+
+    @staticmethod
+    def _trusted_entries(
+        trusted: set[MCPServerIdentity],
+    ) -> list[dict[str, str]]:
+        return [
+            {
+                "server": item.server,
+                "server_fingerprint": item.server_fingerprint,
+                "decision": "trust",
+            }
+            for item in sorted(
+                trusted,
+                key=lambda item: (item.server, item.server_fingerprint),
+            )
+        ]
+
+    @staticmethod
+    def _allowed_entries(
+        allowed: set[MCPToolIdentity],
+    ) -> list[dict[str, str]]:
+        return [
+            {
+                "server": item.server,
+                "tool": item.tool,
+                "server_fingerprint": item.server_fingerprint,
+                "tool_definition_fingerprint": item.tool_definition_fingerprint,
+                "decision": "allow",
+            }
+            for item in sorted(
+                allowed,
+                key=lambda item: (
+                    item.server,
+                    item.tool,
+                    item.server_fingerprint,
+                    item.tool_definition_fingerprint,
+                ),
+            )
+        ]
+
+    def _write_state(
+        self,
+        trusted: set[MCPServerIdentity],
+        allowed: set[MCPToolIdentity],
+    ) -> bool:
+        payload = yaml.safe_dump(
+            {
+                "version": self._VERSION,
+                "trusted_servers": self._trusted_entries(trusted),
+                "allowed_tools": self._allowed_entries(allowed),
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        temporary: str | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(
+                prefix="mcp-state-", suffix=".tmp", dir=self.path.parent
+            )
+            if os.name != "nt":
+                try:
+                    os.chmod(temporary, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+            if os.name != "nt":
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+        except (OSError, UnicodeError):
+            return False
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        return True
+
+    @contextmanager
+    def _exclusive_lock(self):
+        """Serialize state read-modify-write operations across processes.
+
+        The lock is held separately from the state file because the latter is
+        atomically replaced.  POSIX ``flock`` is the authoritative Linux/WSL
+        implementation; native Windows uses ``msvcrt.locking``.  The final
+        process-local fallback only applies to unsupported hosts.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        if fcntl is not None:
+            flags = os.O_RDWR | os.O_CREAT
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags | nofollow, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            return
+
+        if msvcrt is not None:  # pragma: no cover - requires native Windows.
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                finally:
+                    os.close(fd)
+            return
+
+        lock = _fallback_state_lock(lock_path)
+        with lock:
+            yield
+
+    def load_trusted(self) -> set[MCPServerIdentity]:
+        _exists, valid, trusted, _allowed = self._snapshot()
+        return trusted if valid else set()
+
+    def is_trusted(self, identity: MCPServerIdentity) -> bool:
+        return identity in self.load_trusted()
+
+    def append_trust(self, identity: MCPServerIdentity) -> bool:
+        try:
+            with self._exclusive_lock():
+                exists, valid, trusted, allowed = self._snapshot()
+                if exists and not valid:
+                    return False
+                if exists and identity in trusted:
+                    return True
+                trusted.add(identity)
+                return self._write_state(trusted, allowed)
+        except OSError:
+            return False
+
+    def load_allowed(self) -> set[MCPToolIdentity]:
+        _exists, valid, _trusted, allowed = self._snapshot()
+        return allowed if valid else set()
+
+    def append_allow(self, identity: MCPToolIdentity) -> bool:
+        try:
+            with self._exclusive_lock():
+                exists, valid, trusted, allowed = self._snapshot()
+                if exists and not valid:
+                    return False
+                if exists and identity in allowed:
+                    return True
+                allowed.add(identity)
+                return self._write_state(trusted, allowed)
+        except OSError:
+            return False
+
+
 class MCPToolPolicy:
     def __init__(
         self,
@@ -454,11 +807,17 @@ class MCPToolPolicy:
         *,
         rule_store: MCPRuleStore | None = None,
         server_trust_store: MCPServerTrustStore | None = None,
+        state_store: MCPStateStore | None = None,
         profile_registry: MCPToolProfileRegistry | None = None,
     ) -> None:
         self.config = config or MCPPolicyConfig()
-        self.rule_store = rule_store or MCPRuleStore()
-        self.server_trust_store = server_trust_store or MCPServerTrustStore()
+        unified_store = state_store or MCPStateStore()
+        self.state_store = unified_store
+        # Keep the legacy injection points for callers/tests that intentionally
+        # scope each store to a temporary path.  Normal production construction
+        # has both attributes pointing at the unified state store.
+        self.rule_store = rule_store or unified_store
+        self.server_trust_store = server_trust_store or unified_store
         self.profile_registry = profile_registry or MCPToolProfileRegistry()
         self._session_allowed: set[MCPToolIdentity] = set()
         self._session_trusted_servers: set[MCPServerIdentity] = set()
@@ -560,16 +919,16 @@ class MCPToolPolicy:
         if mode is PermissionMode.BYPASS:
             return MCPPolicyDecision("allow", "bypassPermissions allows trusted MCP tool")
 
-        if approval == "prompt":
+        if approval == "ask":
             if mode is PermissionMode.DONT_ASK:
-                return MCPPolicyDecision("deny", "dontAsk cannot prompt for MCP tool")
+                return MCPPolicyDecision("deny", "dontAsk cannot ask for MCP tool")
             return MCPPolicyDecision(
-                "ask", "MCP tool is configured to prompt", persistence_allowed=False
+                "ask", "MCP tool is configured to ask for confirmation", persistence_allowed=False
             )
 
-        if approval == "auto":
+        if approval == "allow":
             return MCPPolicyDecision(
-                "allow", "MCP tool is explicitly configured for auto approval"
+                "allow", "MCP tool is explicitly configured to allow"
             )
 
         persisted = (

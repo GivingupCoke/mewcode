@@ -61,6 +61,7 @@ class ShellAnalysis:
     ast: ShellAst | None
     accesses: tuple["ResourceAccess", ...] = ()
     resources_complete: bool = True
+    nested_shells: tuple["ShellAnalysis", ...] = ()
 
 
 _MAX_SHELL_SOURCE_BYTES = 64 * 1024
@@ -600,6 +601,7 @@ def _analyze_shell_command(
 
     reasons: list[str] = []
     resources_complete = True
+    nested_shells: list[ShellAnalysis] = []
     accesses: list[ResourceAccess] = [
         ResourceAccess(
             kind=AccessKind.ENV_READ,
@@ -633,14 +635,38 @@ def _analyze_shell_command(
                 reasons.append(
                     "Inline Shell command string is not statically identifiable"
                 )
+                nested_shells.append(
+                    ShellAnalysis(
+                        ShellRisk.UNKNOWN,
+                        ("Inline Shell command string is not statically identifiable",),
+                        None,
+                        resources_complete=False,
+                    )
+                )
             elif not inline_shell.complete or inline_shell.source is None:
                 resources_complete = False
                 reasons.append(
                     inline_shell.reason or "Inline Shell command is incomplete"
                 )
+                nested_shells.append(
+                    ShellAnalysis(
+                        ShellRisk.UNKNOWN,
+                        (inline_shell.reason or "Inline Shell command is incomplete",),
+                        None,
+                        resources_complete=False,
+                    )
+                )
             elif depth >= _MAX_INLINE_SHELL_DEPTH:
                 resources_complete = False
                 reasons.append("Inline Shell recursion limit exceeded")
+                nested_shells.append(
+                    ShellAnalysis(
+                        ShellRisk.UNKNOWN,
+                        ("Inline Shell recursion limit exceeded",),
+                        None,
+                        resources_complete=False,
+                    )
+                )
             else:
                 nested = _analyze_shell_command(
                     inline_shell.source,
@@ -648,6 +674,7 @@ def _analyze_shell_command(
                     environment,
                     depth + 1,
                 )
+                nested_shells.append(nested)
                 accesses.extend(nested.accesses)
                 if not nested.resources_complete:
                     resources_complete = False
@@ -674,9 +701,15 @@ def _analyze_shell_command(
             ast,
             unique_accesses,
             resources_complete,
+            tuple(nested_shells),
         )
     return ShellAnalysis(
-        ShellRisk.READ_ONLY, (), ast, unique_accesses, resources_complete
+        ShellRisk.READ_ONLY,
+        (),
+        ast,
+        unique_accesses,
+        resources_complete,
+        tuple(nested_shells),
     )
 
 

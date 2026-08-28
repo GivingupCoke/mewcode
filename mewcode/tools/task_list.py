@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -16,8 +16,17 @@ if TYPE_CHECKING:
 
 
 class TaskListParams(BaseModel):
-    status: str | None = None
-    assignee: str | None = None
+    status: str | None = Field(
+        default=None,
+        description=(
+            "Optional status filter: 'pending', 'in_progress', 'completed', or "
+            "'blocked'. Omit to include every status."
+        ),
+    )
+    assignee: str | None = Field(
+        default=None,
+        description="Optional teammate-name filter. Omit to include every assignee.",
+    )
 
 
 class TaskListTool(Tool):

@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from mewcode.permissions.protected import is_exact_project_hook_config_path
 from mewcode.sandbox.backend import SandboxBackend
 from mewcode.sandbox.policy import SandboxMode, SandboxPolicy
 from mewcode.tools.base import ToolExecutionContext, ToolResult
@@ -57,9 +58,12 @@ class _Boundary:
     workspace_roots: tuple[str, ...]
     writable_roots: tuple[str, ...]
     protected_paths: tuple[str, ...]
+    protected_directories: tuple[str, ...]
     deny_read: tuple[str, ...]
     session_tmp: str
     history: _HistoryConfig | None
+    network_access: bool = False
+    additional_writable_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_context(
@@ -79,9 +83,16 @@ class _Boundary:
             workspace_roots=tuple(str(path) for path in policy.workspace_roots),
             writable_roots=tuple(str(path) for path in policy.writable_roots),
             protected_paths=tuple(str(path) for path in policy.protected_paths),
+            protected_directories=tuple(
+                str(path) for path in policy.protected_directories
+            ),
             deny_read=tuple(str(path) for path in policy.deny_read),
             session_tmp=str(policy.session_tmp),
             history=history,
+            network_access=policy.network_access,
+            additional_writable_paths=tuple(
+                str(path) for path in policy.additional_writable_paths
+            ),
         )
 
     def to_json(self) -> str:
@@ -99,9 +110,12 @@ class _Boundary:
                 "workspace_roots": self.workspace_roots,
                 "writable_roots": self.writable_roots,
                 "protected_paths": self.protected_paths,
+                "protected_directories": self.protected_directories,
                 "deny_read": self.deny_read,
                 "session_tmp": self.session_tmp,
                 "history": history,
+                "network_access": self.network_access,
+                "additional_writable_paths": self.additional_writable_paths,
             },
             separators=(",", ":"),
         )
@@ -483,7 +497,9 @@ class FileWorkerClient:
     def _policy_from_boundary(boundary: _Boundary) -> SandboxPolicy:
         session_tmp = Path(boundary.session_tmp)
         writable = tuple(Path(path) for path in boundary.writable_roots)
-        if boundary.mode == SandboxMode.READ_ONLY.value:
+        if boundary.additional_writable_paths:
+            additional = tuple(Path(path) for path in boundary.additional_writable_paths)
+        elif boundary.mode == SandboxMode.READ_ONLY.value:
             additional = tuple(path for path in writable if path != session_tmp)
         else:
             standard = {session_tmp, *(Path(path) for path in boundary.workspace_roots)}
@@ -492,8 +508,12 @@ class FileWorkerClient:
             workspace_roots=tuple(Path(path) for path in boundary.workspace_roots),
             session_tmp=session_tmp,
             protected_paths=tuple(Path(path) for path in boundary.protected_paths),
+            protected_directories=tuple(
+                Path(path) for path in boundary.protected_directories
+            ),
             deny_read=tuple(Path(path) for path in boundary.deny_read),
             additional_writable_paths=additional,
+            network_access=boundary.network_access,
             mode=SandboxMode(boundary.mode),
         )
 
@@ -511,24 +531,34 @@ class FileWorkerClient:
         }
 
     def _worker_launch_policy(self, policy: SandboxPolicy) -> SandboxPolicy:
-        if policy.mode is not SandboxMode.FULL_ACCESS:
-            return policy
-        if self.backend.name != "bubblewrap":
-            return policy
-        # BYPASS grants full filesystem access, but the worker still runs inside
-        # Bubblewrap for PID/session/network isolation instead of falling back to
-        # a plain host process.
-        return SandboxPolicy(
-            workspace_roots=(Path("/"),),
-            session_tmp=policy.session_tmp,
-            network_access=policy.network_access,
-            mode=SandboxMode.WORKSPACE_WRITE,
-        )
+        return policy
 
     @staticmethod
     def _prepare_additional_write_paths(policy: SandboxPolicy) -> None:
         for path in policy.additional_writable_paths:
+            if path.is_symlink():
+                raise FileWorkerProtocolError(
+                    f"authorized write path may not be a symlink: {path}"
+                )
             if path.exists():
+                continue
+            is_hook_config = any(
+                is_exact_project_hook_config_path(root, path)
+                for root in policy.workspace_roots
+            )
+            if is_hook_config:
+                # The parent tree is itself protected by the sandbox.  Create
+                # only the approved leaf's directory scaffolding before the
+                # final bind; sibling files remain protected in the worker.
+                for parent in (path.parent.parent, path.parent):
+                    if parent.exists():
+                        if parent.is_symlink() or not parent.is_dir():
+                            raise FileWorkerProtocolError(
+                                f"authorized write parent is not a directory: {parent}"
+                            )
+                        continue
+                    parent.mkdir()
+                path.touch(exist_ok=False)
                 continue
             if not path.parent.is_dir():
                 raise FileWorkerProtocolError(

@@ -47,6 +47,8 @@ from mewcode.permissions import (
     PermissionMode,
 )
 from mewcode.hooks import HookContext, HookEngine, ToolRejectedError
+from mewcode.hooks.loader import load_project_hooks
+from mewcode.hooks.models import Hook
 from mewcode.hooks.engine import HookNotification
 from mewcode.prompts import build_environment_context, build_plan_mode_reminder, build_system_prompt
 from mewcode.tools import ToolRegistry
@@ -377,13 +379,62 @@ class Agent:
             Callable[[str, PermissionMode], None] | None
         ) = None
         self.file_history: Any = None
+        self._startup_hook_ran = False
+        if self.hook_engine is not None and hasattr(
+            self.hook_engine, "set_permission_mode"
+        ):
+            self.hook_engine.set_permission_mode(self.permission_mode)
+            if (
+                self.permission_checker is not None
+                and self.permission_checker.sandbox_manager is not None
+            ):
+                try:
+                    self._sync_hook_execution_boundary()
+                except RuntimeError:
+                    # Some isolated unit tests inject an uninitialized manager;
+                    # the production startup path initializes it first.
+                    pass
 
     def set_work_dir(self, work_dir: str) -> None:
         """Rebind the agent and its permission boundary as one operation."""
         resolved = str(Path(work_dir).expanduser().resolve())
+        previous = str(Path(self.work_dir).expanduser().resolve(strict=False))
+        changed = resolved != previous
+        reload_hooks = bool(
+            changed
+            and self.hook_engine is not None
+            and getattr(self.hook_engine, "authorization_required", False)
+            and hasattr(self.hook_engine, "replace_hooks")
+        )
+        loaded_hooks = None
+        if reload_hooks:
+            try:
+                loaded_hooks = load_project_hooks(resolved)
+            except Exception:
+                # Clear the old project before surfacing the configuration
+                # error; neither normal mode nor BYPASS may run stale Hooks.
+                self.work_dir = resolved
+                if self.permission_checker is not None:
+                    self.permission_checker.set_project_root(resolved)
+                self.hook_engine.replace_hooks([], project_root=resolved)
+                self._startup_hook_ran = False
+                try:
+                    self._sync_hook_execution_boundary()
+                except Exception:
+                    log.exception("Could not sync failed Hook project boundary")
+                raise
         if self.permission_checker is not None:
             self.permission_checker.set_project_root(resolved)
         self.work_dir = resolved
+        if self.hook_engine is not None and getattr(
+            self.hook_engine, "authorization_required", False
+        ):
+            if reload_hooks:
+                self.hook_engine.replace_hooks(loaded_hooks or [], project_root=resolved)
+            else:
+                self.hook_engine.set_project_root(resolved)
+        if changed:
+            self._startup_hook_ran = False
         self._sync_hook_execution_boundary()
 
     @property
@@ -420,6 +471,10 @@ class Agent:
         self.permission_mode = mode
         if self.permission_checker:
             self.permission_checker.mode = mode
+        if self.hook_engine is not None and hasattr(
+            self.hook_engine, "set_permission_mode"
+        ):
+            self.hook_engine.set_permission_mode(mode)
         self._sync_hook_execution_boundary()
 
     def _sync_hook_execution_boundary(self) -> None:
@@ -432,7 +487,9 @@ class Agent:
                 self.permission_mode,
                 workspace_root=self.work_dir,
             )
-        if self.hook_engine is not None:
+        if self.hook_engine is not None and hasattr(
+            self.hook_engine, "set_execution_boundary"
+        ):
             self.hook_engine.set_execution_boundary(
                 working_directory=self.work_dir,
                 sandbox_policy=policy,
@@ -481,6 +538,50 @@ class Agent:
             for n in self.hook_engine.drain_notifications()
         ]
 
+    @staticmethod
+    def _hook_permission_description(hook: Hook) -> str:
+        action = hook.action
+        detail = action.command or action.message or action.url or action.type
+        return f"Hook '{hook.id}' ({hook.event}): {detail}"
+
+    async def _prepare_hooks(
+        self, *, interactive: bool
+    ) -> AsyncIterator[PermissionRequest]:
+        """Authorize every configured Hook before any lifecycle Hook runs."""
+        if self.hook_engine is None:
+            return
+        self.hook_engine.set_permission_mode(self.permission_mode)
+        for hook in self.hook_engine.pending_authorizations():
+            if self.permission_mode is PermissionMode.DONT_ASK:
+                # A mode-local suppression is not a user DENY.  If the user
+                # later returns to an interactive mode, the Hook may prompt.
+                continue
+            if not interactive:
+                self.hook_engine.deny_for_session(hook.id)
+                continue
+
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[PermissionResponse] = loop.create_future()
+            yield PermissionRequest(
+                tool_name="Hook",
+                description=self._hook_permission_description(hook),
+                future=future,
+                allow_session=True,
+                allow_always=True,
+            )
+            response = await future
+            if response not in (
+                PermissionResponse.ALLOW,
+                PermissionResponse.ALLOW_SESSION,
+                PermissionResponse.ALLOW_ALWAYS,
+            ):
+                self.hook_engine.deny_for_session(hook.id)
+            else:
+                self.hook_engine.allow_for_session(hook.id)
+                if response is PermissionResponse.ALLOW_ALWAYS:
+                    if not self.hook_engine.persist_allow(hook):
+                        log.warning("Could not persist Hook approval for %s", hook.id)
+
     async def run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
         self._current_conversation = conversation
         env_context = build_environment_context(
@@ -490,6 +591,17 @@ class Agent:
 
         memory_content = self.memory_manager.load() if self.memory_manager else ""
         conversation.inject_long_term_memory(self.instructions_content, memory_content)
+
+        async for request in self._prepare_hooks(interactive=True):
+            yield request
+
+        if self.hook_engine and not self._startup_hook_ran:
+            await self.hook_engine.run_hooks(
+                "startup", self._build_hook_context("startup")
+            )
+            self._startup_hook_ran = True
+            for he in self._drain_hook_events():
+                yield he
 
         if self.hook_engine:
             ctx = self._build_hook_context("session_start")
@@ -1038,10 +1150,12 @@ class Agent:
                                 rule
                             )
                     else:
-                        pattern = f"{content}*"
                         rule = Rule(
                             tool_name=tc.tool_name,
-                            pattern=pattern,
+                            # Persist exactly what the user approved.  A
+                            # broad implicit suffix would turn one confirmed
+                            # path/pattern into an unrelated write grant.
+                            pattern=content,
                             effect="allow",
                         )
                         self.permission_checker.rule_engine.append_local_rule(rule)
@@ -1180,6 +1294,17 @@ class Agent:
 
         if task:
             conversation.add_user_message(task)
+
+        # Non-interactive callers cannot consume PermissionRequest events.  The
+        # same fail-closed decision as a denied prompt is applied without ever
+        # awaiting user input.
+        async for _request in self._prepare_hooks(interactive=False):
+            pass
+        if self.hook_engine and not self._startup_hook_ran:
+            await self.hook_engine.run_hooks(
+                "startup", self._build_hook_context("startup")
+            )
+            self._startup_hook_ran = True
 
         hook_prompts = (
             self.hook_engine.get_prompt_messages() if self.hook_engine else None

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mewcode.permissions.modes import PermissionMode
+from mewcode.permissions.protected import protected_control_paths
 from mewcode.sandbox.backend import (
     SandboxBackend,
     UnsandboxedBackend,
@@ -112,10 +113,11 @@ class SandboxManager:
         if self._policy is None:
             raise RuntimeError("SandboxManager.initialize() must be called first")
         permission_mode = PermissionMode(mode)
+        if permission_mode is PermissionMode.BYPASS:
+            root = workspace_root if workspace_root is not None else self._workspace_root
+            return SandboxPolicy.unrestricted(root, session_tmp=self._session_tmp)
         if permission_mode is PermissionMode.PLAN:
             sandbox_mode = SandboxMode.READ_ONLY
-        elif permission_mode is PermissionMode.BYPASS:
-            sandbox_mode = SandboxMode.FULL_ACCESS
         else:
             sandbox_mode = SandboxMode.WORKSPACE_WRITE
         policy = (
@@ -148,17 +150,16 @@ class SandboxManager:
             else self._workspace_root
         )
         mewcode_dir = workspace / ".mewcode"
+        home = Path.home().resolve(strict=False)
+        user_mewcode_dir = home / ".mewcode"
+        control_paths = protected_control_paths(workspace)
         protected = (
-            mewcode_dir / "config.yaml",
-            mewcode_dir / "config.local.yaml",
-            mewcode_dir / "permissions.yaml",
-            mewcode_dir / "permissions.local.yaml",
             mewcode_dir / "rules",
             mewcode_dir / "hooks",
             workspace / "AGENTS.md",
             workspace / "MEWCODE.md",
+            *control_paths,
         )
-        home = Path.home().resolve(strict=False)
         deny_read = (
             home / ".ssh",
             home / ".aws",
@@ -173,6 +174,10 @@ class SandboxManager:
             workspace_roots=(workspace,),
             session_tmp=self._session_tmp.resolve(strict=False),
             protected_paths=tuple(path.resolve(strict=False) for path in protected),
+            protected_directories=(
+                mewcode_dir.resolve(strict=False),
+                user_mewcode_dir.resolve(strict=False),
+            ),
             deny_read=tuple(path.resolve(strict=False) for path in deny_read),
             network_access=self.config.network_access,
         )

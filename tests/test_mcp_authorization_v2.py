@@ -91,8 +91,8 @@ def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
         "        enabled_tools: [read_file, list_directory, write_file]\n"
         "        disabled_tools: [delete_file]\n"
         "        tools:\n"
-        "          read_file: auto\n"
-        "          write_file: prompt\n"
+        "          read_file: allow\n"
+        "          write_file: ask\n"
         "          delete_file: deny\n",
         encoding="utf-8",
     )
@@ -104,8 +104,35 @@ def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
     assert server.policy == "balanced"
     assert server.enabled_tools == ("read_file", "list_directory", "write_file")
     assert server.disabled_tools == ("delete_file",)
-    assert server.tools["read_file"] == MCPToolOverride("auto")
+    assert server.tools["read_file"] == MCPToolOverride("allow")
+    assert server.tools["write_file"] == MCPToolOverride("ask")
     assert server.tools["delete_file"] == MCPToolOverride("deny")
+
+
+def test_load_config_canonicalizes_legacy_mcp_approval_names(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "providers:\n"
+        "  - name: test\n"
+        "    protocol: openai\n"
+        "    base_url: http://localhost\n"
+        "    model: test\n"
+        "mcp:\n"
+        "  servers:\n"
+        "    filesystem:\n"
+        "      command: filesystem-mcp\n"
+        "      authorization:\n"
+        "        tools:\n"
+        "          read_file: auto\n"
+        "          write_file: prompt\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_file)
+
+    tools = config.mcp_policy.servers["filesystem"].tools
+    assert tools["read_file"] == MCPToolOverride("allow")
+    assert tools["write_file"] == MCPToolOverride("ask")
 
 
 def test_load_config_defaults_to_dynamic_mcp_tool_discovery(tmp_path: Path) -> None:
@@ -216,7 +243,7 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
     assert server.disabled_tools == ("move_file",)
     assert server.policy == "balanced"
     assert server.tools == {
-        "read_file": MCPToolOverride("auto"),
+        "read_file": MCPToolOverride("allow"),
         "write_file": MCPToolOverride("deny"),
     }
 
@@ -312,7 +339,7 @@ def test_only_service_hints_policy_accepts_read_only_hint() -> None:
 @pytest.mark.parametrize(
     ("override", "assessment", "hints"),
     [
-        ("auto", _assessment(), MCPToolHints()),
+        ("allow", _assessment(), MCPToolHints()),
         (None, _assessment(), MCPToolHints(read_only=True)),
         (None, _assessment("write", "local_profile", True), MCPToolHints()),
     ],
@@ -326,9 +353,9 @@ def test_plan_only_allows_locally_audited_read(
     assert decision.effect == "deny"
 
 
-def test_explicit_prompt_wins_over_persisted_allow(tmp_path: Path) -> None:
+def test_explicit_ask_wins_over_persisted_allow(tmp_path: Path) -> None:
     store = MCPRuleStore(tmp_path / "rules.yaml")
-    policy = _policy(override="prompt", store=store)
+    policy = _policy(override="ask", store=store)
     assert policy.allow_always(_identity()) is True
 
     decision = policy.evaluate(
@@ -743,7 +770,7 @@ async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
             servers={
                 "filesystem": MCPServerPolicyConfig(
                     trusted=True,
-                    tools={"write_file": MCPToolOverride("prompt")},
+                    tools={"write_file": MCPToolOverride("ask")},
                 )
             }
         ),

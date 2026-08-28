@@ -11,6 +11,7 @@ from typing import Any
 
 from mewcode.cache import FileCache
 from mewcode.filehistory import FileHistory
+from mewcode.permissions.protected import project_hook_config_path
 from mewcode.tools.base import ToolExecutionContext, ToolResult
 from mewcode.tools.edit_file import EditFile
 from mewcode.tools.file_state_cache import FileStateCache
@@ -30,11 +31,22 @@ class BoundaryValidator:
         self.workspace_roots = self._paths(data, "workspace_roots")
         self.writable_roots = self._paths(data, "writable_roots")
         self.protected_paths = self._paths(data, "protected_paths")
+        self.protected_directories = self._paths(
+            data, "protected_directories", default=[]
+        )
+        self.additional_writable_paths = self._paths(
+            data, "additional_writable_paths", default=[]
+        )
         self.deny_read = self._paths(data, "deny_read")
         if self.mode not in {"read-only", "workspace-write", "full-access"}:
             raise ValueError("invalid sandbox mode")
         if self.mode != "full-access" and not self._inside(self.cwd, self.workspace_roots):
             raise ValueError("working directory is outside workspace roots")
+        if any(
+            not self._inside(path, self.writable_roots)
+            for path in self.additional_writable_paths
+        ):
+            raise ValueError("additional writable path is outside writable roots")
 
     def validate_tool(self, tool: str, arguments: dict[str, Any]) -> None:
         if tool not in FILE_TOOLS:
@@ -53,7 +65,8 @@ class BoundaryValidator:
             if not self._inside(path, allowed):
                 raise ValueError(f"path is outside the worker boundary: {raw_path}")
         if write and self._inside(path, self.protected_paths):
-            raise ValueError(f"path is protected by the worker boundary: {raw_path}")
+            if not self._is_exact_hook_config_write(path):
+                raise ValueError(f"path is protected by the worker boundary: {raw_path}")
         if not write and self._inside(path, self.deny_read):
             raise ValueError(f"path is unreadable in the worker boundary: {raw_path}")
         if tool in {"Glob", "Grep"}:
@@ -77,8 +90,10 @@ class BoundaryValidator:
         return value
 
     @staticmethod
-    def _paths(data: dict[str, Any], key: str) -> tuple[Path, ...]:
-        values = data.get(key)
+    def _paths(
+        data: dict[str, Any], key: str, *, default: list[Any] | None = None
+    ) -> tuple[Path, ...]:
+        values = data.get(key, default)
         if not isinstance(values, list):
             raise ValueError(f"invalid boundary field: {key}")
         paths: list[Path] = []
@@ -87,6 +102,11 @@ class BoundaryValidator:
                 raise ValueError(f"invalid boundary field: {key}")
             paths.append(Path(value).resolve(strict=False))
         return tuple(paths)
+
+    def _is_exact_hook_config_write(self, path: Path) -> bool:
+        if path not in self.additional_writable_paths:
+            return False
+        return any(path == project_hook_config_path(root) for root in self.workspace_roots)
 
 
 class FileWorkerServer:
@@ -107,6 +127,14 @@ class FileWorkerServer:
                         state.record(str(path), "", path.stat().st_mtime_ns)
                 except OSError:
                     continue
+        for path in self.boundary.additional_writable_paths:
+            if not path.is_file():
+                continue
+            try:
+                if path.stat().st_size == 0:
+                    state.record(str(path), "", path.stat().st_mtime_ns)
+            except OSError:
+                continue
         self.history: FileHistory | None = None
         history = boundary.get("history")
         if history is not None:

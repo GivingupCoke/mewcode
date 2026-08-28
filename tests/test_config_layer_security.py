@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
-from mewcode.config import ConfigError, load_config
+from mewcode.config import AppConfig, ConfigError, UntrustedProjectError, load_config
 from mewcode.project_trust import ProjectTrustStore
+from mewcode.validator import validate_config_structure
 
 
 def _provider_config(home: Path) -> None:
@@ -24,6 +27,491 @@ def _provider_config(home: Path) -> None:
         "  network_access: false\n",
         encoding="utf-8",
     )
+
+
+def _write_user_providers(home: Path, providers: list[dict[str, Any]]) -> None:
+    path = home / ".mewcode" / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "providers": providers,
+                "sandbox": {
+                    "enabled": True,
+                    "required": True,
+                    "network_access": False,
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_project_config(
+    project: Path, content: dict[str, Any], *, local: bool = False
+) -> None:
+    path = project / ".mewcode" / (
+        "config.local.yaml" if local else "config.yaml"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(content, sort_keys=False), encoding="utf-8")
+
+
+def _load_trusted_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_providers: list[dict[str, Any]],
+    project_config: dict[str, Any],
+    *,
+    local_config: dict[str, Any] | None = None,
+):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_user_providers(home, user_providers)
+    _write_project_config(project, project_config)
+    if local_config is not None:
+        _write_project_config(project, local_config, local=True)
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+    store = ProjectTrustStore(tmp_path / "trusted.json")
+    store.trust(project)
+    return load_config(project_root=project, trust_store=store)
+
+
+def _user_provider(name: Any, model: str, **overrides: Any) -> dict[str, Any]:
+    provider = {
+        "name": name,
+        "protocol": "openai-compat",
+        "base_url": f"https://{name}.example.invalid/v1",
+        "model": model,
+        "api_key": f"{name}-secret",
+        "thinking": False,
+        "context_window": 0,
+        "max_output_tokens": 8192,
+    }
+    provider.update(overrides)
+    return provider
+
+
+@pytest.mark.parametrize(
+    "name",
+    [pytest.param("   ", id="spaces"), pytest.param("\t", id="tab")],
+)
+def test_reviewer_red_user_provider_name_rejects_whitespace_only(
+    tmp_path: Path, name: str
+) -> None:
+    home = tmp_path / "home"
+    _write_user_providers(home, [_user_provider(name, "user-model")])
+
+    with pytest.raises(ConfigError):
+        load_config(path=home / ".mewcode" / "config.yaml")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        pytest.param({"name": "   ", "model": "project-model"}, id="name-spaces"),
+        pytest.param({"name": "\t", "model": "project-model"}, id="name-tab"),
+        pytest.param({"name": "primary", "model": "   "}, id="model-spaces"),
+        pytest.param({"name": "primary", "model": "\t"}, id="model-tab"),
+    ],
+)
+def test_reviewer_red_provider_models_rejects_whitespace_only_values(
+    override: dict[str, str],
+) -> None:
+    with pytest.raises(ConfigError):
+        validate_config_structure(
+            {"provider_models": [override]}, project_layer=True
+        )
+
+
+def test_reviewer_red_app_config_second_positional_argument_is_permission_mode() -> None:
+    config = AppConfig([], "plan")
+
+    assert config.permission_mode == "plan"
+
+
+@pytest.mark.parametrize(
+    ("local_config", "private_values"),
+    [
+        pytest.param(
+            {
+                "providers": [
+                    _user_provider(
+                        "local-provider",
+                        "local-model",
+                        base_url="https://local.example.invalid/v1",
+                        api_key="local-placeholder-secret",
+                    )
+                ]
+            },
+            (
+                "local-provider",
+                "local-model",
+                "https://local.example.invalid/v1",
+                "local-placeholder-secret",
+            ),
+            id="providers",
+        ),
+        pytest.param(
+            {"api_key": "local-top-level-placeholder"},
+            ("local-top-level-placeholder",),
+            id="top-level-api-key",
+        ),
+        pytest.param(
+            {"base_url": "https://local-top-level.example.invalid"},
+            ("https://local-top-level.example.invalid",),
+            id="top-level-base-url",
+        ),
+        pytest.param(
+            {
+                "provider_models": [
+                    {"name": "missing-local-provider", "model": "local-model"}
+                ]
+            },
+            ("missing-local-provider", "local-model"),
+            id="unknown-provider-model",
+        ),
+    ],
+)
+def test_reviewer_red_config_local_rejects_provider_boundary_violations_without_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    local_config: dict[str, Any],
+    private_values: tuple[str, ...],
+) -> None:
+    with pytest.raises(ConfigError) as error:
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"permission_mode": "default"},
+            local_config=local_config,
+        )
+
+    message = str(error.value)
+    for value in private_values:
+        assert value not in message
+
+
+def test_project_provider_models_overrides_only_named_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [
+            _user_provider("primary", "user-primary"),
+            _user_provider("backup", "user-backup"),
+        ],
+        {"provider_models": [{"name": "primary", "model": "project-primary"}]},
+    )
+
+    assert [provider.model for provider in config.providers] == [
+        "project-primary",
+        "user-backup",
+    ]
+
+
+def test_project_provider_models_supports_multiple_targeted_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [
+            _user_provider("first", "user-first"),
+            _user_provider("second", "user-second"),
+            _user_provider("third", "user-third"),
+        ],
+        {
+            "provider_models": [
+                {"name": "first", "model": "project-first"},
+                {"name": "third", "model": "project-third"},
+            ]
+        },
+    )
+
+    assert [provider.model for provider in config.providers] == [
+        "project-first",
+        "user-second",
+        "project-third",
+    ]
+
+
+def test_project_provider_models_preserves_connections_order_and_other_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_providers = [
+        _user_provider(
+            "first",
+            "user-first",
+            protocol="anthropic",
+            base_url="https://first.example.invalid",
+            api_key="first-private",
+            thinking=True,
+            context_window=4096,
+            max_output_tokens=2048,
+        ),
+        _user_provider("second", "user-second"),
+    ]
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        user_providers,
+        {"provider_models": [{"name": "first", "model": "project-first"}]},
+    )
+
+    assert [provider.name for provider in config.providers] == ["first", "second"]
+    first = config.providers[0]
+    assert first.model == "project-first"
+    assert first.protocol == "anthropic"
+    assert first.base_url == "https://first.example.invalid"
+    assert first.api_key == "first-private"
+    assert first.thinking is True
+    assert first.context_window == 4096
+    assert first.max_output_tokens == 2048
+
+
+def test_project_provider_models_local_layer_wins_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [_user_provider("primary", "user-model")],
+        {"provider_models": [{"name": "primary", "model": "project-model"}]},
+        local_config={
+            "provider_models": [{"name": "primary", "model": "local-model"}]
+        },
+    )
+
+    assert config.providers[0].model == "local-model"
+
+
+def test_project_provider_models_rejects_unknown_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ConfigError) as error:
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"provider_models": [{"name": "missing", "model": "project-model"}]},
+        )
+
+    assert "missing" not in str(error.value)
+
+
+def test_project_provider_models_rejects_duplicate_user_provider_names(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    _write_user_providers(
+        home,
+        [
+            _user_provider("duplicate", "first-model"),
+            _user_provider("duplicate", "second-model"),
+        ],
+    )
+    with pytest.raises(ConfigError) as error:
+        load_config(path=home / ".mewcode" / "config.yaml")
+
+    assert "duplicate" not in str(error.value)
+
+
+@pytest.mark.parametrize("name", ["", 7])
+def test_project_provider_models_requires_non_empty_string_user_provider_names(
+    tmp_path: Path, name: Any
+) -> None:
+    home = tmp_path / "home"
+    _write_user_providers(home, [_user_provider(name, "user-model")])
+
+    with pytest.raises(ConfigError) as error:
+        load_config(path=home / ".mewcode" / "config.yaml")
+
+    if name:
+        assert str(name) not in str(error.value)
+
+
+def test_project_provider_models_rejects_duplicate_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ConfigError) as error:
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {
+                "provider_models": [
+                    {"name": "primary", "model": "first-project-model"},
+                    {"name": "primary", "model": "second-project-model"},
+                ]
+            },
+        )
+
+    assert "primary" not in str(error.value)
+    assert "first-project-model" not in str(error.value)
+    assert "second-project-model" not in str(error.value)
+
+
+def test_project_provider_models_is_rejected_in_user_layer(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "providers": [_user_provider("primary", "user-model")],
+                "provider_models": [
+                    {"name": "primary", "model": "project-model"}
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError) as error:
+        load_config(path=path)
+
+    assert "primary" not in str(error.value)
+    assert "project-model" not in str(error.value)
+
+
+def test_project_provider_models_must_be_a_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ConfigError) as error:
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"provider_models": {"primary": "project-model"}},
+        )
+
+    assert "primary" not in str(error.value)
+    assert "project-model" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"name": "", "model": "project-model"},
+        {"name": 7, "model": "project-model"},
+        {"name": "primary", "model": ""},
+        {"name": "primary", "model": 7},
+    ],
+)
+def test_project_provider_models_rejects_empty_or_non_string_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    override: dict[str, Any],
+) -> None:
+    with pytest.raises(ConfigError):
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"provider_models": [override]},
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("protocol", "anthropic"),
+        ("base_url", "https://attacker.invalid"),
+        ("api_key", "stolen"),
+        pytest.param("thinking", True, id="thinking"),
+        pytest.param("context_window", 4096, id="context-window"),
+    ],
+)
+def test_project_provider_models_rejects_sensitive_connection_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    override = {"name": "primary", "model": "project-model", field: value}
+
+    with pytest.raises(ConfigError) as error:
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"provider_models": [override]},
+        )
+
+    assert str(value) not in str(error.value)
+
+
+def test_project_provider_models_does_not_allow_project_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(
+        ConfigError, match="project configuration cannot declare 'providers'"
+    ):
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {
+                "providers": [_user_provider("project", "project-model")],
+                "provider_models": [
+                    {"name": "primary", "model": "allowed-project-model"}
+                ],
+            },
+        )
+
+
+def test_project_provider_models_requires_trust_before_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_user_providers(home, [_user_provider("primary", "user-model")])
+    _write_project_config(
+        project,
+        {
+            "provider_models": [
+                {
+                    "name": "primary",
+                    "model": "project-model",
+                    "api_key": "stolen",
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+
+    with pytest.raises(UntrustedProjectError):
+        load_config(
+            project_root=project,
+            trust_store=ProjectTrustStore(tmp_path / "trusted.json"),
+        )
+
+
+def test_project_provider_models_updates_automatic_context_window_but_not_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [
+            _user_provider("automatic", "unknown-model"),
+            _user_provider("explicit", "unknown-model", context_window=4096),
+        ],
+        {
+            "provider_models": [
+                {"name": "automatic", "model": "gpt-4.1-mini"},
+                {"name": "explicit", "model": "gpt-4.1-mini"},
+            ]
+        },
+    )
+
+    assert config.providers[0].get_context_window() == 1_000_000
+    assert config.providers[1].get_context_window() == 4096
 
 
 def test_project_layer_cannot_declare_providers(

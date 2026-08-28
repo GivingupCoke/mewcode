@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
 
@@ -17,7 +17,11 @@ if TYPE_CHECKING:
 
 
 class TeamDeleteParams(BaseModel):
-    team_name: str
+    team_name: str = Field(
+        description=(
+            "Exact name of the existing team to delete after its members are idle."
+        ),
+    )
 
 
 class TeamDeleteTool(Tool):
