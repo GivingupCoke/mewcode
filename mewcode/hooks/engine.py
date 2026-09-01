@@ -11,7 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mewcode.hooks.executors import execute_action
-from mewcode.hooks.models import ActionResult, Hook, HookContext, ToolRejectedError
+from mewcode.hooks.models import (
+    ActionResult,
+    Hook,
+    HookContext,
+    HookIdentity,
+    HookSessionState,
+    ToolRejectedError,
+)
 from mewcode.hooks.loader import hook_fingerprint, project_fingerprint
 from mewcode.hooks.state import HookStateStore
 from mewcode.permissions import PermissionMode
@@ -20,6 +27,7 @@ from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
 from mewcode.shell_analysis import ShellDialect
 
 log = logging.getLogger(__name__)
+_INHERIT_SANDBOX_POLICY = object()
 
 
 @dataclass
@@ -40,9 +48,10 @@ class HookEngine:
         working_directory: str | Path = ".",
         shell_dialect: ShellDialect | str | None = None,
         task_supervisor: BackgroundTaskSupervisor | None = None,
-        authorization_required: bool = False,
+        authorization_required: bool | None = None,
         project_root: str | Path | None = None,
         state_store: HookStateStore | None = None,
+        session_state: HookSessionState | None = None,
     ) -> None:
         self.hooks: list[Hook] = hooks or []
         self.process_executor = process_executor
@@ -54,7 +63,9 @@ class HookEngine:
         self._notifications: list[HookNotification] = []
         self.permission_mode = PermissionMode.DEFAULT
         self.authorization_required = (
-            authorization_required or project_root is not None or state_store is not None
+            project_root is not None or state_store is not None
+            if authorization_required is None
+            else authorization_required
         )
         self.project_root = (
             Path(project_root).expanduser().resolve(strict=False)
@@ -62,9 +73,65 @@ class HookEngine:
             else None
         )
         self.state_store = state_store
-        self._session_allowed: set[str] = set()
-        self._session_denied: set[str] = set()
+        self._session_state = session_state or HookSessionState()
 
+    @property
+    def session_state(self) -> HookSessionState:
+        return self._session_state
+
+    def derive_for_agent(
+        self,
+        *,
+        working_directory: str | Path | None = None,
+        sandbox_policy: SandboxPolicy | None | object = _INHERIT_SANDBOX_POLICY,
+        project_root: str | Path | None = None,
+        hooks: list[Hook] | None = None,
+    ) -> HookEngine:
+        """Create an isolated runtime engine sharing only controlled resources."""
+
+        derived_hooks = copy.deepcopy(self.hooks if hooks is None else hooks)
+        for hook in derived_hooks:
+            hook.executed = False
+        derived = HookEngine(
+            derived_hooks,
+            process_executor=self.process_executor,
+            sandbox_policy=(
+                self.sandbox_policy
+                if sandbox_policy is _INHERIT_SANDBOX_POLICY
+                else sandbox_policy
+            ),
+            working_directory=(
+                self.working_directory
+                if working_directory is None
+                else working_directory
+            ),
+            shell_dialect=self.shell_dialect,
+            task_supervisor=self.task_supervisor,
+            authorization_required=self.authorization_required,
+            project_root=(
+                self.project_root if project_root is None else project_root
+            ),
+            state_store=self.state_store,
+            session_state=self._session_state,
+        )
+        derived.permission_mode = self.permission_mode
+        return derived
+
+    def _project_identity(self) -> str:
+        root = (
+            self.project_root
+            if self.project_root is not None
+            else Path(self.working_directory).expanduser().resolve(strict=False)
+        )
+        return project_fingerprint(root)
+
+    def _hook_identity(self, hook: Hook) -> HookIdentity:
+        return (self._project_identity(), hook.id, hook_fingerprint(hook))
+
+    def _claim_once(self, hook: Hook) -> bool:
+        if not hook.once:
+            return True
+        return self._session_state.claim_once(self._hook_identity(hook))
 
     def find_matching_hooks(self, event: str, ctx: HookContext) -> list[Hook]:
         matched: list[Hook] = []
@@ -74,6 +141,11 @@ class HookEngine:
             if not self._is_authorized(hook):
                 continue
             if not hook.should_run():
+                continue
+            if (
+                hook.once
+                and self._session_state.once_executed(self._hook_identity(hook))
+            ):
                 continue
             if hook.condition is not None and not hook.condition.evaluate(ctx):
                 continue
@@ -85,9 +157,13 @@ class HookEngine:
             return True
         if self.permission_mode is PermissionMode.BYPASS:
             return True
-        if hook.id in self._session_denied:
+        identity = self._hook_identity(hook)
+        if self._session_state.is_denied(identity):
             return False
-        if self.permission_mode is not PermissionMode.DONT_ASK and hook.id in self._session_allowed:
+        if (
+            self.permission_mode is not PermissionMode.DONT_ASK
+            and self._session_state.is_allowed(identity)
+        ):
             return True
         if self.project_root is None or self.state_store is None:
             return False
@@ -104,16 +180,19 @@ class HookEngine:
         return [
             hook
             for hook in self.hooks
-            if hook.id not in self._session_denied and not self._is_authorized(hook)
+            if not self._session_state.is_denied(self._hook_identity(hook))
+            and not self._is_authorized(hook)
         ]
 
     def allow_for_session(self, hook_id: str) -> None:
-        self._session_denied.discard(hook_id)
-        self._session_allowed.add(hook_id)
+        for hook in self.hooks:
+            if hook.id == hook_id:
+                self._session_state.allow(self._hook_identity(hook))
 
     def deny_for_session(self, hook_id: str) -> None:
-        self._session_allowed.discard(hook_id)
-        self._session_denied.add(hook_id)
+        for hook in self.hooks:
+            if hook.id == hook_id:
+                self._session_state.deny(self._hook_identity(hook))
 
     def persist_allow(self, hook: Hook) -> bool:
         if self.project_root is None or self.state_store is None:
@@ -131,9 +210,6 @@ class HookEngine:
 
     def set_project_root(self, project_root: str | Path) -> None:
         resolved = Path(project_root).expanduser().resolve(strict=False)
-        if self.project_root != resolved:
-            self._session_allowed.clear()
-            self._session_denied.clear()
         self.project_root = resolved
 
     def replace_hooks(
@@ -151,8 +227,6 @@ class HookEngine:
         )
         self.hooks = list(hooks)
         self.project_root = resolved
-        self._session_allowed.clear()
-        self._session_denied.clear()
 
 
     async def run_hooks(
@@ -164,6 +238,8 @@ class HookEngine:
     ) -> None:
         matched = self.find_matching_hooks(event, ctx)
         for hook in matched:
+            if not self._claim_once(hook):
+                continue
             hook.mark_executed()
             if hook.async_exec and not force_sync:
                 context_snapshot = copy.deepcopy(ctx)
@@ -217,6 +293,8 @@ class HookEngine:
     ) -> ToolRejectedError | None:
         matched = self.find_matching_hooks("pre_tool_use", ctx)
         for hook in matched:
+            if not self._claim_once(hook):
+                continue
             hook.mark_executed()
             try:
                 result = await self._execute_action(hook, ctx)

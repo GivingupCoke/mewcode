@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from mewcode.tools.file_state_cache import FileStateCache
 
 
+_INHERIT_FILE_HISTORY = object()
+_INHERIT_FILE_WORKER = object()
+_INHERIT_FILE_CACHE = object()
+
+
 class Params(BaseModel):
     file_path: str = Field(description="Path to the file to write")
     content: str = Field(description="Content to write to the file")
@@ -39,6 +44,28 @@ class WriteFile(Tool):
         self._state_cache = file_state_cache
         self._file_worker = file_worker
 
+    def clone_with_state_cache(
+        self,
+        file_state_cache: FileStateCache | None,
+        *,
+        file_cache: FileCache | None | object = _INHERIT_FILE_CACHE,
+        file_history: Any = _INHERIT_FILE_HISTORY,
+        file_worker: FileWorkerClient | None | object = _INHERIT_FILE_WORKER,
+    ) -> "WriteFile":
+        """Create a tool with the same I/O dependencies and a new state cache."""
+        if file_cache is _INHERIT_FILE_CACHE:
+            file_cache = self._cache
+        if file_history is _INHERIT_FILE_HISTORY:
+            file_history = self.file_history
+        if file_worker is _INHERIT_FILE_WORKER:
+            file_worker = self._file_worker
+        return type(self)(
+            file_cache=file_cache,  # type: ignore[arg-type]
+            file_history=file_history,
+            file_state_cache=file_state_cache,
+            file_worker=file_worker,  # type: ignore[arg-type]
+        )
+
 
     async def execute(self, params: Params) -> ToolResult:
         return await self.execute_authorized(params)
@@ -51,8 +78,6 @@ class WriteFile(Tool):
                 return ToolResult("Error: file worker requires an authorized execution context", True)
             return await self._file_worker.execute(self.name, params.model_dump(), context)
         path = context.resolve_path(params.file_path) if context else Path(params.file_path)
-        if self.file_history is not None:
-            self.file_history.track_edit(str(path))
 
         if self._state_cache and path.exists():
             resolved = str(path.resolve())
@@ -61,9 +86,11 @@ class WriteFile(Tool):
                 return ToolResult(output=err_msg, is_error=True)
 
         try:
+            if self.file_history is not None:
+                self.file_history.track_edit(str(path))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(params.content, encoding="utf-8")
-            if self._cache:
+            if self._cache is not None:
                 self._cache.invalidate(str(path.resolve()))
             if self._state_cache:
                 self._state_cache.update(str(path.resolve()))

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -52,6 +53,33 @@ class TaskManager:
         self._notify_queue: asyncio.Queue[str] = asyncio.Queue()
         self._async_tasks: dict[str, asyncio.Task[None]] = {}
         self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
+
+    @staticmethod
+    async def _close_agent_scope(agent: Agent, status: str = "completed") -> None:
+        close_scope = getattr(agent, "close_execution_scope", None)
+        if not callable(close_scope):
+            return
+        try:
+            try:
+                signature = inspect.signature(close_scope)
+            except (TypeError, ValueError):
+                signature = None
+            accepts_status = (
+                signature is None
+                or "status" in signature.parameters
+                or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in signature.parameters.values()
+                )
+            )
+            if not accepts_status:
+                result = close_scope()
+            else:
+                result = close_scope(status=status)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:
+            log.warning("Could not close background Agent execution scope: %s", exc)
 
 
     def launch(
@@ -140,6 +168,7 @@ class TaskManager:
             bg.result = f"Error: {e}"
             raise
         finally:
+            await self._close_agent_scope(bg.agent, bg.status)
             bg.end_time = time.monotonic()
             bg.progress.input_tokens = bg.agent.total_input_tokens
             bg.progress.output_tokens = bg.agent.total_output_tokens
@@ -196,6 +225,7 @@ class TaskManager:
             bg.result = f"Error: {e}"
             raise
         finally:
+            await self._close_agent_scope(bg.agent, bg.status)
             bg.end_time = time.monotonic()
             bg.progress.input_tokens = bg.agent.total_input_tokens
             bg.progress.output_tokens = bg.agent.total_output_tokens

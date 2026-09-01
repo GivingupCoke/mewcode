@@ -10,7 +10,7 @@ import inspect
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
@@ -369,6 +369,16 @@ class Agent:
         self._agent_catalog: str = ""
         self._agent_catalog_list: list[tuple[str, str]] = []
         self.agent_id: str = uuid.uuid4().hex[:12]
+        self.execution_scope_id: str = f"agent-{uuid.uuid4().hex}"
+        self._execution_scope_lock = asyncio.Lock()
+        self._execution_scope_created = False
+        self._execution_scope_closed = False
+        self._execution_scope_parent_id: str | None = None
+        self._execution_scope_history_parent_id: str | None = None
+        self._execution_scope_context: ToolExecutionContext | None = None
+        # Worktree children may own a derived FileWorkerClient.  The parent
+        # worker is intentionally never owned here.
+        self._owned_file_worker: Any = None
         self.parent_id: str | None = None
         self.trace_id: str | None = None
         self.coordinator_mode: bool = False
@@ -784,6 +794,7 @@ class Agent:
                     for he in self._drain_hook_events():
                         yield he
                 if self.file_history is not None:
+                    await self._ensure_history_scope()
                     summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
                     snapshot = self.file_history.make_snapshot(len(conversation.history), summary)
                     if inspect.isawaitable(snapshot):
@@ -1039,7 +1050,7 @@ class Agent:
         execution_context = None
         if self.permission_checker:
             decision = self.permission_checker.check(tool, canonical_arguments)
-            execution_context = decision.execution_context
+            execution_context = self._bind_execution_scope(decision.execution_context)
 
             if decision.effect == "deny":
                 yield _PreparedToolCall(
@@ -1160,12 +1171,207 @@ class Agent:
                         )
                         self.permission_checker.rule_engine.append_local_rule(rule)
 
+        if self._tool_uses_file_worker(tool):
+            try:
+                await self.ensure_execution_scope(execution_context)
+            except Exception as exc:
+                yield _PreparedToolCall(
+                    call=tc,
+                    terminal_result=_ToolExecResult(
+                        tool_id=tc.tool_id,
+                        tool_name=tc.tool_name,
+                        result=ToolResult(
+                            output=f"Execution scope initialization failed: {exc}",
+                            is_error=True,
+                        ),
+                        elapsed=time.monotonic() - start,
+                        is_unknown=False,
+                    ),
+                )
+                return
+
         yield _PreparedToolCall(
             call=authorized_call,
             tool=tool,
             params=params,
             execution_context=execution_context,
         )
+
+    def _bind_execution_scope(
+        self, context: ToolExecutionContext | None
+    ) -> ToolExecutionContext | None:
+        if context is None:
+            return None
+        return replace(context, execution_scope_id=self.execution_scope_id)
+
+    def _file_worker(self) -> Any | None:
+        """Find the shared FileWorker exposed by one of the registered file tools."""
+        for tool in self.registry.list_tools():
+            worker = getattr(tool, "_file_worker", None)
+            if worker is None:
+                continue
+            if callable(getattr(worker, "create_scope", None)) and callable(
+                getattr(worker, "close_scope", None)
+            ):
+                return worker
+        return None
+
+    @staticmethod
+    def _tool_uses_file_worker(tool: Tool) -> bool:
+        worker = getattr(tool, "_file_worker", None)
+        return worker is not None and callable(getattr(worker, "create_scope", None))
+
+    async def _ensure_history_scope(self) -> None:
+        """Ensure a remote history scope exists before taking a snapshot."""
+        if (
+            self.file_history is None
+            or getattr(self.file_history, "_worker", None) is None
+        ):
+            return
+        context = self._execution_scope_context
+        if context is None and self.permission_checker is not None:
+            build_context = getattr(self.permission_checker, "execution_context", None)
+            if callable(build_context):
+                context = self._bind_execution_scope(build_context())
+            else:
+                context = self._bind_execution_scope(
+                    self.permission_checker._execution_context()
+                )
+        await self.ensure_execution_scope(context)
+
+    async def ensure_execution_scope(
+        self,
+        context: ToolExecutionContext | None = None,
+        parent_scope_id: str | None = None,
+        history_parent_scope_id: str | None = None,
+        task_id: str | None = None,
+    ) -> str:
+        """Create this Agent's FileWorker scope exactly once."""
+        worker = self._file_worker()
+        if worker is None:
+            return self.execution_scope_id
+        async with self._execution_scope_lock:
+            if self._execution_scope_closed:
+                raise RuntimeError("execution scope is closed")
+            if self._execution_scope_created:
+                # ``None`` is also the default for omitted metadata.  Once a
+                # scope exists, preserve its original lineage when callers
+                # reuse the lifecycle helper (for example, final history
+                # snapshotting).  The current API cannot represent an
+                # explicit request to clear a non-None parent.
+                if (
+                    parent_scope_id is not None
+                    and parent_scope_id != self._execution_scope_parent_id
+                ):
+                    raise RuntimeError("execution scope parent cannot change")
+                if (
+                    history_parent_scope_id is not None
+                    and history_parent_scope_id != self._execution_scope_history_parent_id
+                ):
+                    raise RuntimeError("execution scope history parent cannot change")
+                return self.execution_scope_id
+            if context is None:
+                raise RuntimeError(
+                    "file worker scope requires an authorized execution context"
+                )
+            try:
+                created_id = await worker.create_scope(
+                    context,
+                    scope_id=self.execution_scope_id,
+                    parent_scope_id=parent_scope_id,
+                    history_parent_scope_id=history_parent_scope_id,
+                    task_id=task_id,
+                )
+            except TypeError as exc:
+                # Older in-process worker doubles may not expose task labels.
+                # The real protocol remains status/task aware.
+                if "history_parent_scope_id" not in str(exc) and (task_id is None or "task_id" not in str(exc)):
+                    raise
+                created_id = await worker.create_scope(
+                    context,
+                    scope_id=self.execution_scope_id,
+                    parent_scope_id=parent_scope_id,
+                )
+            if created_id != self.execution_scope_id:
+                raise RuntimeError("file worker returned an invalid execution scope")
+            self._execution_scope_created = True
+            self._execution_scope_parent_id = parent_scope_id
+            self._execution_scope_history_parent_id = history_parent_scope_id
+            self._execution_scope_context = context
+            return self.execution_scope_id
+
+    async def close_execution_scope(
+        self,
+        status: str = "completed",
+        context: ToolExecutionContext | None = None,
+    ) -> None:
+        """Close this Agent's execution scope and its local history view."""
+        if status not in {"completed", "failed", "cancelled"}:
+            raise ValueError("invalid execution scope close status")
+        worker = self._file_worker()
+        if worker is None:
+            history = self.file_history
+            close_history = getattr(history, "close_scope", None)
+            if callable(close_history):
+                try:
+                    result = close_history(status)
+                    if inspect.isawaitable(result):
+                        await result
+                except RuntimeError:
+                    # Duplicate terminal cleanup is harmless.
+                    pass
+            self._execution_scope_closed = True
+            await self._close_owned_file_worker()
+            return
+        async with self._execution_scope_lock:
+            if self._execution_scope_closed:
+                return
+            if not self._execution_scope_created:
+                history = self.file_history
+                close_history = getattr(history, "close_scope", None)
+                if callable(close_history):
+                    try:
+                        result = close_history(status)
+                        if inspect.isawaitable(result):
+                            await result
+                    except RuntimeError:
+                        pass
+                self._execution_scope_closed = True
+                await self._close_owned_file_worker()
+                return
+            close_context = context or self._execution_scope_context
+            if close_context is None:
+                raise RuntimeError(
+                    "file worker scope close requires an execution context"
+                )
+            try:
+                try:
+                    await worker.close_scope(
+                        self.execution_scope_id,
+                        close_context,
+                        status=status,
+                    )
+                except TypeError as exc:
+                    # Keep compatibility with older worker adapters while
+                    # preferring the status-aware protocol.
+                    if "status" not in str(exc):
+                        raise
+                    await worker.close_scope(self.execution_scope_id, close_context)
+            finally:
+                self._execution_scope_closed = True
+                await self._close_owned_file_worker()
+
+    async def _close_owned_file_worker(self) -> None:
+        worker = self._owned_file_worker
+        if worker is None:
+            return
+        self._owned_file_worker = None
+        close = getattr(worker, "close", None)
+        if not callable(close):
+            return
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
     async def _execute_authorized_tool(
         self, prepared: _PreparedToolCall
@@ -1400,6 +1606,7 @@ class Agent:
             if not response.tool_calls:
                 conversation.add_assistant_message(response.text)
                 if self.file_history is not None:
+                    await self._ensure_history_scope()
                     summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
                     snapshot = self.file_history.make_snapshot(len(conversation.history), summary)
                     if inspect.isawaitable(snapshot):
@@ -1492,7 +1699,7 @@ class Agent:
         execution_context = None
         if self.permission_checker:
             decision = self.permission_checker.check(tool, canonical_arguments)
-            execution_context = decision.execution_context
+            execution_context = self._bind_execution_scope(decision.execution_context)
             if decision.effect == "deny":
                 return ToolResult(
                     output=f"Permission denied: {decision.reason}",
@@ -1506,6 +1713,15 @@ class Agent:
                         output="Permission denied: non-interactive agent cannot prompt user",
                         is_error=True,
                     )
+
+        if self._tool_uses_file_worker(tool):
+            try:
+                await self.ensure_execution_scope(execution_context)
+            except Exception as exc:
+                return ToolResult(
+                    output=f"Execution scope initialization failed: {exc}",
+                    is_error=True,
+                )
 
         try:
             result = await tool.execute_authorized(params, execution_context)

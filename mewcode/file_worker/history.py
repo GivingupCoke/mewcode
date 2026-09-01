@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from collections.abc import Callable
+import re
 from typing import TYPE_CHECKING
 
 from mewcode.filehistory.history import Backup, Snapshot
@@ -11,14 +13,75 @@ if TYPE_CHECKING:
     from mewcode.file_worker.client import FileWorkerClient
 
 
+_SCOPE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+
+
+def _validate_scope_id(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or _SCOPE_ID_RE.fullmatch(value) is None
+        or value in {".", ".."}
+    ):
+        raise ValueError("invalid execution scope id")
+    return value
+
+
+def _validate_task_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("invalid task id")
+    return value
+
+
 class RemoteFileHistory:
     def __init__(
         self,
         worker: FileWorkerClient,
         context_provider: Callable[[], ToolExecutionContext] | None = None,
+        *,
+        scope_id: str | None = None,
+        parent_scope_id: str | None = None,
+        task_id: str | None = None,
     ) -> None:
         self._worker = worker
         self._context_provider = context_provider
+        self._scope_id = (
+            _validate_scope_id(scope_id) if scope_id is not None else None
+        )
+        self._parent_scope_id = (
+            _validate_scope_id(parent_scope_id)
+            if parent_scope_id is not None
+            else None
+        )
+        self._task_id = _validate_task_id(task_id)
+
+    @property
+    def scope_id(self) -> str | None:
+        return self._scope_id
+
+    @property
+    def parent_scope_id(self) -> str | None:
+        return self._parent_scope_id
+
+    @property
+    def task_id(self) -> str | None:
+        return self._task_id
+
+    def for_scope(
+        self,
+        scope_id: str,
+        parent_scope_id: str | None = None,
+        task_id: str | None = None,
+    ) -> "RemoteFileHistory":
+        """Return a history view whose RPCs are bound to one worker scope."""
+        return type(self)(
+            self._worker,
+            self._context_provider,
+            scope_id=scope_id,
+            parent_scope_id=parent_scope_id,
+            task_id=task_id,
+        )
 
     def configure(
         self,
@@ -42,7 +105,7 @@ class RemoteFileHistory:
         context = self._context(context)
         await self._worker.request(
             "history.make_snapshot",
-            {"message_index": message_index, "user_text": user_text},
+            self._params({"message_index": message_index, "user_text": user_text}),
             context,
         )
 
@@ -50,7 +113,9 @@ class RemoteFileHistory:
         self, context: ToolExecutionContext | None = None
     ) -> list[Snapshot]:
         context = self._context(context)
-        raw = await self._worker.request("history.get_snapshots", {}, context)
+        raw = await self._worker.request(
+            "history.get_snapshots", self._params({}), context
+        )
         snapshots: list[Snapshot] = []
         for item in raw:
             backups = {
@@ -62,6 +127,7 @@ class RemoteFileHistory:
                     user_text=item["user_text"],
                     backups=backups,
                     timestamp=item["timestamp"],
+                    sequence=item.get("sequence", 0),
                 )
             )
         return snapshots
@@ -70,20 +136,35 @@ class RemoteFileHistory:
         self, context: ToolExecutionContext | None = None
     ) -> bool:
         context = self._context(context)
-        return bool(await self._worker.request("history.has_snapshots", {}, context))
+        return bool(
+            await self._worker.request(
+                "history.has_snapshots", self._params({}), context
+            )
+        )
 
     async def rewind(
         self, index: int, context: ToolExecutionContext | None = None
     ) -> list[str]:
         context = self._context(context)
-        result = await self._worker.request("history.rewind", {"index": index}, context)
+        result = await self._worker.request(
+            "history.rewind", self._params({"index": index}), context
+        )
         return [str(path) for path in result]
+
+    def _params(self, params: dict[str, object]) -> dict[str, object]:
+        if self._scope_id is None:
+            return params
+        return {"scope_id": self._scope_id, **params}
 
     def _context(
         self, context: ToolExecutionContext | None
     ) -> ToolExecutionContext:
         if context is not None:
-            return context
-        if self._context_provider is None:
-            raise RuntimeError("remote file history requires an execution context")
-        return self._context_provider()
+            resolved = context
+        else:
+            if self._context_provider is None:
+                raise RuntimeError("remote file history requires an execution context")
+            resolved = self._context_provider()
+        if self._scope_id is not None:
+            return replace(resolved, execution_scope_id=self._scope_id)
+        return resolved

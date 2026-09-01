@@ -7,6 +7,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -35,6 +37,7 @@ class ToolExecutionContext:
     environment: tuple[tuple[str, str], ...] = ()
     working_directory: str = ""
     sandbox_policy: SandboxPolicy | None = None
+    execution_scope_id: str | None = None
 
     @classmethod
     def from_environment(
@@ -43,11 +46,13 @@ class ToolExecutionContext:
         *,
         working_directory: str = "",
         sandbox_policy: SandboxPolicy | None = None,
+        execution_scope_id: str | None = None,
     ) -> ToolExecutionContext:
         return cls(
             environment=tuple(environment.items()),
             working_directory=working_directory,
             sandbox_policy=sandbox_policy,
+            execution_scope_id=execution_scope_id,
         )
 
     def environment_dict(self) -> dict[str, str]:
@@ -58,6 +63,78 @@ class ToolExecutionContext:
         if not candidate.is_absolute() and self.working_directory:
             candidate = Path(self.working_directory) / candidate
         return candidate.resolve(strict=False)
+
+    @staticmethod
+    def _canonical_boundary_paths(values: object) -> tuple[str, ...]:
+        if values is None:
+            return ()
+        if isinstance(values, (str, Path)):
+            values = (values,)
+        try:
+            return tuple(
+                str(Path(value).expanduser().resolve(strict=False))
+                for value in values  # type: ignore[union-attr]
+            )
+        except (TypeError, OSError, RuntimeError, ValueError):
+            return ()
+
+    @property
+    def execution_boundary_key(self) -> str | None:
+        """Return a host-derived key for the file-cache execution boundary.
+
+        The per-run scope identifier is intentionally excluded: parent and
+        forked agents in the same sandbox boundary may share read results.
+        Conversely, callers without a working directory do not get a cache
+        namespace that could accidentally be shared across boundaries.
+        """
+        if not self.working_directory:
+            return None
+        try:
+            working_directory = str(
+                Path(self.working_directory).expanduser().resolve(strict=False)
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+        policy = self.sandbox_policy
+        if policy is None:
+            policy_payload: dict[str, object] | None = None
+        else:
+            mode = getattr(policy, "mode", None)
+            policy_payload = {
+                "workspace_roots": self._canonical_boundary_paths(
+                    getattr(policy, "workspace_roots", ())
+                ),
+                "writable_roots": self._canonical_boundary_paths(
+                    getattr(policy, "writable_roots", ())
+                ),
+                "session_tmp": self._canonical_boundary_paths(
+                    getattr(policy, "session_tmp", None)
+                ),
+                "protected_paths": self._canonical_boundary_paths(
+                    getattr(policy, "protected_paths", ())
+                ),
+                "protected_directories": self._canonical_boundary_paths(
+                    getattr(policy, "protected_directories", ())
+                ),
+                "deny_read": self._canonical_boundary_paths(
+                    getattr(policy, "deny_read", ())
+                ),
+                "additional_writable_paths": self._canonical_boundary_paths(
+                    getattr(policy, "additional_writable_paths", ())
+                ),
+                "network_access": bool(getattr(policy, "network_access", False)),
+                "mode": getattr(mode, "value", mode),
+            }
+
+        payload = {
+            "working_directory": working_directory,
+            "sandbox_policy": policy_payload,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 class Tool(ABC):

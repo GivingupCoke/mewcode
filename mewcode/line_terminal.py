@@ -34,6 +34,7 @@ from mewcode.conversation import ConversationManager
 from mewcode.memory.session import make_compact_boundary
 from mewcode.permissions import PermissionMode
 from mewcode.tools.ask_user import AskUserEvent, AskUserTool
+from mewcode.tools.base import ToolExecutionContext
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -909,8 +910,28 @@ class LineTerminalRunner:
         )
 
     def _set_session(self, session) -> None:
+        from mewcode.filehistory import rebind_session_file_runtime
+
         self.session = session
-        self.agent.session_id = session.session_id
+        runtime = rebind_session_file_runtime(
+            agent=self.agent,
+            registry=self.agent.registry,
+            workspace_root=self.agent.work_dir,
+            session_id=session.session_id,
+            file_worker=self.file_worker,
+            context_provider=(
+                lambda: ToolExecutionContext(
+                    working_directory=self.agent.work_dir,
+                    sandbox_policy=self.agent.permission_checker.sandbox_manager.policy_for(
+                        self.agent.permission_mode,
+                        workspace_root=self.agent.work_dir,
+                    ),
+                )
+            )
+            if self.file_worker is not None
+            else None,
+        )
+        self.file_history = runtime.root_history
 
     def _set_conversation(self, conversation: ConversationManager) -> None:
         self._conversation = conversation

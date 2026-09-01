@@ -31,6 +31,11 @@ class Glob(Tool):
     def __init__(self, file_worker: FileWorkerClient | None = None) -> None:
         self._file_worker = file_worker
 
+    def clone_with_file_worker(
+        self, file_worker: FileWorkerClient | None
+    ) -> "Glob":
+        return type(self)(file_worker=file_worker)
+
     async def execute(self, params: Params) -> ToolResult:
         return await self.execute_authorized(params)
 

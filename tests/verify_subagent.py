@@ -460,6 +460,7 @@ def verify_agent_tool():
     defaults = AgentToolParams(prompt="test", description="test")
     check("subagent_type 默认角色", defaults.subagent_type == "general-purpose")
     check("context_mode 默认 fresh", defaults.context_mode == "fresh")
+    check("run_in_background 默认 None", defaults.run_in_background is None)
     check("可选 model", params.model == "haiku")
     check("可选 run_in_background", params.run_in_background is True)
     check("可选 name", params.name == "my-explore")

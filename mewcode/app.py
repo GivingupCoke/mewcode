@@ -88,6 +88,7 @@ from rich.text import Text as RichText
 from textual.theme import Theme
 from mewcode.cache import FileCache
 from mewcode.file_worker import FileWorkerClient, RemoteFileHistory
+from mewcode.filehistory import rebind_session_file_runtime
 from mewcode.tools import ToolRegistry, create_default_registry
 from mewcode.sandbox import SandboxManager
 from mewcode.tools.base import ToolExecutionContext
@@ -815,8 +816,25 @@ class MewCodeApp(App):
             task_supervisor=self.task_supervisor,
         )
         self.agent.execution_boundary_changed = self._schedule_mcp_boundary_sync
-        self.agent.file_history = self.file_history
-        self.agent.session_id = self.session.session_id
+        runtime = rebind_session_file_runtime(
+            agent=self.agent,
+            registry=self.registry,
+            workspace_root=work_dir,
+            session_id=self.session.session_id,
+            file_worker=self._file_worker,
+            context_provider=(
+                lambda: ToolExecutionContext(
+                    working_directory=self.agent.work_dir,
+                    sandbox_policy=self._sandbox_manager.policy_for(
+                        self.agent.permission_mode,
+                        workspace_root=self.agent.work_dir,
+                    ),
+                )
+            )
+            if self._file_worker is not None and self._sandbox_manager is not None
+            else None,
+        )
+        self.file_history = runtime.root_history
 
         self._exit_plan_tool._is_plan_mode = lambda: self.agent.plan_mode
         self._exit_plan_tool._plan_exists = lambda: self.agent._get_plan_path().exists()
@@ -955,9 +973,12 @@ class MewCodeApp(App):
             )
             lines.append("")
             lines.append(
-                "Forked agents, explicitly background agents, and roles configured "
-                "for background execution return a task ID immediately; fresh "
-                "foreground agents return their result inline. When a task ID is "
+                "context_mode='fork' only inherits the current conversation; it "
+                "does not choose background execution. run_in_background is "
+                "tri-state: when omitted, it follows the role's background "
+                "default; true or false explicitly choose background or "
+                "foreground. Foreground fresh or fork agents return their result "
+                "inline; background agents return a task ID immediately. When a task ID is "
                 "returned, do not wait, sleep, or poll; report it to the user and "
                 "let the system deliver the completion notification."
             )
@@ -1085,7 +1106,27 @@ class MewCodeApp(App):
     def _set_session(self, session: Session) -> None:
         self.session = session
         if self.agent:
-            self.agent.session_id = session.session_id
+            work_dir = self.agent.work_dir
+            runtime = rebind_session_file_runtime(
+                agent=self.agent,
+                registry=self.registry,
+                workspace_root=work_dir,
+                session_id=session.session_id,
+                file_worker=self._file_worker,
+                context_provider=(
+                    lambda: ToolExecutionContext(
+                        working_directory=self.agent.work_dir,
+                        sandbox_policy=self._sandbox_manager.policy_for(
+                            self.agent.permission_mode,
+                            workspace_root=self.agent.work_dir,
+                        ),
+                    )
+                )
+                if self._file_worker is not None
+                and self._sandbox_manager is not None
+                else None,
+            )
+            self.file_history = runtime.root_history
 
     def _persist_compact_boundary(self, notification: CompactNotification) -> None:
         """Layer-2 compact 后写入 compact_boundary 记录。

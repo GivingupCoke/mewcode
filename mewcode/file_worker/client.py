@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
 import re
 import sys
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -18,10 +20,31 @@ from mewcode.tools.base import ToolExecutionContext, ToolResult
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 FILE_TOOLS = frozenset({"ReadFile", "WriteFile", "EditFile", "Glob", "Grep"})
 READ_TOOLS = frozenset({"ReadFile", "Glob", "Grep"})
+_SCOPE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_SCOPE_CLOSE_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_MISSING = object()
+
+
+def _validate_scope_id(value: Any, *, allow_none: bool = False) -> str | None:
+    if value is None and allow_none:
+        return None
+    if (
+        not isinstance(value, str)
+        or _SCOPE_ID_RE.fullmatch(value) is None
+        or value in {".", ".."}
+    ):
+        raise FileWorkerProtocolError("invalid execution scope id")
+    return value
+
+
+def _validate_task_id(value: Any) -> str:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise FileWorkerProtocolError("invalid task id")
+    return value
 
 
 class FileWorkerError(RuntimeError):
@@ -49,6 +72,7 @@ class _HistoryConfig:
     workspace_root: str
     session_id: str
     storage_root: str
+    runtime_generation: str
 
 
 @dataclass(frozen=True)
@@ -149,6 +173,9 @@ class FileWorkerClient:
         self._boundary_condition = asyncio.Condition()
         self._active_requests = 0
         self._switching_boundary = False
+        self._known_scopes: set[str] = set()
+        self._scope_specs: dict[str, tuple[str | None, str | None, str | None]] = {}
+        self._scope_recovery_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def is_running(self) -> bool:
@@ -171,7 +198,104 @@ class FileWorkerClient:
             workspace_root=str(Path(workspace_root).resolve(strict=False)),
             session_id=session_id,
             storage_root=str(Path(storage_root).resolve(strict=False)),
+            runtime_generation=uuid.uuid4().hex,
         )
+
+    def derive_for_worktree(
+        self,
+        workspace_root: str | Path,
+        *,
+        session_id: str | None = None,
+        storage_root: str | Path | None = None,
+    ) -> "FileWorkerClient":
+        """Create an independent worker for a physical worktree.
+
+        A worker's boundary is process-wide.  Rebinding this client would
+        stop the parent's process and discard its scope state, so worktree
+        children always receive a fresh client with the same backend and
+        timeout limits.  History uses a unique session namespace even when
+        both clients share the same sandbox temporary root.
+        """
+        child = type(self)(
+            self.backend,
+            request_timeout=self.request_timeout,
+            startup_timeout=self.startup_timeout,
+            max_message_bytes=self.max_message_bytes,
+        )
+        if self._history is not None:
+            parent_session = self._history.session_id
+            derived_session = session_id or (
+                f"{parent_session[:80]}-wt-{uuid.uuid4().hex}"
+            )
+            child.configure_history(
+                workspace_root=workspace_root,
+                session_id=derived_session,
+                storage_root=storage_root or self._history.storage_root,
+            )
+        elif session_id is not None:
+            if storage_root is None:
+                raise ValueError("storage_root is required for a new history namespace")
+            child.configure_history(
+                workspace_root=workspace_root,
+                session_id=session_id,
+                storage_root=storage_root,
+            )
+        return child
+
+    async def create_scope(
+        self,
+        context: ToolExecutionContext,
+        *,
+        scope_id: str | None = None,
+        parent_scope_id: str | None = None,
+        history_parent_scope_id: str | None = None,
+        task_id: str | None = None,
+    ) -> str:
+        """Create an isolated file-state scope in the current worker."""
+        if scope_id is None:
+            scope_id = f"scope-{uuid.uuid4().hex}"
+        _validate_scope_id(scope_id)
+        boundary = _Boundary.from_context(context, self._history)
+        _validate_scope_id(parent_scope_id, allow_none=True)
+        _validate_scope_id(history_parent_scope_id, allow_none=True)
+        if task_id is not None:
+            _validate_task_id(task_id)
+        if (
+            scope_id in self._known_scopes
+            and self.is_running
+            and self._boundary == boundary
+        ):
+            return scope_id
+        params: dict[str, Any] = {"scope_id": scope_id}
+        if parent_scope_id is not None:
+            params["parent_scope_id"] = parent_scope_id
+        if history_parent_scope_id is not None:
+            params["history_parent_scope_id"] = history_parent_scope_id
+        if task_id is not None:
+            params["task_id"] = task_id
+        result = await self.request("scope.create", params, context)
+        if not isinstance(result, dict) or result.get("scope_id") != scope_id:
+            raise FileWorkerProtocolError("worker returned an invalid scope result")
+        self._known_scopes.add(scope_id)
+        self._scope_specs[scope_id] = (parent_scope_id, task_id, history_parent_scope_id)
+        return scope_id
+
+    async def close_scope(
+        self,
+        scope_id: str,
+        context: ToolExecutionContext,
+        status: str = "completed",
+    ) -> None:
+        """Close a scope and reject any subsequent requests using it."""
+        _validate_scope_id(scope_id)
+        if status not in _SCOPE_CLOSE_STATUSES:
+            raise FileWorkerProtocolError("invalid scope close status")
+        await self._ensure_scope_available(context, scope_id)
+        await self.request(
+            "scope.close", {"scope_id": scope_id, "status": status}, context
+        )
+        self._known_scopes.discard(scope_id)
+        self._scope_specs.pop(scope_id, None)
 
     async def execute(
         self,
@@ -181,12 +305,23 @@ class FileWorkerClient:
     ) -> ToolResult:
         if tool_name not in FILE_TOOLS:
             raise FileWorkerProtocolError(f"unsupported tool: {tool_name}")
+        try:
+            scope_id = _validate_scope_id(
+                context.execution_scope_id if context is not None else None
+            )
+        except FileWorkerProtocolError as exc:
+            return ToolResult(output=f"Error: {exc}", is_error=True)
         attempts = 2 if tool_name in READ_TOOLS else 1
         for attempt in range(attempts):
             try:
+                await self._ensure_scope_available(context, scope_id)
                 result = await self.request(
                     "file.execute",
-                    {"tool": tool_name, "arguments": arguments},
+                    {
+                        "tool": tool_name,
+                        "arguments": arguments,
+                        "scope_id": scope_id,
+                    },
                     context,
                 )
                 if not isinstance(result, dict):
@@ -220,6 +355,12 @@ class FileWorkerClient:
         params: dict[str, Any],
         context: ToolExecutionContext,
     ) -> Any:
+        request_params = params
+        if method.startswith("history."):
+            request_params = self._history_params(params, context)
+            await self._ensure_scope_available(
+                context, request_params["scope_id"]
+            )
         boundary = _Boundary.from_context(context, self._history)
         await self._acquire_boundary(boundary)
         try:
@@ -229,7 +370,7 @@ class FileWorkerClient:
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "method": method,
-                "params": params,
+                "params": request_params,
             }
             payload = self._encode(message)
             loop = asyncio.get_running_loop()
@@ -256,6 +397,61 @@ class FileWorkerClient:
         finally:
             await self._release_boundary()
 
+    @staticmethod
+    def _history_params(
+        params: dict[str, Any], context: ToolExecutionContext
+    ) -> dict[str, Any]:
+        if context is None:
+            raise FileWorkerProtocolError(
+                "history RPC requires an execution context"
+            )
+        scope_id = _validate_scope_id(context.execution_scope_id)
+        request_params = dict(params)
+        explicit_scope_id = request_params.get("scope_id", _MISSING)
+        if explicit_scope_id is not _MISSING:
+            explicit_scope_id = _validate_scope_id(explicit_scope_id)
+            if explicit_scope_id != scope_id:
+                raise FileWorkerProtocolError(
+                    "history RPC scope does not match execution context"
+                )
+        else:
+            request_params["scope_id"] = scope_id
+        return request_params
+
+    async def _ensure_scope_available(
+        self, context: ToolExecutionContext, scope_id: Any
+    ) -> None:
+        """Recreate known scopes after a worker process boundary restart."""
+        recovery_lock = self._scope_recovery_locks.setdefault(
+            scope_id, asyncio.Lock()
+        )
+        async with recovery_lock:
+            if scope_id in self._known_scopes:
+                return
+            spec = self._scope_specs.get(scope_id)
+            if spec is None:
+                return
+
+            parent_scope_id, task_id, history_parent_scope_id = spec
+            if parent_scope_id is not None:
+                await self._ensure_scope_available(context, parent_scope_id)
+            if history_parent_scope_id is not None and history_parent_scope_id != parent_scope_id:
+                await self._ensure_scope_available(context, history_parent_scope_id)
+            kwargs: dict[str, Any] = {
+                "scope_id": scope_id,
+                "parent_scope_id": parent_scope_id,
+                "task_id": task_id,
+            }
+            try:
+                supports_history_parent = (
+                    "history_parent_scope_id"
+                    in inspect.signature(self.create_scope).parameters
+                )
+            except (TypeError, ValueError):
+                supports_history_parent = True
+            if supports_history_parent:
+                kwargs["history_parent_scope_id"] = history_parent_scope_id
+            await self.create_scope(context, **kwargs)
     async def rebind(self, context: ToolExecutionContext) -> None:
         """Eagerly invalidate the current process after an execution-boundary change."""
         del context
@@ -263,6 +459,8 @@ class FileWorkerClient:
 
     async def close(self) -> None:
         await self._stop_after_requests()
+        self._known_scopes.clear()
+        self._scope_specs.clear()
 
     def terminate_nowait(self) -> None:
         """Best-effort emergency cleanup when the owning event loop has exited."""
@@ -474,6 +672,7 @@ class FileWorkerClient:
         self._reader_task = None
         self._stderr_task = None
         self._boundary = None
+        self._known_scopes.clear()
         if process is not None and process.returncode is None:
             process.terminate()
             try:

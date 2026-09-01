@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from mewcode.tools.file_state_cache import FileStateCache
 
 
+_INHERIT_FILE_WORKER = object()
+_INHERIT_FILE_CACHE = object()
+
+
 class Params(BaseModel):
     file_path: str = Field(description="Absolute or relative path to the file to read")
     offset: int = Field(default=0, description="Line offset to start reading from (0-based)")
@@ -37,6 +41,24 @@ class ReadFile(Tool):
         self._state_cache = file_state_cache
         self._file_worker = file_worker
 
+    def clone_with_state_cache(
+        self,
+        file_state_cache: FileStateCache | None,
+        *,
+        file_cache: FileCache | None | object = _INHERIT_FILE_CACHE,
+        file_worker: FileWorkerClient | None | object = _INHERIT_FILE_WORKER,
+    ) -> "ReadFile":
+        """Create a tool with the same I/O dependencies and a new state cache."""
+        if file_cache is _INHERIT_FILE_CACHE:
+            file_cache = self._cache
+        if file_worker is _INHERIT_FILE_WORKER:
+            file_worker = self._file_worker
+        return type(self)(
+            file_cache=file_cache,  # type: ignore[arg-type]
+            file_state_cache=file_state_cache,
+            file_worker=file_worker,  # type: ignore[arg-type]
+        )
+
 
     async def execute(self, params: Params) -> ToolResult:
         return await self.execute_authorized(params)
@@ -55,13 +77,18 @@ class ReadFile(Tool):
             return ToolResult(output=f"Error: not a file: {params.file_path}", is_error=True)
 
         resolved = str(path.resolve())
+        boundary_key = context.execution_boundary_key if context else None
 
         try:
-            text = self._cache.get(resolved) if self._cache else None
+            text = (
+                self._cache.get(resolved, boundary_key=boundary_key)
+                if self._cache is not None and boundary_key is not None
+                else None
+            )
             if text is None:
                 text = path.read_text(encoding="utf-8")
-                if self._cache:
-                    self._cache.put(resolved, text)
+                if self._cache is not None and boundary_key is not None:
+                    self._cache.put(resolved, text, boundary_key=boundary_key)
         except Exception as e:
             return ToolResult(output=f"Error reading file: {e}", is_error=True)
 

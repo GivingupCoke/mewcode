@@ -441,6 +441,10 @@ class PermissionChecker:
             sandbox_policy=policy,
         )
 
+    def execution_context(self) -> ToolExecutionContext:
+        """Return the host-owned execution boundary for internal lifecycle work."""
+        return self._execution_context()
+
     def _sandbox_environment(self, environment: dict[str, str]) -> dict[str, str]:
         policy = self._sandbox_policy()
         if policy is None or self.mode is PermissionMode.BYPASS:

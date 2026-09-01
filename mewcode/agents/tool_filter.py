@@ -9,9 +9,15 @@ from typing import TYPE_CHECKING, Any
 
 from mewcode.tools import ToolRegistry
 
+
+_INHERIT_FILE_HISTORY = object()
+_INHERIT_FILE_WORKER = object()
+_INHERIT_FILE_CACHE = object()
+
 if TYPE_CHECKING:
     from mewcode.agents.parser import AgentDef
     from mewcode.teams.manager import TeamManager
+    from mewcode.tools.file_state_cache import FileStateCache
 
 ALL_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
     "TaskOutput",
@@ -76,6 +82,65 @@ COORDINATOR_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset({
     "TeamCreate",
     "TeamDelete",
 })
+
+
+def get_file_state_cache(registry: ToolRegistry) -> FileStateCache | None:
+    """Return the state cache used by the first visible file tool, if any."""
+    for name in ("ReadFile", "WriteFile", "EditFile"):
+        tool = registry.get(name)
+        if tool is not None:
+            state_cache = getattr(tool, "_state_cache", None)
+            if state_cache is not None:
+                return state_cache
+    return None
+
+
+def rebind_file_tools(
+    registry: ToolRegistry,
+    file_state_cache: FileStateCache,
+    *,
+    file_cache: Any = _INHERIT_FILE_CACHE,
+    file_history: Any = _INHERIT_FILE_HISTORY,
+    file_worker: Any = _INHERIT_FILE_WORKER,
+) -> ToolRegistry:
+    """Recreate visible file tools while preserving their I/O dependencies."""
+    from mewcode.tools.edit_file import EditFile
+    from mewcode.tools.glob import Glob
+    from mewcode.tools.grep import Grep
+    from mewcode.tools.read_file import ReadFile
+    from mewcode.tools.write_file import WriteFile
+
+    rebound = ToolRegistry()
+    for tool in registry.list_tools():
+        if isinstance(tool, ReadFile):
+            kwargs = {}
+            if file_cache is not _INHERIT_FILE_CACHE:
+                kwargs["file_cache"] = file_cache
+            if file_worker is not _INHERIT_FILE_WORKER:
+                kwargs["file_worker"] = file_worker
+            tool = tool.clone_with_state_cache(file_state_cache, **kwargs)
+        elif isinstance(tool, WriteFile):
+            kwargs = {}
+            if file_cache is not _INHERIT_FILE_CACHE:
+                kwargs["file_cache"] = file_cache
+            if file_history is not _INHERIT_FILE_HISTORY:
+                kwargs["file_history"] = file_history
+            if file_worker is not _INHERIT_FILE_WORKER:
+                kwargs["file_worker"] = file_worker
+            tool = tool.clone_with_state_cache(file_state_cache, **kwargs)
+        elif isinstance(tool, EditFile):
+            kwargs = {}
+            if file_cache is not _INHERIT_FILE_CACHE:
+                kwargs["file_cache"] = file_cache
+            if file_history is not _INHERIT_FILE_HISTORY:
+                kwargs["file_history"] = file_history
+            if file_worker is not _INHERIT_FILE_WORKER:
+                kwargs["file_worker"] = file_worker
+            tool = tool.clone_with_state_cache(file_state_cache, **kwargs)
+        elif isinstance(tool, (Glob, Grep)) and file_worker is not _INHERIT_FILE_WORKER:
+            tool = tool.clone_with_file_worker(file_worker)
+        rebound.register(tool)
+    return rebound
 
 
 def _is_mcp_tool(tool: Any) -> bool:

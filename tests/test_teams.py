@@ -457,7 +457,8 @@ class TestCoordinatorMode:
         assert "subagent_type `worker`" not in prompt
         assert "subagent_type `general-purpose`" in prompt
         assert "If Agent returns a Task ID" in prompt
-        assert "inline fresh result" in prompt
+        assert "inline foreground result" in prompt
+        assert "inline fresh result" not in prompt
         assert "Workers are async" not in prompt
 
     def test_system_prompt_anti_pattern(self):

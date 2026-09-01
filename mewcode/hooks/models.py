@@ -5,9 +5,53 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 from typing import Any
 
 from mewcode.hooks.conditions import ConditionGroup
+
+
+HookIdentity = tuple[str, str, str]
+
+
+class HookSessionState:
+    """Thread-safe in-memory decisions shared by derived Hook engines."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._allowed: set[HookIdentity] = set()
+        self._denied: set[HookIdentity] = set()
+        self._once_executed: set[HookIdentity] = set()
+
+    def is_allowed(self, identity: HookIdentity) -> bool:
+        with self._lock:
+            return identity in self._allowed
+
+    def is_denied(self, identity: HookIdentity) -> bool:
+        with self._lock:
+            return identity in self._denied
+
+    def allow(self, identity: HookIdentity) -> None:
+        with self._lock:
+            self._denied.discard(identity)
+            self._allowed.add(identity)
+
+    def deny(self, identity: HookIdentity) -> None:
+        with self._lock:
+            self._allowed.discard(identity)
+            self._denied.add(identity)
+
+    def once_executed(self, identity: HookIdentity) -> bool:
+        with self._lock:
+            return identity in self._once_executed
+
+    def claim_once(self, identity: HookIdentity) -> bool:
+        """Atomically claim a once Hook; return False after the first claim."""
+        with self._lock:
+            if identity in self._once_executed:
+                return False
+            self._once_executed.add(identity)
+            return True
 
 
 @dataclass

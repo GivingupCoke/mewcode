@@ -22,6 +22,13 @@ class FileStateCache:
         self._cache: dict[str, tuple[str, int]] = {}
         self._lock = threading.RLock()
 
+    def clone(self) -> "FileStateCache":
+        """Return an independent snapshot of the current cache."""
+        cloned = FileStateCache()
+        with self._lock:
+            cloned._cache = dict(self._cache)
+        return cloned
+
     def record(self, path: str, content: str, mtime_ns: int) -> None:
         """Record a file's content and mtime after a successful read."""
         with self._lock:

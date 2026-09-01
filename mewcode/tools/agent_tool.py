@@ -4,12 +4,16 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
     from mewcode.agent import Agent
@@ -62,12 +66,12 @@ class AgentToolParams(BaseModel):
             "selected role's configured model, or inherit the parent model."
         ),
     )
-    run_in_background: bool = Field(
-        default=False,
+    run_in_background: bool | None = Field(
+        default=None,
         description=(
             "Request asynchronous execution and return a task ID immediately. "
-            "Fork mode and roles configured for background execution run in the "
-            "background even when this is false."
+            "When None (omitted), use the selected role's background setting; an "
+            "explicit true or false overrides that role default."
         ),
     )
     name: str | None = Field(
@@ -161,10 +165,25 @@ class AgentTool(Tool):
         self._team_manager = team_manager
 
     async def execute(self, params: BaseModel) -> ToolResult:
+        return await self._execute(params, None)
+
+    async def execute_authorized(
+        self,
+        params: BaseModel,
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
+        """Keep the parent's authorized context for child scope creation."""
+        return await self._execute(params, context)
+
+    async def _execute(
+        self,
+        params: BaseModel,
+        authorized_context: ToolExecutionContext | None,
+    ) -> ToolResult:
         p: AgentToolParams = params  # type: ignore[assignment]
 
         if p.team_name:
-            return await self._execute_as_teammate(p)
+            return await self._execute_as_teammate(p, authorized_context)
 
         definition = self._agent_loader.get(p.subagent_type)
         if definition is None:
@@ -198,11 +217,15 @@ class AgentTool(Tool):
             )
 
         if isolation == "worktree":
-            return await self._execute_with_worktree(p)
+            return await self._execute_with_worktree(p, authorized_context)
 
         from mewcode.agents.fork import ForkError, build_forked_messages
         from mewcode.agents.parser import AgentDef
-        from mewcode.agents.tool_filter import resolve_agent_tools
+        from mewcode.agents.tool_filter import (
+            get_file_state_cache,
+            rebind_file_tools,
+            resolve_agent_tools,
+        )
         from mewcode.agent import Agent as AgentClass
         from mewcode.conversation import ConversationManager
         from mewcode.permissions import (
@@ -213,6 +236,7 @@ class AgentTool(Tool):
             RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
+        from mewcode.tools.file_state_cache import FileStateCache
 
         conversation: ConversationManager
         if is_fork:
@@ -236,13 +260,26 @@ class AgentTool(Tool):
         # 选择 LLM 客户端
         client = self._select_llm(p, definition)
 
-        # 判断是否后台运行
-        is_background = p.run_in_background or definition.background or is_fork
+        # 判断是否后台运行：调用参数显式指定时覆盖角色默认值。
+        is_background = (
+            definition.background
+            if p.run_in_background is None
+            else p.run_in_background
+        )
 
         # 过滤工具（coordinator 模式可能缩减了注册表，这里用完整注册表）
         _base_registry = getattr(self._parent_agent, '_full_registry', None) or self._parent_agent.registry
         filtered_registry = resolve_agent_tools(
             _base_registry, definition, is_background
+        )
+        parent_file_state_cache = get_file_state_cache(_base_registry)
+        child_file_state_cache = (
+            parent_file_state_cache.clone()
+            if is_fork and parent_file_state_cache is not None
+            else FileStateCache()
+        )
+        filtered_registry = rebind_file_tools(
+            filtered_registry, child_file_state_cache
         )
 
         # 为子 agent 创建权限检查器
@@ -275,6 +312,12 @@ class AgentTool(Tool):
             ),
         )
 
+        child_hook_engine = None
+        if self._parent_agent.hook_engine is not None:
+            child_hook_engine = self._parent_agent.hook_engine.derive_for_agent(
+                working_directory=self._parent_agent.work_dir,
+            )
+
         # 创建子 agent
         sub_agent = AgentClass(
             client=client,
@@ -285,7 +328,7 @@ class AgentTool(Tool):
             permission_checker=checker,
             context_window=self._parent_agent.context_window,
             instructions_content=definition.system_prompt,
-            hook_engine=self._parent_agent.hook_engine,
+            hook_engine=child_hook_engine,
             task_supervisor=self._parent_agent.task_supervisor,
         )
         sub_agent.parent_id = self._parent_agent.agent_id
@@ -308,6 +351,48 @@ class AgentTool(Tool):
         sub_agent.agent_id = trace_node.agent_id
 
         agent_name = p.name or p.subagent_type or f"agent-{trace_node.agent_id}"
+        child_history = self._derive_child_file_history(
+            sub_agent,
+            task_id=agent_name,
+        )
+        if child_history is not None:
+            sub_agent.registry = rebind_file_tools(
+                sub_agent.registry,
+                child_file_state_cache,
+                file_history=child_history,
+            )
+
+        child_scope_context = self._context_for_agent(
+            sub_agent, authorized_context
+        )
+        try:
+            if is_fork or (self._agent_scope_id(self._parent_agent) is not None and isinstance(self._parent_agent, AgentClass)):
+                parent_scope_context = self._context_for_agent(
+                    self._parent_agent, authorized_context
+                )
+                await self._ensure_agent_scope(
+                    self._parent_agent,
+                    parent_scope_context,
+                    task_id="parent",
+                )
+            await self._ensure_agent_scope(
+                sub_agent,
+                child_scope_context,
+                parent_scope_id=(
+                    self._agent_scope_id(self._parent_agent) if is_fork else None
+                ),
+                task_id=agent_name,
+                history_parent_scope_id=self._agent_scope_id(self._parent_agent),
+            )
+        except Exception as e:
+            self._trace_manager.complete(trace_node.agent_id, "failed")
+            await self._close_agent_scope_safely(
+                sub_agent, "failed", child_scope_context
+            )
+            return ToolResult(
+                output=f"Sub-agent execution scope initialization failed: {e}",
+                is_error=True,
+            )
 
         if is_background:
             if is_fork:
@@ -329,32 +414,47 @@ class AgentTool(Tool):
             )
 
         # 前台同步执行
+        terminal_status = "completed"
         try:
-            if is_fork:
-                result_text = await sub_agent.run_to_completion("", conversation)
-            else:
-                result_text = await sub_agent.run_to_completion(p.prompt)
-        except Exception as e:
-            self._trace_manager.complete(trace_node.agent_id, "failed")
+            try:
+                if is_fork:
+                    result_text = await sub_agent.run_to_completion("", conversation)
+                else:
+                    result_text = await sub_agent.run_to_completion(p.prompt)
+            except asyncio.CancelledError:
+                terminal_status = "cancelled"
+                raise
+            except Exception as e:
+                terminal_status = "failed"
+                self._trace_manager.complete(trace_node.agent_id, "failed")
+                return ToolResult(
+                    output=f"Sub-agent failed: {e}", is_error=True
+                )
+
+            self._trace_manager.update(
+                trace_node.agent_id,
+                input_tokens=sub_agent.total_input_tokens,
+                output_tokens=sub_agent.total_output_tokens,
+            )
+            self._trace_manager.complete(trace_node.agent_id, "completed")
+
             return ToolResult(
-                output=f"Sub-agent failed: {e}", is_error=True
+                output=(
+                    f"Context: {p.context_mode}\n"
+                    f"{result_text or '(sub-agent returned no output)'}"
+                )
+            )
+        finally:
+            await self._close_agent_scope_safely(
+                sub_agent, terminal_status, child_scope_context
             )
 
-        self._trace_manager.update(
-            trace_node.agent_id,
-            input_tokens=sub_agent.total_input_tokens,
-            output_tokens=sub_agent.total_output_tokens,
-        )
-        self._trace_manager.complete(trace_node.agent_id, "completed")
-
-        return ToolResult(
-            output=(
-                f"Context: {p.context_mode}\n"
-                f"{result_text or '(sub-agent returned no output)'}"
-            )
-        )
-
-    async def _execute_as_teammate(self, p: AgentToolParams) -> ToolResult:
+    async def _execute_as_teammate(
+        self,
+        p: AgentToolParams,
+        authorized_context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
+        del authorized_context
         if self._team_manager is None:
             return ToolResult(output="TeamManager not configured.", is_error=True)
         if self._worktree_manager is None:
@@ -362,7 +462,10 @@ class AgentTool(Tool):
 
         from mewcode.agents.fork import ForkError, build_forked_messages
         from mewcode.agents.parser import AgentDef
-        from mewcode.agents.tool_filter import build_teammate_tools
+        from mewcode.agents.tool_filter import (
+            build_teammate_tools,
+            rebind_file_tools,
+        )
         from mewcode.agent import Agent as AgentClass
         from mewcode.conversation import ConversationManager
         from mewcode.permissions import (
@@ -373,6 +476,7 @@ class AgentTool(Tool):
             RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
+        from mewcode.hooks.loader import load_project_hooks
         from mewcode.teams.models import BackendType, TeammateInfo
         from mewcode.teams.registry import AgentNameRegistry
 
@@ -444,6 +548,30 @@ class AgentTool(Tool):
         except Exception as e:
             return ToolResult(output=f"Failed to create worktree for teammate: {e}", is_error=True)
 
+        child_hook_engine = None
+        if self._parent_agent.hook_engine is not None:
+            try:
+                child_hooks = load_project_hooks(wt.path)
+            except Exception as e:
+                try:
+                    await self._worktree_manager.auto_cleanup(
+                        wt_name, wt.head_commit
+                    )
+                except Exception as cleanup_error:
+                    log.warning(
+                        "Failed to clean up teammate worktree after Hook error: %s",
+                        cleanup_error,
+                    )
+                return ToolResult(
+                    output=f"Failed to load teammate project hooks: {e}",
+                    is_error=True,
+                )
+            child_hook_engine = self._parent_agent.hook_engine.derive_for_agent(
+                working_directory=wt.path,
+                project_root=wt.path,
+                hooks=child_hooks,
+            )
+
         # 3. 选择 LLM
         client = self._select_llm(p, definition)
 
@@ -477,6 +605,22 @@ class AgentTool(Tool):
         _tm_tools = [t.name for t in teammate_registry.list_tools()]
         log.info("[teammate] result_tools=%d names=%s", len(_tm_tools), _tm_tools)
 
+        child_file_state_cache = None
+        child_file_worker = None
+        if backend == BackendType.IN_PROCESS:
+            from mewcode.tools.file_state_cache import FileStateCache
+
+            # The teammate has its own physical worktree even though its
+            # execution task remains in this process.
+            child_file_state_cache = FileStateCache()
+            child_file_worker = self._derive_worktree_file_worker(wt.path)
+            teammate_registry = rebind_file_tools(
+                teammate_registry,
+                child_file_state_cache,
+                file_history=None,
+                file_worker=child_file_worker,
+            )
+
         # 6. 创建子 agent 并附加队友专属指令
         instructions = (definition.system_prompt or "") + TEAMMATE_ADDENDUM
 
@@ -502,6 +646,11 @@ class AgentTool(Tool):
                 else None
             ),
         )
+        child_history_root = None
+        if backend == BackendType.IN_PROCESS:
+            child_history_root = self._create_worktree_history_root(
+                wt.path, child_file_worker, checker
+            )
 
         sub_agent = AgentClass(
             client=client,
@@ -512,7 +661,7 @@ class AgentTool(Tool):
             permission_checker=checker,
             context_window=self._parent_agent.context_window,
             instructions_content=instructions,
-            hook_engine=self._parent_agent.hook_engine,
+            hook_engine=child_hook_engine,
             task_supervisor=self._parent_agent.task_supervisor,
         )
         sub_agent.parent_id = self._parent_agent.agent_id
@@ -520,6 +669,19 @@ class AgentTool(Tool):
         sub_agent.agent_id = agent_id
         sub_agent.team_name = p.team_name
         sub_agent._team_manager = self._team_manager
+        if backend == BackendType.IN_PROCESS:
+            sub_agent._owned_file_worker = child_file_worker
+            child_history = self._worktree_history_view(
+                child_history_root, sub_agent, task_id=teammate_name
+            )
+            if child_history is not None:
+                sub_agent.file_history = child_history
+                sub_agent.registry = rebind_file_tools(
+                    sub_agent.registry,
+                    child_file_state_cache,
+                    file_history=child_history,
+                    file_worker=child_file_worker,
+                )
         if is_fork:
             from mewcode.context import clone_replacement_state
             sub_agent.replacement_state = clone_replacement_state(
@@ -659,6 +821,237 @@ class AgentTool(Tool):
         )
 
 
+    @staticmethod
+    def _file_worker_for_agent(agent: Any) -> Any | None:
+        values = vars(agent)
+        for key in ("file_worker", "_file_worker"):
+            worker = values.get(key)
+            if worker is not None and callable(getattr(worker, "create_scope", None)):
+                return worker
+
+        registry = values.get("registry")
+        list_tools = getattr(registry, "list_tools", None)
+        if not callable(list_tools):
+            return None
+        for tool in list_tools():
+            worker = getattr(tool, "_file_worker", None)
+            if worker is not None and callable(getattr(worker, "create_scope", None)):
+                return worker
+        return None
+
+    def _derive_child_file_history(
+        self,
+        child_agent: Any,
+        *,
+        task_id: str | None = None,
+    ) -> Any | None:
+        """Bind a child to a new history view without copying parent state."""
+        parent_history = getattr(self._parent_agent, "file_history", None)
+        for_scope = getattr(parent_history, "for_scope", None)
+        child_scope_id = self._agent_scope_id(child_agent)
+        if not callable(for_scope) or child_scope_id is None:
+            return None
+
+        parent_scope_id = getattr(parent_history, "scope_id", None)
+        kwargs: dict[str, Any] = {}
+        if parent_scope_id is not None:
+            kwargs["parent_scope_id"] = parent_scope_id
+        if task_id:
+            kwargs["task_id"] = task_id
+        child_history = for_scope(child_scope_id, **kwargs)
+        child_agent.file_history = child_history
+        return child_history
+
+    def _derive_worktree_file_worker(
+        self, worktree_root: str | Path
+    ) -> Any | None:
+        """Create a file worker whose process boundary is the child worktree."""
+        parent_worker = self._file_worker_for_agent(self._parent_agent)
+        derive = getattr(parent_worker, "derive_for_worktree", None)
+        if not callable(derive):
+            return None
+        return derive(worktree_root)
+
+    def _create_worktree_history_root(
+        self,
+        worktree_root: str | Path,
+        file_worker: Any | None,
+        checker: Any,
+    ) -> Any | None:
+        """Create the child history root without sharing the parent's scope."""
+        if file_worker is not None:
+            from mewcode.file_worker.history import RemoteFileHistory
+
+            context_provider = getattr(checker, "execution_context", None)
+            if not callable(context_provider):
+                context_provider = getattr(checker, "_execution_context", None)
+            return RemoteFileHistory(file_worker, context_provider)
+
+        parent_history = getattr(self._parent_agent, "file_history", None)
+        from mewcode.filehistory.history import ScopedFileHistory
+
+        if not isinstance(parent_history, ScopedFileHistory):
+            return None
+        from mewcode.filehistory import derive_worktree_history
+
+        return derive_worktree_history(parent_history, worktree_root)
+
+    @classmethod
+    def _worktree_history_view(
+        cls,
+        history_root: Any | None,
+        child_agent: Any,
+        *,
+        task_id: str,
+    ) -> Any | None:
+        if history_root is None:
+            return None
+        scope_id = cls._agent_scope_id(child_agent)
+        for_scope = getattr(history_root, "for_scope", None)
+        if scope_id is None or not callable(for_scope):
+            return None
+        return for_scope(scope_id, task_id=task_id)
+
+    @staticmethod
+    def _agent_scope_id(agent: Any) -> str | None:
+        scope_id = vars(agent).get("execution_scope_id")
+        return scope_id if isinstance(scope_id, str) and scope_id else None
+
+    async def _ensure_agent_scope(
+        self,
+        agent: Any,
+        context: ToolExecutionContext | None,
+        *,
+        history_parent_scope_id: str | None = None,
+        parent_scope_id: str | None = None,
+        task_id: str | None = None,
+    ) -> None:
+        if context is None:
+            return
+
+        method = getattr(agent, "ensure_execution_scope", None)
+        if callable(method):
+            result = method(
+                context,
+                parent_scope_id=parent_scope_id,
+                history_parent_scope_id=history_parent_scope_id,
+                task_id=task_id,
+            )
+            if inspect.isawaitable(result):
+                await result
+                return
+
+        worker = self._file_worker_for_agent(agent)
+        if worker is None:
+            return
+        scope_id = self._agent_scope_id(agent)
+        if scope_id is None:
+            raise RuntimeError("child Agent has no execution scope id")
+        try:
+            created_id = await worker.create_scope(
+                context,
+                scope_id=scope_id,
+                parent_scope_id=parent_scope_id,
+                **({"history_parent_scope_id": history_parent_scope_id} if history_parent_scope_id is not None else {}),
+                task_id=task_id,
+            )
+        except TypeError as exc:
+            if task_id is None or "task_id" not in str(exc):
+                raise
+            created_id = await worker.create_scope(
+                context,
+                scope_id=scope_id,
+                parent_scope_id=parent_scope_id,
+            )
+        if created_id != scope_id:
+            raise RuntimeError("file worker returned an invalid execution scope")
+
+    async def _close_agent_scope(
+        self,
+        agent: Any,
+        status: str = "completed",
+        context: ToolExecutionContext | None = None,
+    ) -> None:
+        method = getattr(agent, "close_execution_scope", None)
+        if callable(method):
+            try:
+                signature = inspect.signature(method)
+            except (TypeError, ValueError):
+                signature = None
+            accepts_status = (
+                signature is None
+                or "status" in signature.parameters
+                or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in signature.parameters.values()
+                )
+            )
+            if not accepts_status:
+                result = method(context) if context is not None else method()
+            else:
+                kwargs: dict[str, Any] = {"status": status}
+                if context is not None:
+                    kwargs["context"] = context
+                result = method(**kwargs)
+            if inspect.isawaitable(result):
+                await result
+                return
+
+        worker = self._file_worker_for_agent(agent)
+        if worker is None or context is None:
+            return
+        scope_id = self._agent_scope_id(agent)
+        if scope_id is None:
+            return
+        try:
+            await worker.close_scope(scope_id, context, status=status)
+        except TypeError as exc:
+            if "status" not in str(exc):
+                raise
+            await worker.close_scope(scope_id, context)
+
+    async def _close_agent_scope_safely(
+        self,
+        agent: Any,
+        status: str = "completed",
+        context: ToolExecutionContext | None = None,
+    ) -> None:
+        try:
+            await self._close_agent_scope(agent, status, context)
+        except Exception as exc:
+            log.warning("Could not close sub-agent execution scope: %s", exc)
+
+    @staticmethod
+    def _context_for_agent(
+        agent: Any,
+        context: ToolExecutionContext | None,
+    ) -> ToolExecutionContext | None:
+        if context is None:
+            return None
+        values = vars(agent)
+        work_dir = values.get("work_dir")
+        if not work_dir:
+            return context
+        try:
+            if Path(context.working_directory or ".").expanduser().resolve(
+                strict=False
+            ) == Path(work_dir).expanduser().resolve(strict=False):
+                return context
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+        checker = values.get("permission_checker")
+        builder = getattr(checker, "_execution_context", None)
+        if inspect.ismethod(builder) or inspect.isfunction(builder):
+            return builder()
+        return replace(
+            context,
+            working_directory=str(
+                Path(work_dir).expanduser().resolve(strict=False)
+            ),
+        )
+
+
     def _select_llm(
         self,
         params: AgentToolParams,
@@ -678,7 +1071,11 @@ class AgentTool(Tool):
         return self._parent_agent.client
 
 
-    async def _execute_with_worktree(self, p: AgentToolParams) -> ToolResult:
+    async def _execute_with_worktree(
+        self,
+        p: AgentToolParams,
+        authorized_context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
         if p.context_mode == "fork":
             return ToolResult(
                 output=(
@@ -694,7 +1091,10 @@ class AgentTool(Tool):
             )
 
         from mewcode.agents.parser import AgentDef
-        from mewcode.agents.tool_filter import resolve_agent_tools
+        from mewcode.agents.tool_filter import (
+            rebind_file_tools,
+            resolve_agent_tools,
+        )
         from mewcode.agent import Agent as AgentClass
         from mewcode.conversation import ConversationManager
         from mewcode.permissions import (
@@ -705,6 +1105,8 @@ class AgentTool(Tool):
             RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
+        from mewcode.hooks.loader import load_project_hooks
+        from mewcode.tools.file_state_cache import FileStateCache
         from mewcode.worktree.integration import (
             build_worktree_notice,
             generate_worktree_name,
@@ -740,6 +1142,30 @@ class AgentTool(Tool):
                 is_error=True,
             )
 
+        child_hook_engine = None
+        if self._parent_agent.hook_engine is not None:
+            try:
+                child_hooks = load_project_hooks(wt.path)
+            except Exception as e:
+                try:
+                    await self._worktree_manager.auto_cleanup(
+                        wt_name, wt.head_commit
+                    )
+                except Exception as cleanup_error:
+                    log.warning(
+                        "Failed to clean up worktree after Hook error: %s",
+                        cleanup_error,
+                    )
+                return ToolResult(
+                    output=f"Failed to load worktree project hooks: {e}",
+                    is_error=True,
+                )
+            child_hook_engine = self._parent_agent.hook_engine.derive_for_agent(
+                working_directory=wt.path,
+                project_root=wt.path,
+                hooks=child_hooks,
+            )
+
         notice = build_worktree_notice(self._parent_agent.work_dir, wt.path)
         task = notice + "\n\n" + p.prompt
 
@@ -748,6 +1174,16 @@ class AgentTool(Tool):
         _base_registry = getattr(self._parent_agent, '_full_registry', None) or self._parent_agent.registry
         filtered_registry = resolve_agent_tools(
             _base_registry, definition, False
+        )
+        # A worktree has an independent filesystem, so no read-before-edit
+        # state may be inherited from the parent process.
+        child_file_state_cache = FileStateCache()
+        child_file_worker = self._derive_worktree_file_worker(wt.path)
+        filtered_registry = rebind_file_tools(
+            filtered_registry,
+            child_file_state_cache,
+            file_history=None,
+            file_worker=child_file_worker,
         )
 
         pm_str = definition.permission_mode
@@ -778,6 +1214,9 @@ class AgentTool(Tool):
                 else None
             ),
         )
+        child_history_root = self._create_worktree_history_root(
+            wt.path, child_file_worker, checker
+        )
 
         sub_agent = AgentClass(
             client=client,
@@ -788,11 +1227,25 @@ class AgentTool(Tool):
             permission_checker=checker,
             context_window=self._parent_agent.context_window,
             instructions_content=definition.system_prompt,
-            hook_engine=self._parent_agent.hook_engine,
+            hook_engine=child_hook_engine,
             task_supervisor=self._parent_agent.task_supervisor,
         )
         sub_agent.parent_id = self._parent_agent.agent_id
         sub_agent.trace_id = self._parent_agent.trace_id or self._parent_agent.agent_id
+        sub_agent._owned_file_worker = child_file_worker
+
+        child_task_id = p.name or p.subagent_type or f"agent-{sub_agent.agent_id}"
+        child_history = self._worktree_history_view(
+            child_history_root, sub_agent, task_id=child_task_id
+        )
+        if child_history is not None:
+            sub_agent.file_history = child_history
+            sub_agent.registry = rebind_file_tools(
+                sub_agent.registry,
+                child_file_state_cache,
+                file_history=child_history,
+                file_worker=child_file_worker,
+            )
 
         trace_node = self._trace_manager.create(
             agent_type=definition.agent_type,
@@ -801,29 +1254,39 @@ class AgentTool(Tool):
         )
         sub_agent.agent_id = trace_node.agent_id
 
+        terminal_status = "completed"
         try:
-            result_text = await sub_agent.run_to_completion(task)
-        except Exception as e:
-            self._trace_manager.complete(trace_node.agent_id, "failed")
-            return ToolResult(
-                output=f"Sub-agent in worktree failed: {e}",
-                is_error=True,
+            try:
+                result_text = await sub_agent.run_to_completion(task)
+            except asyncio.CancelledError:
+                terminal_status = "cancelled"
+                raise
+            except Exception as e:
+                terminal_status = "failed"
+                self._trace_manager.complete(trace_node.agent_id, "failed")
+                return ToolResult(
+                    output=f"Sub-agent in worktree failed: {e}",
+                    is_error=True,
+                )
+
+            self._trace_manager.update(
+                trace_node.agent_id,
+                input_tokens=sub_agent.total_input_tokens,
+                output_tokens=sub_agent.total_output_tokens,
             )
+            self._trace_manager.complete(trace_node.agent_id, "completed")
 
-        self._trace_manager.update(
-            trace_node.agent_id,
-            input_tokens=sub_agent.total_input_tokens,
-            output_tokens=sub_agent.total_output_tokens,
-        )
-        self._trace_manager.complete(trace_node.agent_id, "completed")
-
-        cleanup = await self._worktree_manager.auto_cleanup(wt_name, wt.head_commit)
-        if cleanup.kept:
-            result_text = (result_text or "") + (
-                f"\n[Worktree preserved at {cleanup.path}, branch {cleanup.branch}]"
+            cleanup = await self._worktree_manager.auto_cleanup(
+                wt_name, wt.head_commit
             )
+            if cleanup.kept:
+                result_text = (result_text or "") + (
+                    f"\n[Worktree preserved at {cleanup.path}, branch {cleanup.branch}]"
+                )
 
-        return ToolResult(output=result_text or "(sub-agent returned no output)")
+            return ToolResult(output=result_text or "(sub-agent returned no output)")
+        finally:
+            await self._close_agent_scope_safely(sub_agent, terminal_status)
 
 
     def _create_client_for_model(self, model_alias: str) -> LLMClient | None:

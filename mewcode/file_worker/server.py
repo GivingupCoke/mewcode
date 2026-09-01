@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
 import sys
+import threading
+from collections.abc import Iterator
 from typing import Any
 
 from mewcode.cache import FileCache
-from mewcode.filehistory import FileHistory
+from mewcode.filehistory import FileHistory, ScopedFileHistory
 from mewcode.permissions.protected import project_hook_config_path
 from mewcode.tools.base import ToolExecutionContext, ToolResult
 from mewcode.tools.edit_file import EditFile
@@ -20,8 +23,20 @@ from mewcode.tools.grep import Grep
 from mewcode.tools.read_file import ReadFile
 from mewcode.tools.write_file import WriteFile
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 FILE_TOOLS = frozenset({"ReadFile", "WriteFile", "EditFile", "Glob", "Grep"})
+_SCOPE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_SCOPE_CLOSE_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+@dataclass
+class _ScopeBundle:
+    state: FileStateCache
+    tools: dict[str, Any]
+    history: ScopedFileHistory | None
+    condition: threading.Condition
+    active_requests: int = 0
+    closing: bool = False
 
 
 class BoundaryValidator:
@@ -113,7 +128,7 @@ class FileWorkerServer:
     def __init__(self, boundary: dict[str, Any], max_message_bytes: int) -> None:
         self.boundary = BoundaryValidator(boundary)
         self.max_message_bytes = max_message_bytes
-        cache = FileCache()
+        self.file_cache = FileCache()
         state = FileStateCache()
         if self.boundary.mode == "read-only":
             session_tmp = Path(
@@ -150,27 +165,61 @@ class FileWorkerServer:
             session_tmp = Path(BoundaryValidator._string(boundary, "session_tmp")).resolve(strict=False)
             if workspace_path not in self.boundary.workspace_roots:
                 raise ValueError("history workspace is outside worker roots")
-            if storage_path != session_tmp and not storage_path.is_relative_to(session_tmp):
-                raise ValueError("history storage is outside the session temp directory")
+            stable_candidate = workspace_path / ".mewcode"
+            if stable_candidate.is_symlink():
+                raise ValueError("history storage root cannot be a symbolic link")
+            stable_storage = stable_candidate.resolve(strict=False)
+            if (
+                stable_storage != workspace_path
+                and not stable_storage.is_relative_to(workspace_path)
+            ):
+                raise ValueError("history storage escaped workspace")
+            legacy_temporary_storage = (
+                storage_path == session_tmp
+                or storage_path.is_relative_to(session_tmp)
+            )
+            if storage_path != stable_storage and not legacy_temporary_storage:
+                raise ValueError("history storage is not a managed history root")
             self.history = FileHistory(
                 workspace,
                 session_id,
                 storage_root=storage_root,
             )
-        self.tools = {
-            "ReadFile": ReadFile(file_cache=cache, file_state_cache=state),
+        self._initial_state = state
+        self._scopes: dict[str, _ScopeBundle] = {}
+        self._closed_scopes: set[str] = set()
+        self._scope_lock = threading.RLock()
+        # Retain the attribute for embedders that inspected the old server,
+        # but file.execute never falls back to this unscoped bundle.
+        self.tools = self._build_tools(state, self.history)
+        self.context = ToolExecutionContext(working_directory=str(self.boundary.cwd))
+        self.tasks: dict[int, asyncio.Task[None]] = {}
+        self.write_lock = asyncio.Lock()
+
+    def _build_tools(
+        self,
+        state: FileStateCache,
+        history: FileHistory | ScopedFileHistory | None = None,
+    ) -> dict[str, Any]:
+        if history is None:
+            history = self.history
+        return {
+            "ReadFile": ReadFile(
+                file_cache=self.file_cache, file_state_cache=state
+            ),
             "WriteFile": WriteFile(
-                file_cache=cache, file_history=self.history, file_state_cache=state
+                file_cache=self.file_cache,
+                file_history=history,
+                file_state_cache=state,
             ),
             "EditFile": EditFile(
-                file_cache=cache, file_history=self.history, file_state_cache=state
+                file_cache=self.file_cache,
+                file_history=history,
+                file_state_cache=state,
             ),
             "Glob": Glob(),
             "Grep": Grep(),
         }
-        self.context = ToolExecutionContext(working_directory=str(self.boundary.cwd))
-        self.tasks: dict[int, asyncio.Task[None]] = {}
-        self.write_lock = asyncio.Lock()
 
     async def run(self) -> None:
         reader = asyncio.StreamReader(limit=self.max_message_bytes + 1)
@@ -233,43 +282,199 @@ class FileWorkerServer:
         except Exception as exc:
             await self._write_error(request_id, -32602, str(exc))
 
+    @staticmethod
+    def _validate_scope_id(value: Any) -> str:
+        if (
+            not isinstance(value, str)
+            or _SCOPE_ID_RE.fullmatch(value) is None
+            or value in {".", ".."}
+        ):
+            raise ValueError("invalid execution scope id")
+        return value
+
+    @staticmethod
+    def _validate_task_id(value: Any) -> str:
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise ValueError("invalid task id")
+        return value
+
+    def _required_scope_id(self, params: dict[str, Any]) -> str:
+        if "scope_id" not in params:
+            raise ValueError("execution scope id is required")
+        return self._validate_scope_id(params["scope_id"])
+
+    def _create_scope(self, params: dict[str, Any]) -> dict[str, str]:
+        scope_id = self._required_scope_id(params)
+        parent_scope_id = params.get("parent_scope_id")
+        if parent_scope_id is not None:
+            parent_scope_id = self._validate_scope_id(parent_scope_id)
+        history_parent_scope_id = params.get(
+            "history_parent_scope_id", parent_scope_id
+        )
+        if history_parent_scope_id is not None:
+            history_parent_scope_id = self._validate_scope_id(history_parent_scope_id)
+        task_id = params.get("task_id")
+        if task_id is not None:
+            task_id = self._validate_task_id(task_id)
+        if history_parent_scope_id == scope_id:
+            raise ValueError("scope cannot parent itself")
+
+        with self._scope_lock:
+            if scope_id in self._scopes or scope_id in self._closed_scopes:
+                raise ValueError("execution scope id is already used")
+            if parent_scope_id is None:
+                state = self._initial_state.clone()
+            else:
+                parent = self._scopes.get(parent_scope_id)
+                if parent is None:
+                    if parent_scope_id in self._closed_scopes:
+                        raise ValueError("parent execution scope is closed")
+                    raise ValueError("parent execution scope is unknown")
+                # FileStateCache.clone() is lock-protected; keeping the
+                # lookup and snapshot under the scope lock makes fork
+                # creation atomic with respect to close/create operations.
+                state = parent.state.clone()
+            scope_history = (
+                self.history.for_scope(
+                    scope_id,
+                    parent_scope_id=history_parent_scope_id,
+                    task_id=task_id,
+                )
+                if self.history is not None
+                else None
+            )
+            self._scopes[scope_id] = _ScopeBundle(
+                state=state,
+                tools=self._build_tools(state, scope_history),
+                history=scope_history,
+                condition=threading.Condition(),
+            )
+        return {"scope_id": scope_id}
+
+    def _close_scope(self, params: dict[str, Any]) -> None:
+        scope_id = self._required_scope_id(params)
+        status = params.get("status", "completed")
+        if status not in _SCOPE_CLOSE_STATUSES:
+            raise ValueError("invalid scope close status")
+        with self._scope_lock:
+            scope = self._scopes.get(scope_id)
+            if scope is None:
+                if scope_id in self._closed_scopes:
+                    raise ValueError("execution scope is closed")
+                raise ValueError("execution scope is unknown")
+            with scope.condition:
+                if scope.closing:
+                    raise ValueError("execution scope is closing")
+                scope.closing = True
+
+        # Do not hold the global scope lock while an active file/history
+        # request drains or while history persists the terminal status.
+        with scope.condition:
+            while scope.active_requests:
+                scope.condition.wait()
+        try:
+            if scope.history is not None:
+                scope.history.close_scope(status)
+        except BaseException:
+            with scope.condition:
+                scope.closing = False
+                scope.condition.notify_all()
+            raise
+
+        with self._scope_lock:
+            if self._scopes.get(scope_id) is not scope:
+                raise RuntimeError("execution scope changed while closing")
+            del self._scopes[scope_id]
+            self._closed_scopes.add(scope_id)
+
+    def _acquire_scope(self, params: dict[str, Any]) -> _ScopeBundle:
+        scope_id = self._required_scope_id(params)
+        with self._scope_lock:
+            scope = self._scopes.get(scope_id)
+            if scope is None:
+                if scope_id in self._closed_scopes:
+                    raise ValueError("execution scope is closed")
+                raise ValueError("execution scope is unknown")
+            with scope.condition:
+                if scope.closing:
+                    raise ValueError("execution scope is closing")
+                scope.active_requests += 1
+            return scope
+
+    @staticmethod
+    def _release_scope(scope: _ScopeBundle) -> None:
+        with scope.condition:
+            scope.active_requests -= 1
+            if scope.active_requests < 0:
+                scope.active_requests = 0
+                raise RuntimeError("execution scope lease underflow")
+            if scope.active_requests == 0:
+                scope.condition.notify_all()
+
+    @contextmanager
+    def _scope_lease(self, params: dict[str, Any]) -> Iterator[_ScopeBundle]:
+        scope = self._acquire_scope(params)
+        try:
+            yield scope
+        finally:
+            self._release_scope(scope)
+
     def _dispatch_sync(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "scope.create":
+            return self._create_scope(params)
+        if method == "scope.close":
+            return self._close_scope(params)
         if method == "file.execute":
-            tool_name = params.get("tool")
-            arguments = params.get("arguments")
-            if not isinstance(tool_name, str) or not isinstance(arguments, dict):
-                raise ValueError("invalid file.execute parameters")
-            self.boundary.validate_tool(tool_name, arguments)
-            tool = self.tools[tool_name]
-            validated = tool.params_model.model_validate(arguments)
-            result: ToolResult = asyncio.run(tool.execute_authorized(validated, self.context))
-            return {"output": result.output, "is_error": result.is_error}
-        history = self.history
-        if history is None:
-            raise ValueError("file history is not configured")
-        if method == "history.make_snapshot":
-            index = params.get("message_index")
-            text = params.get("user_text")
-            if not isinstance(index, int) or index < 0 or not isinstance(text, str):
-                raise ValueError("invalid snapshot parameters")
-            history.make_snapshot(index, text)
-            return None
-        if method == "history.get_snapshots":
-            return [asdict(snapshot) for snapshot in history.get_snapshots()]
-        if method == "history.has_snapshots":
-            return history.has_snapshots()
-        if method == "history.rewind":
-            index = params.get("index")
-            if not isinstance(index, int):
-                raise ValueError("invalid rewind index")
-            snapshots = history.get_snapshots()
-            if 0 <= index < len(snapshots):
-                for path in snapshots[index].backups:
-                    self.boundary.validate_tool(
-                        "WriteFile", {"file_path": path, "content": ""}
-                    )
-            return history.rewind(index)
-        raise ValueError(f"unsupported method: {method}")
+            with self._scope_lease(params) as scope:
+                tool_name = params.get("tool")
+                arguments = params.get("arguments")
+                if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+                    raise ValueError("invalid file.execute parameters")
+                self.boundary.validate_tool(tool_name, arguments)
+                tool = scope.tools[tool_name]
+                validated = tool.params_model.model_validate(arguments)
+                result: ToolResult = asyncio.run(
+                    tool.execute_authorized(validated, self.context)
+                )
+                return {"output": result.output, "is_error": result.is_error}
+        if not method.startswith("history."):
+            raise ValueError(f"unsupported method: {method}")
+        with self._scope_lease(params) as scope:
+            history = scope.history
+            if history is None:
+                raise ValueError("file history is not configured")
+            if method == "history.make_snapshot":
+                index = params.get("message_index")
+                text = params.get("user_text")
+                if not isinstance(index, int) or index < 0 or not isinstance(text, str):
+                    raise ValueError("invalid snapshot parameters")
+                history.make_snapshot(index, text)
+                return None
+            if method == "history.get_snapshots":
+                return [
+                    self._snapshot_payload(snapshot)
+                    for snapshot in history.get_snapshots()
+                ]
+            if method == "history.has_snapshots":
+                return history.has_snapshots()
+            if method == "history.rewind":
+                index = params.get("index")
+                if not isinstance(index, int):
+                    raise ValueError("invalid rewind index")
+                snapshots = history.get_snapshots()
+                if 0 <= index < len(snapshots):
+                    for path in snapshots[index].backups:
+                        self.boundary.validate_tool(
+                            "WriteFile", {"file_path": path, "content": ""}
+                        )
+                return history.rewind(index)
+            raise ValueError(f"unsupported method: {method}")
+
+    @staticmethod
+    def _snapshot_payload(snapshot: Any) -> dict[str, Any]:
+        payload = asdict(snapshot)
+        payload["sequence"] = snapshot.sequence
+        return payload
 
     async def _write_error(self, request_id: int | None, code: int, message: str) -> None:
         await self._write(

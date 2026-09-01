@@ -283,6 +283,10 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     from mewcode.memory.auto_memory import MemoryManager
     from mewcode.memory import SessionManager
     from mewcode.file_worker.history import RemoteFileHistory
+    from mewcode.filehistory import (
+        FileHistory,
+        rebind_session_file_runtime,
+    )
     from mewcode.skills import SkillLoader, SkillExecutor
     from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
     from mewcode.tools.exit_plan_mode import ExitPlanModeTool
@@ -299,6 +303,9 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     from mewcode.agents.trace import TraceManager
     from mewcode.tools.agent_tool import AgentTool
     from mewcode.tools.impl.tool_search import ToolSearchTool
+    from mewcode.file_worker.history import RemoteFileHistory
+    from mewcode.filehistory import FileHistory, bind_agent_file_history
+    from mewcode.memory import SessionManager
     from mewcode.teams.manager import TeamManager
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
@@ -357,7 +364,6 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             storage_root=sandbox_manager.session_tmp,
         )
     else:
-        from mewcode.filehistory import FileHistory
         file_history = FileHistory(work_dir, session.session_id)
     for tool in registry.list_tools():
         if hasattr(tool, "file_history"):
@@ -368,8 +374,24 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         instructions_content=load_instructions(work_dir), hook_engine=hook_engine,
         memory_manager=memory_manager,
     )
-    agent.session_id = session.session_id
-    agent.file_history = file_history
+    runtime = rebind_session_file_runtime(
+        agent=agent,
+        registry=registry,
+        workspace_root=work_dir,
+        session_id=session.session_id,
+        file_worker=file_worker,
+        context_provider=(
+            lambda: __import__(
+                "mewcode.tools.base", fromlist=["ToolExecutionContext"]
+            ).ToolExecutionContext(
+                working_directory=agent.work_dir,
+                sandbox_policy=sandbox_manager.policy_for(
+                    agent.permission_mode, workspace_root=agent.work_dir
+                ),
+            )
+        ),
+    )
+    file_history = runtime.root_history
     load_skill.set_loader(skill_loader)
     load_skill.set_agent(agent)
     load_skill_tools.set_loader(skill_loader)
@@ -509,6 +531,12 @@ async def _run_prompt(
     from mewcode.client import create_client, resolve_context_window
     from mewcode.conversation import ConversationManager
     from mewcode.memory.instructions import load_instructions
+    from mewcode.memory import SessionManager
+    from mewcode.file_worker.history import RemoteFileHistory
+    from mewcode.filehistory import (
+        FileHistory,
+        rebind_session_file_runtime,
+    )
     from mewcode.permissions import (
         DangerousCommandDetector,
         PathSandbox,
@@ -561,6 +589,28 @@ async def _run_prompt(
         file_worker=file_worker,
     )
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
+    session_manager = SessionManager(work_dir)
+    session_manager.cleanup()
+    session = session_manager.create()
+    if file_worker is not None:
+        file_history = RemoteFileHistory(
+            file_worker,
+            context_provider=lambda: __import__(
+                "mewcode.tools.base", fromlist=["ToolExecutionContext"]
+            ).ToolExecutionContext(
+                working_directory=agent.work_dir,
+                sandbox_policy=sandbox_manager.policy_for(
+                    agent.permission_mode, workspace_root=agent.work_dir
+                ),
+            ),
+        )
+        file_history.configure(
+            workspace_root=work_dir,
+            session_id=session.session_id,
+            storage_root=sandbox_manager.session_tmp,
+        )
+    else:
+        file_history = FileHistory(work_dir, session.session_id)
 
     wt_cfg = config.worktree or WorktreeConfig()
     wt_manager = WorktreeManager(
@@ -619,6 +669,24 @@ async def _run_prompt(
         hook_engine=hook_engine,
         task_supervisor=task_supervisor,
     )
+    runtime = rebind_session_file_runtime(
+        agent=agent,
+        registry=registry,
+        workspace_root=work_dir,
+        session_id=session.session_id,
+        file_worker=file_worker,
+        context_provider=(
+            lambda: __import__(
+                "mewcode.tools.base", fromlist=["ToolExecutionContext"]
+            ).ToolExecutionContext(
+                working_directory=agent.work_dir,
+                sandbox_policy=sandbox_manager.policy_for(
+                    agent.permission_mode, workspace_root=agent.work_dir
+                ),
+            )
+        ),
+    )
+    file_history = runtime.root_history
 
     if child_context is not None:
         agent.agent_id = str(child_context["agent_id"])
@@ -669,7 +737,11 @@ async def _run_prompt(
     agent.notification_fn = drain_mailbox_only
 
     conv = ConversationManager()
-    last_result = await agent.run_to_completion(prompt, conv)
+    try:
+        last_result = await agent.run_to_completion(prompt, conv)
+    except BaseException:
+        session.close()
+        raise
     print(last_result, flush=True)
 
     if child_context is not None:
@@ -687,9 +759,11 @@ async def _run_prompt(
                     summary=f"{child_context['teammate_name']} completed",
                 ),
             )
+        session.close()
         return
 
     if not team_manager._teams:
+        session.close()
         return
 
     import sys
@@ -711,6 +785,7 @@ async def _run_prompt(
             "Teammate notifications received. Process them and continue.", conv
         )
         print(last_result, flush=True)
+    session.close()
 
 
 async def _run_prompt_with_worker_cleanup(

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -20,6 +22,7 @@ from mewcode.file_worker import (
     RemoteFileHistory,
 )
 from mewcode.file_worker.client import _Boundary
+from mewcode.file_worker.server import FileWorkerServer
 from mewcode.filehistory import FileHistory
 from mewcode.sandbox import (
     BackendAvailability,
@@ -63,11 +66,52 @@ def sandbox_manager(tmp_path: Path):
         manager.close()
 
 
-def _context(manager: SandboxManager, root: Path) -> ToolExecutionContext:
+def _context(
+    manager: SandboxManager, root: Path, scope_id: str | None = "main"
+) -> ToolExecutionContext:
     return ToolExecutionContext(
         working_directory=str(root),
         sandbox_policy=manager.policy_for("default", workspace_root=root),
+        execution_scope_id=scope_id,
     )
+
+
+def _scope_context(
+    manager: SandboxManager, root: Path, scope_id: str | None
+) -> ToolExecutionContext:
+    return _context(manager, root, scope_id)
+
+
+async def _create_scope(
+    worker: FileWorkerClient,
+    context: ToolExecutionContext,
+    scope_id: str,
+    *,
+    parent_scope_id: str | None = None,
+    history_parent_scope_id: str | None = None,
+) -> None:
+    await worker.create_scope(
+        context,
+        scope_id=scope_id,
+        parent_scope_id=parent_scope_id,
+        history_parent_scope_id=history_parent_scope_id,
+    )
+
+
+async def _create_main_scope(
+    worker: FileWorkerClient, context: ToolExecutionContext
+) -> None:
+    scope_id = context.execution_scope_id
+    assert scope_id is not None
+    await _create_scope(worker, context, scope_id)
+
+
+async def _close_scope(
+    worker: FileWorkerClient,
+    context: ToolExecutionContext,
+    scope_id: str,
+) -> None:
+    await worker.close_scope(scope_id, context)
 
 
 @pytest.mark.asyncio
@@ -78,6 +122,7 @@ async def test_registry_routes_all_file_tools_through_one_long_lived_worker(
     registry = create_default_registry(file_worker=worker)
     context = _context(sandbox_manager, tmp_path)
     try:
+        await _create_main_scope(worker, context)
         write = await registry.get("WriteFile").execute_authorized(  # type: ignore[union-attr]
             WriteParams(file_path="notes.txt", content="alpha\nbeta\n"), context
         )
@@ -107,6 +152,438 @@ async def test_registry_routes_all_file_tools_through_one_long_lived_worker(
 
 
 @pytest.mark.asyncio
+async def test_file_worker_fresh_scope_does_not_inherit_read_state(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    target = tmp_path / "scoped.txt"
+    target.write_text("before", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    root_context = _context(sandbox_manager, tmp_path)
+    parent_context = _scope_context(sandbox_manager, tmp_path, "parent")
+    child_context = _scope_context(sandbox_manager, tmp_path, "fresh-child")
+    try:
+        await _create_scope(worker, root_context, "parent")
+        await _create_scope(worker, root_context, "fresh-child")
+        read = await worker.execute(
+            "ReadFile", {"file_path": "scoped.txt"}, parent_context
+        )
+        edit = await worker.execute(
+            "EditFile",
+            {
+                "file_path": "scoped.txt",
+                "old_string": "before",
+                "new_string": "child",
+            },
+            child_context,
+        )
+
+        assert not read.is_error
+        assert edit.is_error
+        assert target.read_text(encoding="utf-8") == "before"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_file_worker_fork_scope_clones_read_state_without_writeback(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    target = tmp_path / "forked.txt"
+    target.write_text("before", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    root_context = _context(sandbox_manager, tmp_path)
+    parent_context = _scope_context(sandbox_manager, tmp_path, "parent")
+    child_context = _scope_context(sandbox_manager, tmp_path, "fork-child")
+    try:
+        await _create_scope(worker, root_context, "parent")
+        read = await worker.execute(
+            "ReadFile", {"file_path": "forked.txt"}, parent_context
+        )
+        await _create_scope(
+            worker,
+            parent_context,
+            "fork-child",
+            parent_scope_id="parent",
+        )
+        child_edit = await worker.execute(
+            "EditFile",
+            {
+                "file_path": "forked.txt",
+                "old_string": "before",
+                "new_string": "child",
+            },
+            child_context,
+        )
+        parent_edit = await worker.execute(
+            "EditFile",
+            {
+                "file_path": "forked.txt",
+                "old_string": "child",
+                "new_string": "parent",
+            },
+            parent_context,
+        )
+
+        assert not read.is_error
+        assert not child_edit.is_error
+        assert parent_edit.is_error
+        assert target.read_text(encoding="utf-8") == "child"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_file_worker_recreates_scope_after_boundary_restart(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    target = tmp_path / "restart.txt"
+    target.write_text("before", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _scope_context(sandbox_manager, tmp_path, "restart-scope")
+    try:
+        await _create_scope(worker, context, "restart-scope")
+        first = await worker.execute(
+            "ReadFile", {"file_path": target.name}, context
+        )
+        first_pid = worker.pid
+
+        await worker.rebind(context)
+        assert not worker.is_running
+
+        second = await worker.execute(
+            "ReadFile", {"file_path": target.name}, context
+        )
+
+        assert not first.is_error
+        assert not second.is_error
+        assert "before" in second.output
+        assert worker.pid != first_pid
+        assert worker.start_count == 2
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_file_worker_recreates_fork_scope_parent_before_child_after_restart(
+    tmp_path: Path,
+    sandbox_manager: SandboxManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "fork-restart.txt"
+    target.write_text("before", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    root_context = _context(sandbox_manager, tmp_path)
+    parent_context = _scope_context(sandbox_manager, tmp_path, "restart-parent")
+    child_context = _scope_context(sandbox_manager, tmp_path, "restart-child")
+    try:
+        await _create_scope(worker, root_context, "restart-parent")
+        await _create_scope(
+            worker,
+            parent_context,
+            "restart-child",
+            parent_scope_id="restart-parent",
+        )
+        before = await worker.execute(
+            "ReadFile", {"file_path": target.name}, child_context
+        )
+
+        await worker.rebind(root_context)
+        recreated: list[tuple[str | None, str | None]] = []
+        original_create_scope = worker.create_scope
+
+        async def record_create_scope(
+            context: ToolExecutionContext,
+            *,
+            scope_id: str | None = None,
+            parent_scope_id: str | None = None,
+            task_id: str | None = None,
+        ) -> str:
+            recreated.append((scope_id, parent_scope_id))
+            return await original_create_scope(
+                context,
+                scope_id=scope_id,
+                parent_scope_id=parent_scope_id,
+                task_id=task_id,
+            )
+
+        monkeypatch.setattr(worker, "create_scope", record_create_scope)
+        after = await worker.execute(
+            "ReadFile", {"file_path": target.name}, child_context
+        )
+
+        assert not before.is_error
+        assert not after.is_error
+        assert recreated == [
+            ("restart-parent", None),
+            ("restart-child", "restart-parent"),
+        ]
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_derived_file_worker_is_independent_and_keeps_parent_boundary(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    parent_root = tmp_path / "parent"
+    child_root = tmp_path / "child"
+    parent_root.mkdir()
+    child_root.mkdir()
+    parent_target = parent_root / "parent.txt"
+    child_target = child_root / "child.txt"
+    parent_target.write_text("before", encoding="utf-8")
+    child_target.write_text("before", encoding="utf-8")
+
+    worker = FileWorkerClient(
+        sandbox_manager.backend, request_timeout=7.0, startup_timeout=2.0
+    )
+    worker.configure_history(
+        workspace_root=parent_root,
+        session_id="parent-session",
+        storage_root=sandbox_manager.session_tmp,
+    )
+    parent_context = _context(sandbox_manager, parent_root, "parent-scope")
+    try:
+        await _create_scope(worker, parent_context, "parent-scope")
+        parent_read = await worker.execute(
+            "ReadFile", {"file_path": "parent.txt"}, parent_context
+        )
+        assert not parent_read.is_error
+        parent_pid = worker.pid
+        parent_start_count = worker.start_count
+
+        child = worker.derive_for_worktree(child_root)
+        assert child is not worker
+        assert child.backend is worker.backend
+        assert child.request_timeout == worker.request_timeout
+        assert child.startup_timeout == worker.startup_timeout
+        assert child._history is not None
+        assert worker._history is not None
+        assert child._history.session_id != worker._history.session_id
+        assert child._history.workspace_root == str(child_root.resolve())
+
+        child_context = _context(sandbox_manager, child_root, "child-scope")
+        await _create_scope(child, child_context, "child-scope")
+        child_read = await child.execute(
+            "ReadFile", {"file_path": "child.txt"}, child_context
+        )
+        child_edit = await child.execute(
+            "EditFile",
+            {
+                "file_path": "child.txt",
+                "old_string": "before",
+                "new_string": "after",
+            },
+            child_context,
+        )
+        assert not child_read.is_error
+        assert not child_edit.is_error
+        assert child_target.read_text(encoding="utf-8") == "after"
+
+        child_history = RemoteFileHistory(child).for_scope("child-scope")
+        await child_history.make_snapshot(1, "child edit", child_context)
+        assert [snapshot.message_index for snapshot in await child_history.get_snapshots(child_context)] == [1]
+
+        # The child process must not rebind, restart, or clear the parent worker.
+        assert worker.pid == parent_pid
+        assert worker.start_count == parent_start_count
+        parent_edit = await worker.execute(
+            "EditFile",
+            {
+                "file_path": "parent.txt",
+                "old_string": "before",
+                "new_string": "parent-after",
+            },
+            parent_context,
+        )
+        assert not parent_edit.is_error
+        assert parent_target.read_text(encoding="utf-8") == "parent-after"
+
+        await child.close_scope("child-scope", child_context)
+        await child.close()
+        assert not child.is_running
+        assert worker.is_running
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_file_worker_closed_scope_rejects_stale_requests(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    (tmp_path / "closed.txt").write_text("content", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    root_context = _context(sandbox_manager, tmp_path)
+    scoped_context = _scope_context(sandbox_manager, tmp_path, "closing")
+    try:
+        await _create_scope(worker, root_context, "closing")
+        active = await worker.execute(
+            "ReadFile", {"file_path": "closed.txt"}, scoped_context
+        )
+        await _close_scope(worker, scoped_context, "closing")
+        stale = await worker.execute(
+            "ReadFile", {"file_path": "closed.txt"}, scoped_context
+        )
+
+        assert not active.is_error
+        assert stale.is_error
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_server_scope_close_waits_for_active_file_and_history_requests(
+    tmp_path: Path,
+) -> None:
+    session_tmp = tmp_path / "session-tmp"
+    session_tmp.mkdir()
+    target = tmp_path / "tracked.txt"
+    target.write_text("before", encoding="utf-8")
+    other = tmp_path / "other.txt"
+    other.write_text("other", encoding="utf-8")
+    server = FileWorkerServer(
+        {
+            "cwd": str(tmp_path),
+            "mode": "workspace-write",
+            "workspace_roots": [str(tmp_path)],
+            "writable_roots": [str(tmp_path)],
+            "protected_paths": [],
+            "protected_directories": [],
+            "additional_writable_paths": [],
+            "deny_read": [],
+            "session_tmp": str(session_tmp),
+            "history": {
+                "workspace_root": str(tmp_path),
+                "session_id": "scope-close-test",
+                "storage_root": str(session_tmp),
+            },
+        },
+        max_message_bytes=1024 * 1024,
+    )
+    await asyncio.to_thread(
+        server._dispatch_sync, "scope.create", {"scope_id": "blocked"}
+    )
+    await asyncio.to_thread(
+        server._dispatch_sync, "scope.create", {"scope_id": "other"}
+    )
+    blocked_scope = server._scopes["blocked"]
+    await asyncio.to_thread(
+        server._dispatch_sync,
+        "file.execute",
+        {
+            "scope_id": "blocked",
+            "tool": "ReadFile",
+            "arguments": {"file_path": "tracked.txt"},
+        },
+    )
+
+    started = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    original_edit = blocked_scope.tools["EditFile"].execute_authorized
+
+    async def blocked_edit(params, context):
+        started.set()
+        assert release.wait(timeout=5)
+        result = await original_edit(params, context)
+        completed.set()
+        return result
+
+    blocked_scope.tools["EditFile"].execute_authorized = blocked_edit
+    edit_task = asyncio.create_task(
+        asyncio.to_thread(
+            server._dispatch_sync,
+            "file.execute",
+            {
+                "scope_id": "blocked",
+                "tool": "EditFile",
+                "arguments": {
+                    "file_path": "tracked.txt",
+                    "old_string": "before",
+                    "new_string": "after",
+                },
+            },
+        )
+    )
+    await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=2)
+
+    close_task = asyncio.create_task(
+        asyncio.to_thread(
+            server._dispatch_sync,
+            "scope.close",
+            {"scope_id": "blocked", "status": "cancelled"},
+        )
+    )
+    for _ in range(100):
+        with server._scope_lock:
+            if blocked_scope.closing:
+                break
+        await asyncio.sleep(0.005)
+    else:
+        pytest.fail("scope.close did not enter closing state")
+
+    assert not close_task.done()
+    assert blocked_scope.history is not None
+    assert blocked_scope.history.status == "active"
+    with pytest.raises(ValueError, match="closing"):
+        await asyncio.to_thread(
+            server._dispatch_sync,
+            "file.execute",
+            {
+                "scope_id": "blocked",
+                "tool": "ReadFile",
+                "arguments": {"file_path": "tracked.txt"},
+            },
+        )
+
+    other_result = await asyncio.wait_for(
+        asyncio.to_thread(
+            server._dispatch_sync,
+            "file.execute",
+            {
+                "scope_id": "other",
+                "tool": "ReadFile",
+                "arguments": {"file_path": "other.txt"},
+            },
+        ),
+        timeout=1,
+    )
+    assert "other" in other_result["output"]
+
+    release.set()
+    edit_result = await asyncio.wait_for(edit_task, timeout=2)
+    await asyncio.wait_for(close_task, timeout=2)
+    assert not edit_result["is_error"]
+    assert completed.is_set()
+    assert target.read_text(encoding="utf-8") == "after"
+    assert blocked_scope.history.status == "cancelled"
+    assert "blocked" not in server._scopes
+    assert "blocked" in server._closed_scopes
+
+
+@pytest.mark.asyncio
+async def test_file_worker_rejects_missing_or_invalid_scope_ids(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    (tmp_path / "scope-id.txt").write_text("content", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    missing_context = _context(sandbox_manager, tmp_path)
+    invalid_context = _scope_context(sandbox_manager, tmp_path, "unknown-scope")
+    try:
+        missing = await worker.execute(
+            "ReadFile", {"file_path": "scope-id.txt"}, missing_context
+        )
+        invalid = await worker.execute(
+            "ReadFile", {"file_path": "scope-id.txt"}, invalid_context
+        )
+
+        assert missing.is_error
+        assert invalid.is_error
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
 async def test_worker_restarts_when_execution_boundary_changes(
     tmp_path: Path, sandbox_manager: SandboxManager
 ) -> None:
@@ -118,16 +595,20 @@ async def test_worker_restarts_when_execution_boundary_changes(
     (second / "same.txt").write_text("second", encoding="utf-8")
     worker = FileWorkerClient(sandbox_manager.backend)
     try:
+        first_context = _context(sandbox_manager, first)
+        await _create_main_scope(worker, first_context)
         one = await worker.execute(
             "ReadFile",
             ReadParams(file_path="same.txt").model_dump(),
-            _context(sandbox_manager, first),
+            first_context,
         )
         pid_one = worker.pid
+        second_context = _context(sandbox_manager, second)
+        await _create_main_scope(worker, second_context)
         two = await worker.execute(
             "ReadFile",
             ReadParams(file_path="same.txt").model_dump(),
-            _context(sandbox_manager, second),
+            second_context,
         )
 
         assert "first" in one.output
@@ -146,10 +627,12 @@ async def test_worker_validates_paths_even_if_called_without_permission_checker(
     outside.write_text("secret", encoding="utf-8")
     worker = FileWorkerClient(sandbox_manager.backend)
     try:
+        context = _context(sandbox_manager, tmp_path)
+        await _create_main_scope(worker, context)
         result = await worker.execute(
             "ReadFile",
             {"file_path": str(outside)},
-            _context(sandbox_manager, tmp_path),
+            context,
         )
         assert result.is_error
         assert "outside the worker boundary" in result.output
@@ -164,6 +647,7 @@ async def test_worker_rejects_unknown_methods_and_oversized_messages(
     worker = FileWorkerClient(sandbox_manager.backend, max_message_bytes=256)
     context = _context(sandbox_manager, tmp_path)
     try:
+        await _create_main_scope(worker, context)
         with pytest.raises(FileWorkerProtocolError, match="unsupported tool"):
             await worker.execute("NotAFileTool", {}, context)
         with pytest.raises(FileWorkerProtocolError, match="message exceeds"):
@@ -184,6 +668,7 @@ async def test_cancelled_request_does_not_leave_rpc_connection_stuck(
     worker = FileWorkerClient(sandbox_manager.backend)
     context = _context(sandbox_manager, tmp_path)
     try:
+        await _create_main_scope(worker, context)
         task = asyncio.create_task(worker.request("test.sleep", {"seconds": 30}, context))
         await asyncio.sleep(0.05)
         task.cancel()
@@ -212,6 +697,7 @@ async def test_file_history_runs_in_worker_and_survives_boundary_restart(
         storage_root=sandbox_manager.session_tmp,
     )
     try:
+        await _create_main_scope(worker, context)
         await worker.execute("ReadFile", {"file_path": "tracked.txt"}, context)
         await worker.execute(
             "WriteFile", {"file_path": "tracked.txt", "content": "after"}, context
@@ -226,6 +712,179 @@ async def test_file_history_runs_in_worker_and_survives_boundary_restart(
         assert snapshots[0].user_text == "changed file"
         assert changed == [str(target)]
         assert target.read_text(encoding="utf-8") == "before"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_history_uses_stable_workspace_storage_and_resumes_with_empty_state(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    target = tmp_path / "resume.txt"
+    target.write_text("before", encoding="utf-8")
+    storage_root = tmp_path / ".mewcode"
+    context = _context(sandbox_manager, tmp_path, "session-stable-remote")
+
+    first_worker = FileWorkerClient(sandbox_manager.backend)
+    first_history = RemoteFileHistory(first_worker)
+    first_history.configure(
+        workspace_root=tmp_path,
+        session_id="stable-remote",
+        storage_root=storage_root,
+    )
+    try:
+        await _create_scope(
+            first_worker, context, "session-stable-remote"
+        )
+        read = await first_worker.execute(
+            "ReadFile", {"file_path": target.name}, context
+        )
+        write = await first_worker.execute(
+            "WriteFile",
+            {"file_path": target.name, "content": "after"},
+            context,
+        )
+        await first_history.make_snapshot(1, "remote snapshot", context)
+        assert not read.is_error
+        assert not write.is_error
+    finally:
+        await first_worker.close()
+
+    assert (
+        storage_root / "file-history" / "stable-remote" / "state.json"
+    ).is_file()
+    assert not (
+        sandbox_manager.session_tmp / "file-history" / "stable-remote"
+    ).exists()
+
+    second_worker = FileWorkerClient(sandbox_manager.backend)
+    second_history = RemoteFileHistory(second_worker)
+    second_history.configure(
+        workspace_root=tmp_path,
+        session_id="stable-remote",
+        storage_root=storage_root,
+    )
+    try:
+        await _create_scope(
+            second_worker, context, "session-stable-remote"
+        )
+        snapshots = await second_history.get_snapshots(context)
+        unread_edit = await second_worker.execute(
+            "EditFile",
+            {
+                "file_path": target.name,
+                "old_string": "after",
+                "new_string": "unsafe",
+            },
+            context,
+        )
+        assert [snapshot.user_text for snapshot in snapshots] == [
+            "remote snapshot"
+        ]
+        assert unread_edit.is_error
+        assert target.read_text(encoding="utf-8") == "after"
+    finally:
+        await second_worker.close()
+
+
+def test_server_accepts_only_managed_history_storage_roots(tmp_path: Path) -> None:
+    session_tmp = tmp_path / "session-tmp"
+    session_tmp.mkdir()
+    stable_root = tmp_path / ".mewcode"
+    boundary = {
+        "cwd": str(tmp_path),
+        "mode": "workspace-write",
+        "workspace_roots": [str(tmp_path)],
+        "writable_roots": [str(tmp_path)],
+        "protected_paths": [],
+        "protected_directories": [],
+        "additional_writable_paths": [],
+        "deny_read": [],
+        "session_tmp": str(session_tmp),
+        "history": {
+            "workspace_root": str(tmp_path),
+            "session_id": "managed-root",
+            "storage_root": str(stable_root),
+        },
+    }
+
+    server = FileWorkerServer(boundary, max_message_bytes=1024 * 1024)
+    assert server.history is not None
+    assert server.history._session_dir.parent.parent == stable_root.resolve()
+
+    boundary["history"] = {
+        **boundary["history"],
+        "storage_root": str(tmp_path / "arbitrary-history-root"),
+    }
+    with pytest.raises(ValueError, match="history storage"):
+        FileWorkerServer(boundary, max_message_bytes=1024 * 1024)
+
+
+def test_server_rejects_symlinked_workspace_history_root(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    session_tmp = tmp_path / "session-tmp"
+    workspace.mkdir()
+    outside.mkdir()
+    session_tmp.mkdir()
+    linked_root = workspace / ".mewcode"
+    linked_root.symlink_to(outside, target_is_directory=True)
+    boundary = {
+        "cwd": str(workspace),
+        "mode": "workspace-write",
+        "workspace_roots": [str(workspace)],
+        "writable_roots": [str(workspace), str(session_tmp)],
+        "protected_paths": [],
+        "protected_directories": [],
+        "additional_writable_paths": [],
+        "deny_read": [],
+        "session_tmp": str(session_tmp),
+        "history": {
+            "workspace_root": str(workspace),
+            "session_id": "symlink-root",
+            "storage_root": str(linked_root.resolve()),
+        },
+    }
+
+    with pytest.raises(ValueError, match="history storage"):
+        FileWorkerServer(boundary, max_message_bytes=1024 * 1024)
+
+
+@pytest.mark.asyncio
+async def test_file_worker_scope_history_views_are_isolated(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    worker = FileWorkerClient(sandbox_manager.backend)
+    history = RemoteFileHistory(worker)
+    root_context = _context(sandbox_manager, tmp_path)
+    parent_context = _scope_context(sandbox_manager, tmp_path, "history-parent")
+    child_context = _scope_context(sandbox_manager, tmp_path, "history-child")
+    history.configure(
+        workspace_root=tmp_path,
+        session_id="history-scope-session",
+        storage_root=sandbox_manager.session_tmp,
+    )
+    try:
+        await _create_scope(worker, root_context, "history-parent")
+        await _create_scope(
+            worker,
+            parent_context,
+            "history-child",
+            parent_scope_id="history-parent",
+        )
+
+        await history.make_snapshot(1, "parent snapshot", parent_context)
+        await history.make_snapshot(2, "child snapshot", child_context)
+
+        parent_snapshots = await history.get_snapshots(parent_context)
+        child_snapshots = await history.get_snapshots(child_context)
+
+        assert [snapshot.user_text for snapshot in parent_snapshots] == [
+            "parent snapshot"
+        ]
+        assert [snapshot.user_text for snapshot in child_snapshots] == [
+            "child snapshot"
+        ]
     finally:
         await worker.close()
 
@@ -246,6 +905,7 @@ async def test_real_bubblewrap_worker_can_write_workspace_but_not_outside(
         worker = FileWorkerClient(manager.backend)
         context = _context(manager, tmp_path)
         try:
+            await _create_main_scope(worker, context)
             written = await worker.execute(
                 "WriteFile",
                 {"file_path": "inside.txt", "content": "sandboxed"},
@@ -280,8 +940,10 @@ async def test_worker_does_not_inherit_agent_secrets(
     (tmp_path / "file.txt").write_text("ok", encoding="utf-8")
     worker = FileWorkerClient(sandbox_manager.backend)
     try:
+        context = _context(sandbox_manager, tmp_path)
+        await _create_main_scope(worker, context)
         await worker.execute(
-            "ReadFile", {"file_path": "file.txt"}, _context(sandbox_manager, tmp_path)
+            "ReadFile", {"file_path": "file.txt"}, context
         )
         environ = Path(f"/proc/{worker.pid}/environ").read_bytes()
         assert b"MEWCODE_TEST_SECRET" not in environ
@@ -309,6 +971,7 @@ async def test_write_timeout_reports_unknown_outcome(
     worker = FileWorkerClient(sandbox_manager.backend, request_timeout=0.01)
     context = _context(sandbox_manager, tmp_path)
     try:
+        await _create_main_scope(worker, context)
         with pytest.raises(FileWorkerOutcomeUnknownError, match="may have completed"):
             await worker.execute(
                 "WriteFile",
@@ -333,20 +996,22 @@ async def test_boundary_switch_waits_for_in_flight_requests(
     (second / "value.txt").write_text("second", encoding="utf-8")
     worker = FileWorkerClient(sandbox_manager.backend)
     try:
+        first_context = _context(sandbox_manager, first)
+        await _create_main_scope(worker, first_context)
         in_flight = asyncio.create_task(
-            worker.request("test.sleep", {"seconds": 0.1}, _context(sandbox_manager, first))
+            worker.request("test.sleep", {"seconds": 0.1}, first_context)
         )
         await asyncio.sleep(0.02)
-        read = asyncio.create_task(
-            worker.execute(
-                "ReadFile",
-                {"file_path": "value.txt"},
-                _context(sandbox_manager, second),
-            )
+        second_context = _context(sandbox_manager, second)
+        create_second = asyncio.create_task(
+            _create_main_scope(worker, second_context)
         )
 
         await in_flight
-        result = await read
+        await create_second
+        result = await worker.execute(
+            "ReadFile", {"file_path": "value.txt"}, second_context
+        )
         assert not result.is_error
         assert "second" in result.output
         assert worker.start_count == 2
@@ -369,6 +1034,7 @@ async def test_history_configuration_follows_worktree_boundary(
     )
     try:
         context = _context(sandbox_manager, worktree)
+        await _create_main_scope(worker, context)
         await worker.execute("ReadFile", {"file_path": "tracked.txt"}, context)
         result = await worker.execute(
             "EditFile",
@@ -403,9 +1069,11 @@ async def test_full_access_file_worker_preserves_unrestricted_policy(
     context = ToolExecutionContext(
         working_directory=str(tmp_path),
         sandbox_policy=policy,
+        execution_scope_id="main",
     )
     (tmp_path / "value.txt").write_text("ok", encoding="utf-8")
     try:
+        await _create_main_scope(worker, context)
         result = await worker.execute("ReadFile", {"file_path": "value.txt"}, context)
         assert not result.is_error
         assert backend.policies[0].mode is SandboxMode.FULL_ACCESS
@@ -499,15 +1167,19 @@ async def test_real_bubblewrap_worker_allows_only_approved_hook_config(
 
         worker = FileWorkerClient(manager.backend)
         try:
+            execution_context = replace(
+                decision.execution_context, execution_scope_id="main"
+            )
+            await _create_main_scope(worker, execution_context)
             allowed = await worker.execute(
                 "WriteFile",
                 {"file_path": str(hook_config), "content": "version: 1\nhooks: []\n"},
-                decision.execution_context,
+                execution_context,
             )
             sibling = await worker.execute(
                 "WriteFile",
                 {"file_path": str(hooks / "sibling.yaml"), "content": "escape"},
-                decision.execution_context,
+                execution_context,
             )
             rules = await worker.execute(
                 "WriteFile",
@@ -515,7 +1187,7 @@ async def test_real_bubblewrap_worker_allows_only_approved_hook_config(
                     "file_path": str(tmp_path / ".mewcode" / "rules" / "x.rules"),
                     "content": "escape",
                 },
-                decision.execution_context,
+                execution_context,
             )
         finally:
             await worker.close()
@@ -597,10 +1269,14 @@ async def test_plan_mode_worker_can_write_only_the_authorized_plan_file(
 
         worker = FileWorkerClient(manager.backend)
         try:
+            execution_context = replace(
+                decision.execution_context, execution_scope_id="main"
+            )
+            await _create_main_scope(worker, execution_context)
             result = await worker.execute(
                 "WriteFile",
                 {"file_path": str(plan), "content": "# Plan\n"},
-                decision.execution_context,
+                execution_context,
             )
             assert not result.is_error
             assert plan.read_text(encoding="utf-8") == "# Plan\n"
@@ -611,7 +1287,7 @@ async def test_plan_mode_worker_can_write_only_the_authorized_plan_file(
                     "file_path": str(plan.with_name("other.md")),
                     "content": "escape",
                 },
-                decision.execution_context,
+                execution_context,
             )
             assert other.is_error
             assert not plan.with_name("other.md").exists()

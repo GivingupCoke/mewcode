@@ -825,7 +825,7 @@ class TestAgentToolParams:
         assert params.prompt == "do this"
         assert params.subagent_type == "general-purpose"
         assert params.context_mode == "fresh"
-        assert params.run_in_background is False
+        assert params.run_in_background is None
 
     def test_context_mode_schema_is_explicit(self):
         from mewcode.tools.agent_tool import AgentToolParams
@@ -848,6 +848,7 @@ class TestAgentToolParams:
             assert properties[field_name]["description"].strip()
         assert properties["subagent_type"]["default"] == "general-purpose"
         assert properties["context_mode"]["default"] == "fresh"
+        assert properties["run_in_background"]["default"] is None
         assert "fresh" in properties["context_mode"]["description"]
         assert "fork" in properties["context_mode"]["description"]
         assert schema["additionalProperties"] is False
@@ -890,8 +891,24 @@ class TestAgentToolParams:
         assert params.isolation == "worktree"
 
     @pytest.mark.asyncio
-    async def test_named_role_fork_uses_parent_context_and_background_task(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("context_mode", ["fresh", "fork"])
+    @pytest.mark.parametrize(
+        ("role_background", "run_in_background"),
+        [
+            (False, None),
+            (False, False),
+            (False, True),
+            (True, None),
+            (True, False),
+            (True, True),
+        ],
+    )
+    async def test_named_role_context_mode_respects_background_request(
+        self,
+        tmp_path: Path,
+        context_mode: str,
+        role_background: bool,
+        run_in_background: bool | None,
     ):
         from mewcode.context import create_replacement_state
         from mewcode.permissions import PermissionMode
@@ -905,6 +922,7 @@ class TestAgentToolParams:
             system_prompt="ROLE_INSTRUCTIONS_UNIQUE",
             tools=["ReadFile"],
             disallowed_tools=["Bash"],
+            background=role_background,
         )
         loader = MagicMock()
         loader.get.return_value = definition
@@ -940,12 +958,18 @@ class TestAgentToolParams:
             def __init__(self, **kwargs):
                 captured["agent"] = self
                 captured["registry"] = kwargs["registry"]
+                captured["instructions_content"] = kwargs["instructions_content"]
                 self.replacement_state = create_replacement_state()
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
                 self.total_input_tokens = 0
                 self.total_output_tokens = 0
+
+            async def run_to_completion(self, prompt: str, conversation=None) -> str:
+                captured["prompt"] = prompt
+                captured["conversation"] = conversation
+                return "done"
 
         tool = AgentTool(
             agent_loader=loader,
@@ -962,29 +986,57 @@ class TestAgentToolParams:
                     prompt="inspect the earlier result",
                     description="inspect",
                     subagent_type="Explore",
-                    context_mode="fork",
+                    context_mode=context_mode,
+                    **(
+                        {}
+                        if run_in_background is None
+                        else {"run_in_background": run_in_background}
+                    ),
                 )
             )
 
         assert result.is_error is False
-        assert "Context: fork" in result.output
-        task_manager.launch.assert_called_once()
-        launch_kwargs = task_manager.launch.call_args.kwargs
-        assert launch_kwargs["task"] == ""
-        fork_conversation = launch_kwargs["fork_conversation"]
-        assert fork_conversation is not None
-        assert "earlier context" in fork_conversation.history[0].content
-        assert "inspect the earlier result" in fork_conversation.history[-1].content
-        fork_text = chr(10).join(
-            message.content for message in fork_conversation.history
+        assert f"Context: {context_mode}" in result.output
+        should_background = (
+            definition.background
+            if run_in_background is None
+            else run_in_background
         )
-        assert "ROLE_INSTRUCTIONS_UNIQUE" in fork_text
+        if should_background:
+            task_manager.launch.assert_called_once()
+            launch_kwargs = task_manager.launch.call_args.kwargs
+            assert launch_kwargs["task"] == (
+                "" if context_mode == "fork" else "inspect the earlier result"
+            )
+            fork_conversation = launch_kwargs["fork_conversation"]
+        else:
+            task_manager.launch.assert_not_called()
+            assert result.output.endswith("done")
+            fork_conversation = (
+                captured["conversation"] if context_mode == "fork" else None
+            )
+        assert captured["instructions_content"] == "ROLE_INSTRUCTIONS_UNIQUE"
+        if context_mode == "fork":
+            assert fork_conversation is not None
+            assert "earlier context" in fork_conversation.history[0].content
+            assert "inspect the earlier result" in fork_conversation.history[-1].content
+            fork_text = chr(10).join(
+                message.content for message in fork_conversation.history
+            )
+            assert "ROLE_INSTRUCTIONS_UNIQUE" in fork_text
+        else:
+            assert fork_conversation is None
+            assert captured.get("conversation") is None
         assert [tool.name for tool in captured["registry"].list_tools()] == ["ReadFile"]
         assert captured["agent"].replacement_state is not parent.replacement_state
-        assert captured["agent"].replacement_state.seen_ids == {"parent-tool"}
-        assert captured["agent"].replacement_state.replacements == {
-            "parent-tool": "parent-value"
-        }
+        if context_mode == "fork":
+            assert captured["agent"].replacement_state.seen_ids == {"parent-tool"}
+            assert captured["agent"].replacement_state.replacements == {
+                "parent-tool": "parent-value"
+            }
+        else:
+            assert captured["agent"].replacement_state.seen_ids == set()
+            assert captured["agent"].replacement_state.replacements == {}
         captured["agent"].replacement_state.seen_ids.add("child-tool")
         captured["agent"].replacement_state.replacements["parent-tool"] = "child-value"
         assert "child-tool" not in parent.replacement_state.seen_ids
@@ -1365,3 +1417,1260 @@ class TestAgentExtensions:
         agent = Agent(client=client, registry=registry, protocol="anthropic")
         agent.set_agent_catalog("## Agents\n- Explore")
         assert agent._agent_catalog == "## Agents\n- Explore"
+
+
+def test_file_state_cache_clone_is_independent(tmp_path: Path):
+    from mewcode.tools.file_state_cache import FileStateCache
+
+    path = tmp_path / "tracked.txt"
+    path.write_text("original", encoding="utf-8")
+    mtime_ns = path.stat().st_mtime_ns
+
+    parent = FileStateCache()
+    parent.record(str(path), "original", mtime_ns)
+
+    clone = parent.clone()
+    clone.record(str(path), "changed", mtime_ns + 1)
+
+    assert parent._cache[str(path)] == ("original", mtime_ns)
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_runtime_isolation_fresh_file_tools(tmp_path: Path):
+    from mewcode.context import create_replacement_state
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+    from mewcode.tools.edit_file import EditFile
+    from mewcode.tools.file_state_cache import FileStateCache
+    from mewcode.tools.read_file import ReadFile
+    from mewcode.tools.write_file import WriteFile
+
+    parent_state = FileStateCache()
+    tracked = tmp_path / "parent.txt"
+    parent_state.record(str(tracked), "parent", 1)
+
+    parent_read = ReadFile(file_state_cache=parent_state)
+    parent_write = WriteFile(file_state_cache=parent_state)
+    parent_edit = EditFile(file_state_cache=parent_state)
+    parent_registry = ToolRegistry()
+    for file_tool in (parent_read, parent_write, parent_edit):
+        parent_registry.register(file_tool)
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["ReadFile", "WriteFile", "EditFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+
+    parent = MagicMock()
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker = MagicMock()
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent.registry = parent_registry
+    parent._full_registry = None
+    parent.protocol = "anthropic"
+    parent.work_dir = str(tmp_path)
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = None
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+    parent.client = MagicMock()
+    parent.replacement_state = create_replacement_state()
+
+    task_manager = MagicMock()
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child")
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock())
+    captured: dict[str, object] = {}
+
+    async def capture_run(child_agent, prompt: str, conversation=None) -> str:
+        captured["agent"] = child_agent
+        return "done"
+
+    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="inspect independently",
+                description="inspect",
+                subagent_type="Explore",
+                context_mode="fresh",
+            )
+        )
+
+    assert result.is_error is False
+    child = captured["agent"]
+    child_read = child.registry.get("ReadFile")
+    child_write = child.registry.get("WriteFile")
+    child_edit = child.registry.get("EditFile")
+    assert isinstance(child_read, ReadFile)
+    assert isinstance(child_write, WriteFile)
+    assert isinstance(child_edit, EditFile)
+    assert child_read is not parent_read
+    assert child_write is not parent_write
+    assert child_edit is not parent_edit
+    child_state = child_read._state_cache
+    assert child_state is child_write._state_cache
+    assert child_state is child_edit._state_cache
+    assert child_state is not parent_state
+    assert child_state._cache == {}
+
+    child_state.record(str(tmp_path / "child.txt"), "child", 2)
+    assert str(tmp_path / "child.txt") not in parent_state._cache
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_runtime_isolation_fork_file_tools(tmp_path: Path):
+    from mewcode.context import create_replacement_state
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+    from mewcode.tools.edit_file import EditFile
+    from mewcode.tools.file_state_cache import FileStateCache
+    from mewcode.tools.read_file import ReadFile
+    from mewcode.tools.write_file import WriteFile
+
+    parent_state = FileStateCache()
+    tracked = tmp_path / "parent.txt"
+    parent_state.record(str(tracked), "parent", 1)
+
+    parent_read = ReadFile(file_state_cache=parent_state)
+    parent_write = WriteFile(file_state_cache=parent_state)
+    parent_edit = EditFile(file_state_cache=parent_state)
+    parent_registry = ToolRegistry()
+    for file_tool in (parent_read, parent_write, parent_edit):
+        parent_registry.register(file_tool)
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["ReadFile", "WriteFile", "EditFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+
+    parent = MagicMock()
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker = MagicMock()
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent.registry = parent_registry
+    parent._full_registry = None
+    parent.protocol = "anthropic"
+    parent.work_dir = str(tmp_path)
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = None
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+    parent.client = MagicMock()
+    parent.replacement_state = create_replacement_state()
+    parent._current_conversation = ConversationManager()
+    parent._current_conversation.add_user_message("parent context")
+
+    task_manager = MagicMock()
+    task_manager.launch.return_value = "task-1"
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child")
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+        enable_fork=True,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock())
+
+    result = await tool.execute(
+        AgentToolParams(
+            prompt="continue from the parent snapshot",
+            description="continue",
+            subagent_type="Explore",
+            context_mode="fork",
+            run_in_background=True,
+        )
+    )
+
+    assert result.is_error is False
+    child = task_manager.launch.call_args.kwargs["agent"]
+    child_read = child.registry.get("ReadFile")
+    child_write = child.registry.get("WriteFile")
+    child_edit = child.registry.get("EditFile")
+    assert isinstance(child_read, ReadFile)
+    assert isinstance(child_write, WriteFile)
+    assert isinstance(child_edit, EditFile)
+    assert child_read is not parent_read
+    assert child_write is not parent_write
+    assert child_edit is not parent_edit
+    child_state = child_read._state_cache
+    assert child_state is child_write._state_cache
+    assert child_state is child_edit._state_cache
+    assert child_state is not parent_state
+    assert child_state._cache == {str(tracked): ("parent", 1)}
+
+    child_state.record(str(tracked), "child", 2)
+    assert parent_state._cache[str(tracked)] == ("parent", 1)
+    parent_state.record(str(tracked), "parent-updated", 3)
+    assert child_state._cache[str(tracked)] == ("child", 2)
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_runtime_isolation_child_hook_engine(tmp_path: Path):
+    from mewcode.context import create_replacement_state
+    from mewcode.hooks.engine import HookEngine, HookNotification
+    from mewcode.permissions import PermissionMode
+    from mewcode.sandbox.policy import SandboxPolicy
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+    parent_working_directory = str(tmp_path / "parent-hook-working")
+    parent_policy = SandboxPolicy(
+        workspace_roots=(tmp_path,),
+        session_tmp=tmp_path / "parent-session-tmp",
+    )
+    parent_hook = HookEngine(
+        working_directory=parent_working_directory,
+        sandbox_policy=parent_policy,
+    )
+    parent_mode = PermissionMode.ACCEPT_EDITS
+    parent_hook.set_permission_mode(parent_mode)
+    parent_hook._prompt_messages.append("parent prompt")
+    parent_notification = HookNotification(
+        hook_id="parent-hook",
+        event="post_receive",
+        output="parent notification",
+        success=True,
+    )
+    parent_hook._notifications.append(parent_notification)
+    parent_prompts = list(parent_hook._prompt_messages)
+    parent_notifications = list(parent_hook._notifications)
+
+    child_policy = SandboxPolicy(
+        workspace_roots=(tmp_path,),
+        session_tmp=tmp_path / "child-session-tmp",
+    )
+    sandbox_manager = MagicMock()
+    sandbox_manager.policy_for.return_value = child_policy
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+
+    parent = MagicMock()
+    parent.permission_mode = parent_mode
+    parent.permission_checker = MagicMock()
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = sandbox_manager
+    parent.registry = ToolRegistry()
+    parent._full_registry = None
+    parent.protocol = "anthropic"
+    parent.work_dir = str(tmp_path)
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = parent_hook
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+    parent.client = MagicMock()
+    parent.replacement_state = create_replacement_state()
+
+    task_manager = MagicMock()
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child")
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock())
+    captured: dict[str, object] = {}
+
+    async def capture_run(child_agent, prompt: str, conversation=None) -> str:
+        captured["agent"] = child_agent
+        return "done"
+
+    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="inspect independently",
+                description="inspect",
+                subagent_type="Explore",
+                context_mode="fresh",
+            )
+        )
+
+    assert result.is_error is False
+    child = captured["agent"]
+    assert child.hook_engine is not parent_hook
+    assert parent_hook.permission_mode is parent_mode
+    assert parent_hook.working_directory == parent_working_directory
+    assert parent_hook.sandbox_policy is parent_policy
+    assert parent_hook._prompt_messages == parent_prompts
+    assert parent_hook._notifications == parent_notifications
+
+
+class _ScopeRecordingFileWorker:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str | None, str | None]] = []
+
+    async def create_scope(
+        self,
+        context=None,
+        *,
+        scope_id: str | None = None,
+        parent_scope_id: str | None = None,
+    ) -> str:
+        self.events.append(("create_scope", scope_id, parent_scope_id))
+        return scope_id or "generated-scope"
+
+    async def close_scope(self, scope_id: str, context=None) -> None:
+        self.events.append(("close_scope", scope_id, None))
+
+    async def execute(self, tool_name, arguments, context) -> ToolResult:
+        return ToolResult(output=f"{tool_name} executed")
+
+
+def _make_scope_agent_tool(
+    tmp_path: Path, worker: _ScopeRecordingFileWorker, *, enable_fork: bool
+):
+    from mewcode.context import create_replacement_state
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.tools.agent_tool import AgentTool
+    from mewcode.tools.read_file import ReadFile
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["ReadFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+
+    parent_registry = ToolRegistry()
+    parent_registry.register(ReadFile(file_worker=worker))
+
+    parent = MagicMock()
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker = MagicMock()
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent.registry = parent_registry
+    parent._full_registry = None
+    parent.protocol = "anthropic"
+    parent.work_dir = str(tmp_path)
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = None
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.execution_scope_id = "parent-scope"
+    parent.trace_id = "trace"
+    parent.client = MagicMock()
+    parent.file_worker = worker
+    parent.replacement_state = create_replacement_state()
+    parent._current_conversation = ConversationManager()
+    parent._current_conversation.add_user_message("parent context")
+
+    task_manager = MagicMock()
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child")
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+        enable_fork=enable_fork,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock())
+    return tool, parent, task_manager
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_creates_fresh_scope_before_child_run(tmp_path: Path):
+    from mewcode.tools.agent_tool import AgentToolParams
+    from mewcode.tools.base import ToolExecutionContext
+
+    worker = _ScopeRecordingFileWorker()
+    tool, _parent, _task_manager = _make_scope_agent_tool(
+        tmp_path, worker, enable_fork=True
+    )
+    captured: dict[str, object] = {}
+
+    async def capture_run(child, prompt: str, conversation=None) -> str:
+        captured["child"] = child
+        worker.events.append(("run", child.execution_scope_id, None))
+        return "done"
+
+    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+        result = await tool.execute_authorized(
+            AgentToolParams(
+                prompt="inspect independently",
+                description="inspect",
+                subagent_type="Explore",
+            ),
+            ToolExecutionContext(working_directory=str(tmp_path)),
+        )
+
+    assert result.is_error is False
+    child = captured["child"]
+    assert worker.events[:2] == [
+        ("create_scope", child.execution_scope_id, None),
+        ("run", child.execution_scope_id, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_creates_parent_then_fork_scope_before_launch(
+    tmp_path: Path,
+):
+    from mewcode.tools.agent_tool import AgentToolParams
+    from mewcode.tools.base import ToolExecutionContext
+
+    worker = _ScopeRecordingFileWorker()
+    tool, parent, task_manager = _make_scope_agent_tool(
+        tmp_path, worker, enable_fork=True
+    )
+
+    def record_launch(**kwargs):
+        child = kwargs["agent"]
+        worker.events.append(("launch", child.execution_scope_id, None))
+        return "task-1"
+
+    task_manager.launch.side_effect = record_launch
+    result = await tool.execute_authorized(
+        AgentToolParams(
+            prompt="continue from parent",
+            description="continue",
+            subagent_type="Explore",
+            context_mode="fork",
+            run_in_background=True,
+        ),
+        ToolExecutionContext(working_directory=str(tmp_path)),
+    )
+
+    assert result.is_error is False
+    child = task_manager.launch.call_args.kwargs["agent"]
+    assert worker.events[:3] == [
+        ("create_scope", parent.execution_scope_id, None),
+        ("create_scope", child.execution_scope_id, parent.execution_scope_id),
+        ("launch", child.execution_scope_id, None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_agent_tool_closes_foreground_scope_on_success_or_error(
+    tmp_path: Path, raises: bool
+):
+    from mewcode.tools.agent_tool import AgentToolParams
+    from mewcode.tools.base import ToolExecutionContext
+
+    worker = _ScopeRecordingFileWorker()
+    tool, _parent, _task_manager = _make_scope_agent_tool(
+        tmp_path, worker, enable_fork=False
+    )
+    captured: dict[str, object] = {}
+
+    async def run_child(child, prompt: str, conversation=None) -> str:
+        captured["child"] = child
+        worker.events.append(("run", child.execution_scope_id, None))
+        if raises:
+            raise RuntimeError("child failed")
+        return "done"
+
+    with patch("mewcode.agent.Agent.run_to_completion", new=run_child):
+        result = await tool.execute_authorized(
+            AgentToolParams(
+                prompt="inspect",
+                description="inspect",
+                subagent_type="Explore",
+            ),
+            ToolExecutionContext(working_directory=str(tmp_path)),
+        )
+
+    child = captured["child"]
+    assert result.is_error is raises
+    assert worker.events == [
+        ("create_scope", child.execution_scope_id, None),
+        ("run", child.execution_scope_id, None),
+        ("close_scope", child.execution_scope_id, None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+async def test_task_manager_closes_agent_scope_in_all_outcomes(
+    outcome: str,
+):
+    from mewcode.agents.task_manager import TaskManager
+    from mewcode.tools.base import ToolExecutionContext
+
+    worker = _ScopeRecordingFileWorker()
+
+    class ScopedAgent:
+        agent_id = "background-agent"
+        execution_scope_id = "background-scope"
+        team_name = ""
+        _team_manager = None
+        total_input_tokens = 0
+        total_output_tokens = 0
+
+        async def run_to_completion(self, *args, **kwargs) -> str:
+            worker.events.append(("run", self.execution_scope_id, None))
+            if outcome == "error":
+                raise RuntimeError("background failed")
+            if outcome == "cancel":
+                await asyncio.Event().wait()
+            return "done"
+
+        async def close_execution_scope(self) -> None:
+            await worker.close_scope(
+                self.execution_scope_id,
+                ToolExecutionContext(),
+            )
+
+    manager = TaskManager()
+    task_id = manager.launch(ScopedAgent(), "background task")
+    async_task = manager._async_tasks[task_id]
+
+    if outcome == "cancel":
+        await asyncio.sleep(0)
+        assert manager.cancel(task_id) is True
+        with pytest.raises(asyncio.CancelledError):
+            await async_task
+    else:
+        await async_task
+
+    background = manager.get(task_id)
+    assert background is not None
+    expected_status = {
+        "success": "completed",
+        "error": "failed",
+        "cancel": "cancelled",
+    }[outcome]
+    assert background.status == expected_status
+    assert worker.events == [
+        ("run", "background-scope", None),
+        ("close_scope", "background-scope", None),
+    ]
+
+
+def test_agent_tool_params_schema_excludes_execution_scope_id():
+    from mewcode.tools.agent_tool import AgentToolParams
+
+    properties = AgentToolParams.model_json_schema()["properties"]
+    assert "execution_scope_id" not in properties
+
+
+@pytest.mark.asyncio
+async def test_agent_file_tools_receive_agent_execution_scope(tmp_path: Path):
+    """Both Agent tool execution paths must bind the agent's stable scope."""
+
+    from mewcode.agent import Agent
+    from mewcode.permissions import Decision, PermissionMode
+    from mewcode.tools.base import ToolCallComplete, ToolExecutionContext
+    from mewcode.tools.read_file import ReadFile
+
+    class FakeFileWorker:
+        def __init__(self) -> None:
+            self.contexts: list[ToolExecutionContext] = []
+
+        async def execute(
+            self,
+            tool_name: str,
+            arguments: dict[str, object],
+            context: ToolExecutionContext,
+        ) -> ToolResult:
+            self.contexts.append(context)
+            return ToolResult(output=f"{tool_name} executed")
+
+    worker = FakeFileWorker()
+    registry = ToolRegistry()
+    registry.register(ReadFile(file_worker=worker))
+
+    checker = MagicMock()
+    checker.mode = PermissionMode.DEFAULT
+    checker.sandbox_manager = None
+    checker.check.return_value = Decision(
+        effect="allow",
+        reason="test",
+        execution_context=ToolExecutionContext(
+            working_directory=str(tmp_path),
+        ),
+    )
+    agent = Agent(
+        client=MagicMock(),
+        registry=registry,
+        protocol="anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    call = ToolCallComplete(
+        tool_id="read-1",
+        tool_name="ReadFile",
+        arguments={"file_path": "tracked.txt"},
+    )
+
+    prepared = [item async for item in agent._prepare_tool_call(call)]
+    execution = await agent._execute_authorized_tool(prepared[-1])
+    direct = await agent._execute_tool_noninteractive(call)
+
+    assert execution.result.is_error is False
+    assert direct.is_error is False
+    assert len(worker.contexts) == 2
+    assert all(
+        context.execution_scope_id == agent.execution_scope_id
+        for context in worker.contexts
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context_mode", ["fresh", "fork"])
+async def test_agent_tool_child_history_view_is_scoped_and_isolated(
+    tmp_path: Path, context_mode: str
+):
+    from mewcode.agent import Agent
+    from mewcode.filehistory import FileHistory, ScopedFileHistory
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+    from mewcode.tools.edit_file import EditFile
+    from mewcode.tools.write_file import WriteFile
+
+    root_history = FileHistory(
+        str(tmp_path),
+        "agent-history-session",
+        storage_root=str(tmp_path / "history-storage"),
+    )
+    parent_history = root_history.for_scope("parent-agent")
+    parent_history.make_snapshot(10, "parent message")
+
+    parent_registry = ToolRegistry()
+    parent_registry.register(WriteFile(file_history=parent_history))
+    parent_registry.register(EditFile(file_history=parent_history))
+    parent = Agent(
+        client=MagicMock(),
+        registry=parent_registry,
+        protocol="anthropic",
+        work_dir=str(tmp_path),
+    )
+    parent.file_history = parent_history
+    parent._current_conversation = ConversationManager()
+    parent._current_conversation.add_user_message("parent context")
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["WriteFile", "EditFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+    task_manager = MagicMock()
+    task_manager.launch.return_value = "task-1"
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child-agent")
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+        enable_fork=True,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock())
+    captured: dict[str, object] = {}
+
+    async def capture_run(child, prompt: str, conversation=None) -> str:
+        captured["child"] = child
+        assert isinstance(child.file_history, ScopedFileHistory)
+        child.file_history.make_snapshot(99, "child message")
+        return "done"
+
+    params = AgentToolParams(
+        prompt="work in an isolated history",
+        description="history isolation",
+        subagent_type="Explore",
+        context_mode=context_mode,
+        **({"run_in_background": True} if context_mode == "fork" else {}),
+    )
+    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+        result = await tool.execute(params)
+
+    assert result.is_error is False
+    if context_mode == "fork":
+        child = task_manager.launch.call_args.kwargs["agent"]
+        assert isinstance(child.file_history, ScopedFileHistory)
+        child.file_history.make_snapshot(99, "child message")
+    else:
+        child = captured["child"]
+
+    assert isinstance(parent.file_history, ScopedFileHistory)
+    assert isinstance(child.file_history, ScopedFileHistory)
+    assert child.file_history is not parent.file_history
+    assert child.registry.get("WriteFile").file_history is child.file_history
+    assert child.registry.get("EditFile").file_history is child.file_history
+    expected_parent_messages = [10, 99] if context_mode == "fresh" else [10]
+    assert [
+        snapshot.message_index for snapshot in parent.file_history.get_snapshots()
+    ] == expected_parent_messages
+    assert [snapshot.message_index for snapshot in child.file_history.get_snapshots()] == [99]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [("success", "completed"), ("error", "failed"), ("cancel", "cancelled")],
+)
+async def test_agent_tool_foreground_close_passes_terminal_status(
+    tmp_path: Path, outcome: str, expected_status: str
+):
+    from mewcode.tools.agent_tool import AgentToolParams
+    from mewcode.tools.base import ToolExecutionContext
+
+    worker = _ScopeRecordingFileWorker()
+    tool, _parent, _task_manager = _make_scope_agent_tool(
+        tmp_path, worker, enable_fork=False
+    )
+    captured: dict[str, object] = {}
+
+    async def run_child(child, prompt: str, conversation=None) -> str:
+        captured["child"] = child
+        child.close_execution_scope = AsyncMock()
+        if outcome == "error":
+            raise RuntimeError("child failed")
+        if outcome == "cancel":
+            raise asyncio.CancelledError()
+        return "done"
+
+    params = AgentToolParams(
+        prompt="inspect",
+        description="inspect",
+        subagent_type="Explore",
+    )
+    context = ToolExecutionContext(working_directory=str(tmp_path))
+    with patch("mewcode.agent.Agent.run_to_completion", new=run_child):
+        if outcome == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await tool.execute_authorized(params, context)
+        else:
+            result = await tool.execute_authorized(params, context)
+            assert result.is_error is (outcome == "error")
+
+    child = captured["child"]
+    close_call = child.close_execution_scope.await_args
+    assert close_call is not None
+    passed_status = close_call.kwargs.get("status")
+    if passed_status is None and close_call.args:
+        passed_status = close_call.args[0]
+    assert passed_status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [("success", "completed"), ("error", "failed"), ("cancel", "cancelled")],
+)
+async def test_task_manager_close_passes_terminal_status(
+    outcome: str, expected_status: str
+):
+    class StatusAgent:
+        agent_id = "background-agent"
+        team_name = ""
+        _team_manager = None
+        total_input_tokens = 0
+        total_output_tokens = 0
+
+        def __init__(self) -> None:
+            self.closed_statuses: list[str | None] = []
+
+        async def run_to_completion(self, *args, **kwargs) -> str:
+            if outcome == "error":
+                raise RuntimeError("background failed")
+            if outcome == "cancel":
+                await asyncio.Event().wait()
+            return "done"
+
+        async def close_execution_scope(self, status: str | None = None) -> None:
+            self.closed_statuses.append(status)
+
+    manager = TaskManager()
+    agent = StatusAgent()
+    task_id = manager.launch(agent, "background task")
+    async_task = manager._async_tasks[task_id]
+
+    if outcome == "cancel":
+        await asyncio.sleep(0)
+        assert manager.cancel(task_id) is True
+        with pytest.raises(asyncio.CancelledError):
+            await async_task
+    else:
+        await async_task
+
+    assert agent.closed_statuses == [expected_status]
+
+
+class _RemoteSnapshotWorker:
+    def __init__(self, *, fail_create: bool = False) -> None:
+        self.fail_create = fail_create
+        self.events: list[tuple[str, str | None, str | None]] = []
+        self.close_statuses: dict[str, str] = {}
+
+    async def create_scope(
+        self,
+        context=None,
+        *,
+        scope_id: str | None = None,
+        parent_scope_id: str | None = None,
+        task_id: str | None = None,
+    ) -> str:
+        del context, task_id
+        self.events.append(("scope.create", scope_id, parent_scope_id))
+        if self.fail_create:
+            raise RuntimeError("scope create failed")
+        return scope_id or "generated-scope"
+
+    async def close_scope(
+        self, scope_id: str, context=None, *, status: str = "completed"
+    ) -> None:
+        del context
+        self.close_statuses[scope_id] = status
+        self.events.append(("scope.close", scope_id, None))
+
+    async def request(self, method, params, context):
+        self.events.append(
+            (method, params.get("scope_id"), context.execution_scope_id)
+        )
+        if method == "history.get_snapshots":
+            return []
+        return None
+
+
+class _FinalTextClient:
+    async def stream(self, conversation, *, system="", tools=None):
+        del conversation, system, tools
+        from mewcode.tools.base import StreamEnd, TextDelta
+
+        yield TextDelta("done")
+        yield StreamEnd("end_turn", input_tokens=1, output_tokens=1)
+
+
+def _make_remote_snapshot_agent(tmp_path: Path, *, fail_create: bool = False):
+    from mewcode.agent import Agent
+    from mewcode.file_worker.history import RemoteFileHistory
+    from mewcode.permissions import (
+        DangerousCommandDetector,
+        PathSandbox,
+        PermissionChecker,
+        PermissionMode,
+        RuleEngine,
+    )
+    from mewcode.tools.read_file import ReadFile
+
+    worker = _RemoteSnapshotWorker(fail_create=fail_create)
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(),
+        mode=PermissionMode.DEFAULT,
+    )
+    registry = ToolRegistry()
+    registry.register(ReadFile(file_worker=worker))
+    agent = Agent(
+        client=_FinalTextClient(),
+        registry=registry,
+        protocol="anthropic",
+        work_dir=str(tmp_path),
+        permission_checker=checker,
+    )
+    root_history = RemoteFileHistory(worker, checker._execution_context)
+    agent.file_history = root_history.for_scope(agent.execution_scope_id)
+    return agent, worker
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_foreground_fork_reuses_scope_metadata_and_closes_child(
+    tmp_path: Path,
+):
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+    from mewcode.tools.base import ToolExecutionContext
+
+    parent, worker = _make_remote_snapshot_agent(tmp_path)
+    parent._current_conversation = ConversationManager()
+    parent._current_conversation.add_user_message("parent context")
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["ReadFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+    task_manager = MagicMock()
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child-agent")
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+        enable_fork=True,
+    )
+
+    result = await tool.execute_authorized(
+        AgentToolParams(
+            prompt="continue from parent",
+            description="continue",
+            subagent_type="Explore",
+            context_mode="fork",
+            run_in_background=False,
+        ),
+        ToolExecutionContext(working_directory=str(tmp_path)),
+    )
+
+    assert result.is_error is False
+    task_manager.launch.assert_not_called()
+    assert [event[0] for event in worker.events] == [
+        "scope.create",
+        "scope.create",
+        "history.make_snapshot",
+        "scope.close",
+    ]
+    parent_scope_id = parent.execution_scope_id
+    child_scope_id = worker.events[1][1]
+    assert worker.events[0][1:] == (parent_scope_id, None)
+    assert worker.events[1][1:] == (child_scope_id, parent_scope_id)
+    assert child_scope_id is not None
+    assert worker.close_statuses == {child_scope_id: "completed"}
+
+
+@pytest.mark.asyncio
+async def test_agent_run_ensures_remote_scope_before_final_snapshot(tmp_path: Path):
+    agent, worker = _make_remote_snapshot_agent(tmp_path)
+    conversation = ConversationManager()
+    conversation.add_user_message("answer without file tools")
+
+    [event async for event in agent.run(conversation)]
+
+    assert [event[0] for event in worker.events] == [
+        "scope.create",
+        "history.make_snapshot",
+    ]
+    assert worker.events[0][1] == agent.execution_scope_id
+    assert worker.events[1][1:] == (
+        agent.execution_scope_id,
+        agent.execution_scope_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_run_to_completion_ensures_remote_scope_before_final_snapshot(
+    tmp_path: Path,
+):
+    agent, worker = _make_remote_snapshot_agent(tmp_path)
+
+    result = await agent.run_to_completion("answer without file tools")
+
+    assert result == "done"
+    assert [event[0] for event in worker.events] == [
+        "scope.create",
+        "history.make_snapshot",
+    ]
+    assert worker.events[0][1] == agent.execution_scope_id
+    assert worker.events[1][1:] == (
+        agent.execution_scope_id,
+        agent.execution_scope_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_remote_snapshot_scope_creation_failure_is_visible_and_skips_snapshot(
+    tmp_path: Path,
+):
+    agent, worker = _make_remote_snapshot_agent(tmp_path, fail_create=True)
+
+    with pytest.raises(RuntimeError, match="scope create failed"):
+        await agent.run_to_completion("answer without file tools")
+
+    assert [event[0] for event in worker.events] == ["scope.create"]
+
+
+@pytest.mark.asyncio
+async def test_worktree_child_rebinds_file_tools_and_history_without_parent_state(
+    tmp_path: Path,
+):
+    """A worktree child must own empty file state and a worktree-root history."""
+
+    from mewcode.agent import Agent
+    from mewcode.filehistory import FileHistory
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+    from mewcode.tools.edit_file import EditFile, Params as EditParams
+    from mewcode.tools.file_state_cache import FileStateCache
+    from mewcode.tools.read_file import ReadFile, Params as ReadParams
+    from mewcode.tools.write_file import WriteFile
+    from mewcode.tools.base import ToolExecutionContext
+
+    parent_root = tmp_path / "parent"
+    worktree_root = tmp_path / "worktree"
+    parent_root.mkdir()
+    worktree_root.mkdir()
+    parent_state = FileStateCache()
+    parent_file = parent_root / "parent.txt"
+    parent_file.write_text("parent", encoding="utf-8")
+    parent_state.record(str(parent_file), "parent", parent_file.stat().st_mtime_ns)
+    parent_history = FileHistory(
+        str(parent_root), "parent-session", storage_root=str(tmp_path / "history")
+    ).for_scope("parent-scope")
+
+    parent_registry = ToolRegistry()
+    parent_registry.register(ReadFile(file_state_cache=parent_state))
+    parent_registry.register(WriteFile(file_state_cache=parent_state, file_history=parent_history))
+    parent_registry.register(EditFile(file_state_cache=parent_state, file_history=parent_history))
+    parent = Agent(
+        client=MagicMock(),
+        registry=parent_registry,
+        protocol="anthropic",
+        work_dir=str(parent_root),
+    )
+    parent.file_history = parent_history
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker = MagicMock()
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent._full_registry = None
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = None
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+    parent._current_conversation = ConversationManager()
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["ReadFile", "WriteFile", "EditFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+    worktree_manager = MagicMock()
+    worktree_manager.create = AsyncMock(
+        return_value=MagicMock(path=str(worktree_root), head_commit="head")
+    )
+    worktree_manager.auto_cleanup = AsyncMock(return_value=MagicMock(kept=False))
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child")
+    captured: dict[str, object] = {}
+
+    async def run_child(child: Agent, task: str) -> str:
+        captured["child"] = child
+        child_read = child.registry.get("ReadFile")
+        child_edit = child.registry.get("EditFile")
+        assert isinstance(child_read, ReadFile)
+        assert isinstance(child_edit, EditFile)
+        assert child_read._state_cache._cache == {}
+        target = worktree_root / "child.txt"
+        target.write_text("before", encoding="utf-8")
+        context = ToolExecutionContext(working_directory=str(worktree_root))
+        read = await child_read.execute_authorized(ReadParams(file_path="child.txt"), context)
+        edit = await child_edit.execute_authorized(
+            EditParams(file_path="child.txt", old_string="before", new_string="after"),
+            context,
+        )
+        assert not read.is_error
+        assert not edit.is_error
+        child.file_history.make_snapshot(1, "child edit")
+        return task
+
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=MagicMock(),
+        trace_manager=trace_manager,
+        parent_agent=parent,
+        worktree_manager=worktree_manager,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock())
+    with patch("mewcode.agent.Agent.run_to_completion", new=run_child):
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="edit child file",
+                description="edit",
+                subagent_type="Explore",
+                isolation="worktree",
+            )
+        )
+
+    assert not result.is_error
+    child = captured["child"]
+    child_read = child.registry.get("ReadFile")
+    child_write = child.registry.get("WriteFile")
+    child_edit = child.registry.get("EditFile")
+    assert child_read is not parent_registry.get("ReadFile")
+    assert child_write is not parent_registry.get("WriteFile")
+    assert child_edit is not parent_registry.get("EditFile")
+    assert child_read._state_cache is child_write._state_cache is child_edit._state_cache
+    assert child_read._state_cache is not parent_state
+    assert str(parent_file.resolve()) not in child_read._state_cache._cache
+    assert str(worktree_root.joinpath("child.txt").resolve()) in child_read._state_cache._cache
+    assert child_read._state_cache._cache[
+        str(worktree_root.joinpath("child.txt").resolve())
+    ][0] == "after"
+    assert child.file_history is not parent.file_history
+    assert child.file_history._coordinator.workspace_root == worktree_root.resolve()
+    assert [s.message_index for s in parent.file_history.get_snapshots()] == []
+    assert [s.message_index for s in child.file_history.get_snapshots()] == [1]
+
+
+@pytest.mark.asyncio
+async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
+    tmp_path: Path,
+):
+    """An in-process teammate still runs in its physical worktree boundary."""
+
+    from mewcode.agent import Agent
+    from mewcode.filehistory import FileHistory
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.teams.models import AgentTeam, BackendType
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+    from mewcode.tools.edit_file import EditFile, Params as EditParams
+    from mewcode.tools.file_state_cache import FileStateCache
+    from mewcode.tools.read_file import ReadFile, Params as ReadParams
+    from mewcode.tools.write_file import WriteFile
+    from mewcode.tools.base import ToolExecutionContext
+
+    parent_root = tmp_path / "parent"
+    worktree_root = tmp_path / "worktree"
+    parent_root.mkdir()
+    worktree_root.mkdir()
+    parent_state = FileStateCache()
+    parent_file = parent_root / "parent.txt"
+    parent_file.write_text("parent", encoding="utf-8")
+    parent_state.record(str(parent_file), "parent", parent_file.stat().st_mtime_ns)
+    parent_history = FileHistory(
+        str(parent_root), "parent-session", storage_root=str(tmp_path / "history")
+    ).for_scope("parent-scope")
+
+    parent_registry = ToolRegistry()
+    parent_registry.register(ReadFile(file_state_cache=parent_state))
+    parent_registry.register(WriteFile(file_state_cache=parent_state, file_history=parent_history))
+    parent_registry.register(EditFile(file_state_cache=parent_state, file_history=parent_history))
+    parent = Agent(
+        client=MagicMock(),
+        registry=parent_registry,
+        protocol="anthropic",
+        work_dir=str(parent_root),
+    )
+    parent.file_history = parent_history
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker = MagicMock()
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent._full_registry = None
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = None
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        tools=["ReadFile", "WriteFile", "EditFile"],
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+    team = AgentTeam(name="team", lead_agent_id="parent")
+    team_manager = MagicMock()
+    team_manager.get_team.return_value = team
+    team_manager.detect_backend.return_value = BackendType.IN_PROCESS
+    worktree_manager = MagicMock()
+    worktree_manager.create = AsyncMock(
+        return_value=MagicMock(path=str(worktree_root), head_commit="head")
+    )
+    task_manager = MagicMock()
+    trace_manager = MagicMock()
+    trace_manager.create.return_value = MagicMock(agent_id="child")
+    captured: dict[str, object] = {}
+
+    def launch(**kwargs):
+        captured["child"] = kwargs["agent"]
+        return "task-1"
+
+    task_manager.launch.side_effect = launch
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=task_manager,
+        trace_manager=trace_manager,
+        parent_agent=parent,
+        worktree_manager=worktree_manager,
+        team_manager=team_manager,
+    )
+    tool._select_llm = MagicMock(return_value=MagicMock(model="test-model"))
+
+    result = await tool.execute(
+        AgentToolParams(
+            prompt="edit teammate file",
+            description="edit",
+            subagent_type="Explore",
+            team_name="team",
+        )
+    )
+
+    assert not result.is_error
+    child = captured["child"]
+    child_read = child.registry.get("ReadFile")
+    child_write = child.registry.get("WriteFile")
+    child_edit = child.registry.get("EditFile")
+    assert child_read is not parent_registry.get("ReadFile")
+    assert child_write is not parent_registry.get("WriteFile")
+    assert child_edit is not parent_registry.get("EditFile")
+    assert child_read._state_cache is child_write._state_cache is child_edit._state_cache
+    assert child_read._state_cache is not parent_state
+    assert child_read._state_cache._cache == {}
+    assert child.file_history is not parent.file_history
+    assert child.file_history._coordinator.workspace_root == worktree_root.resolve()
+
+    target = worktree_root / "teammate.txt"
+    target.write_text("before", encoding="utf-8")
+    context = ToolExecutionContext(working_directory=str(worktree_root))
+    read = await child_read.execute_authorized(ReadParams(file_path="teammate.txt"), context)
+    edit = await child_edit.execute_authorized(
+        EditParams(file_path="teammate.txt", old_string="before", new_string="after"),
+        context,
+    )
+    assert not read.is_error
+    assert not edit.is_error
+    child.file_history.make_snapshot(1, "teammate edit")
+    assert [s.message_index for s in parent.file_history.get_snapshots()] == []
+    assert [s.message_index for s in child.file_history.get_snapshots()] == [1]

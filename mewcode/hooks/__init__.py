@@ -24,6 +24,7 @@ from mewcode.hooks.models import (
     ActionResult,
     Hook,
     HookContext,
+    HookSessionState,
     ToolRejectedError,
 )
 from mewcode.hooks.state import HookStateStore
@@ -40,6 +41,7 @@ __all__ = [
     "HookContext",
     "HookEngine",
     "HookStateStore",
+    "HookSessionState",
     "LifecycleEvent",
     "ToolRejectedError",
     "load_hooks",
