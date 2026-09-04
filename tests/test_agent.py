@@ -63,6 +63,40 @@ class MockLLMClient(LLMClient):
                 await asyncio.sleep(0)
             yield e
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [True, False])
+async def test_request_checkpoint_spans_tools_and_keeps_user_boundary(tmp_path, interactive):
+    from mewcode.filehistory import FileHistory
+
+    path = tmp_path / "file.txt"
+    path.write_text("before", encoding="utf-8")
+    history = FileHistory(str(tmp_path), "agent-request")
+    calls = [
+        ToolCallComplete("read", "ReadFile", {"file_path": str(path)}),
+        ToolCallComplete("edit1", "EditFile", {"file_path": str(path), "old_string": "before", "new_string": "middle"}),
+        ToolCallComplete("edit2", "EditFile", {"file_path": str(path), "old_string": "middle", "new_string": "after"}),
+    ]
+    client = MockLLMClient([[call, StreamEnd("end_turn", 1, 1)] for call in calls]
+                           + [[TextDelta("done"), StreamEnd("end_turn", 1, 1)]])
+    agent = Agent(client, create_default_registry(file_history=history), "anthropic", work_dir=str(tmp_path))
+    agent.file_history = history
+    agent.instructions_content = "test instructions"
+    conversation = ConversationManager()
+    conversation.add_user_message("change file twice")
+    if interactive:
+        _ = [event async for event in agent.run(conversation)]
+    else:
+        await agent.run_to_completion("", conversation)
+    assert path.read_text() == "after"
+    snapshots = history.get_snapshots()
+    assert len(snapshots) == 1
+    snap = snapshots[0]
+    assert conversation.history[snap.message_index].content == "change file twice"
+    assert snap.user_text == "change file twice"
+    history.rewind(0, expected_sequence=snap.sequence)
+    assert path.read_text() == "before"
+
 def _collect(events: list) -> dict[str, list]:
     result: dict[str, list] = {
         "text": [], "tool_use": [], "tool_result": [],

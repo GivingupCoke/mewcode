@@ -139,7 +139,7 @@ class FileWorkerServer:
                     continue
                 try:
                     if path.stat().st_size == 0:
-                        state.record(str(path), "", path.stat().st_mtime_ns)
+                        state.record(str(path), path.stat().st_mtime_ns)
                 except OSError:
                     continue
         for path in self.boundary.additional_writable_paths:
@@ -147,7 +147,7 @@ class FileWorkerServer:
                 continue
             try:
                 if path.stat().st_size == 0:
-                    state.record(str(path), "", path.stat().st_mtime_ns)
+                    state.record(str(path), path.stat().st_mtime_ns)
             except OSError:
                 continue
         self.history: FileHistory | None = None
@@ -443,6 +443,13 @@ class FileWorkerServer:
             history = scope.history
             if history is None:
                 raise ValueError("file history is not configured")
+            if method == "history.begin_request":
+                return history.begin_request(params.get("message_index"), params.get("user_text"))
+            if method == "history.set_limit":
+                history.set_limit(params.get("limit"))
+                return None
+            if method == "history.info":
+                return history.info()
             if method == "history.make_snapshot":
                 index = params.get("message_index")
                 text = params.get("user_text")
@@ -459,21 +466,24 @@ class FileWorkerServer:
                 return history.has_snapshots()
             if method == "history.rewind":
                 index = params.get("index")
-                if not isinstance(index, int):
+                if isinstance(index, bool) or not isinstance(index, int):
                     raise ValueError("invalid rewind index")
-                snapshots = history.get_snapshots()
-                if 0 <= index < len(snapshots):
-                    for path in snapshots[index].backups:
-                        self.boundary.validate_tool(
-                            "WriteFile", {"file_path": path, "content": ""}
-                        )
-                return history.rewind(index)
+                sequence = params.get("expected_sequence")
+                if sequence is not None and (isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1):
+                    raise ValueError("invalid checkpoint sequence")
+                return history.rewind(
+                    index, expected_sequence=sequence,
+                    validate_path=lambda path: self.boundary.validate_tool(
+                        "WriteFile", {"file_path": path, "content": ""}
+                    ),
+                )
             raise ValueError(f"unsupported method: {method}")
 
     @staticmethod
     def _snapshot_payload(snapshot: Any) -> dict[str, Any]:
         payload = asdict(snapshot)
         payload["sequence"] = snapshot.sequence
+        payload["pending_paths"] = sorted(snapshot.pending_paths)
         return payload
 
     async def _write_error(self, request_id: int | None, code: int, message: str) -> None:

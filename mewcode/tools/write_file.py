@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -86,10 +87,13 @@ class WriteFile(Tool):
                 return ToolResult(output=err_msg, is_error=True)
 
         try:
-            if self.file_history is not None:
+            history_edit = getattr(self.file_history, "edit", None)
+            if self.file_history is not None and not callable(history_edit):
                 self.file_history.track_edit(str(path))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(params.content, encoding="utf-8")
+            lease = history_edit(str(path), params.content) if callable(history_edit) else nullcontext()
+            with lease:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(params.content, encoding="utf-8")
             if self._cache is not None:
                 self._cache.invalidate(str(path.resolve()))
             if self._state_cache:

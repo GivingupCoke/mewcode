@@ -150,9 +150,16 @@ def _is_safe_git(args: list[str]) -> bool:
         return False
 
     no_optional_locks = False
-    if args[0] == "--no-optional-locks":
-        no_optional_locks = True
-        args = args[1:]
+    while args:
+        if args[0] == "--no-optional-locks":
+            no_optional_locks = True
+            args = args[1:]
+        elif args[:2] == ["-c", "core.fsmonitor=false"]:
+            # This exact override disables a repository-selected executable.
+            # No other config override is accepted by the read-only shortcut.
+            args = args[2:]
+        else:
+            break
     if not args:
         return False
 

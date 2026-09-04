@@ -1427,12 +1427,12 @@ def test_file_state_cache_clone_is_independent(tmp_path: Path):
     mtime_ns = path.stat().st_mtime_ns
 
     parent = FileStateCache()
-    parent.record(str(path), "original", mtime_ns)
+    parent.record(str(path), mtime_ns)
 
     clone = parent.clone()
-    clone.record(str(path), "changed", mtime_ns + 1)
+    clone.record(str(path), mtime_ns + 1)
 
-    assert parent._cache[str(path)] == ("original", mtime_ns)
+    assert parent._cache[str(path)] == mtime_ns
 
 
 @pytest.mark.asyncio
@@ -1448,7 +1448,7 @@ async def test_agent_tool_runtime_isolation_fresh_file_tools(tmp_path: Path):
 
     parent_state = FileStateCache()
     tracked = tmp_path / "parent.txt"
-    parent_state.record(str(tracked), "parent", 1)
+    parent_state.record(str(tracked), 1)
 
     parent_read = ReadFile(file_state_cache=parent_state)
     parent_write = WriteFile(file_state_cache=parent_state)
@@ -1528,7 +1528,7 @@ async def test_agent_tool_runtime_isolation_fresh_file_tools(tmp_path: Path):
     assert child_state is not parent_state
     assert child_state._cache == {}
 
-    child_state.record(str(tmp_path / "child.txt"), "child", 2)
+    child_state.record(str(tmp_path / "child.txt"), 2)
     assert str(tmp_path / "child.txt") not in parent_state._cache
 
 
@@ -1545,7 +1545,7 @@ async def test_agent_tool_runtime_isolation_fork_file_tools(tmp_path: Path):
 
     parent_state = FileStateCache()
     tracked = tmp_path / "parent.txt"
-    parent_state.record(str(tracked), "parent", 1)
+    parent_state.record(str(tracked), 1)
 
     parent_read = ReadFile(file_state_cache=parent_state)
     parent_write = WriteFile(file_state_cache=parent_state)
@@ -1622,12 +1622,12 @@ async def test_agent_tool_runtime_isolation_fork_file_tools(tmp_path: Path):
     assert child_state is child_write._state_cache
     assert child_state is child_edit._state_cache
     assert child_state is not parent_state
-    assert child_state._cache == {str(tracked): ("parent", 1)}
+    assert child_state._cache == {str(tracked): 1}
 
-    child_state.record(str(tracked), "child", 2)
-    assert parent_state._cache[str(tracked)] == ("parent", 1)
-    parent_state.record(str(tracked), "parent-updated", 3)
-    assert child_state._cache[str(tracked)] == ("child", 2)
+    child_state.record(str(tracked), 2)
+    assert parent_state._cache[str(tracked)] == 1
+    parent_state.record(str(tracked), 3)
+    assert child_state._cache[str(tracked)] == 2
 
 
 @pytest.mark.asyncio
@@ -2356,6 +2356,7 @@ async def test_agent_tool_foreground_fork_reuses_scope_metadata_and_closes_child
     assert [event[0] for event in worker.events] == [
         "scope.create",
         "scope.create",
+        "history.begin_request",
         "history.make_snapshot",
         "scope.close",
     ]
@@ -2377,6 +2378,7 @@ async def test_agent_run_ensures_remote_scope_before_final_snapshot(tmp_path: Pa
 
     assert [event[0] for event in worker.events] == [
         "scope.create",
+        "history.begin_request",
         "history.make_snapshot",
     ]
     assert worker.events[0][1] == agent.execution_scope_id
@@ -2397,6 +2399,7 @@ async def test_agent_run_to_completion_ensures_remote_scope_before_final_snapsho
     assert result == "done"
     assert [event[0] for event in worker.events] == [
         "scope.create",
+        "history.begin_request",
         "history.make_snapshot",
     ]
     assert worker.events[0][1] == agent.execution_scope_id
@@ -2442,7 +2445,7 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
     parent_state = FileStateCache()
     parent_file = parent_root / "parent.txt"
     parent_file.write_text("parent", encoding="utf-8")
-    parent_state.record(str(parent_file), "parent", parent_file.stat().st_mtime_ns)
+    parent_state.record(str(parent_file), parent_file.stat().st_mtime_ns)
     parent_history = FileHistory(
         str(parent_root), "parent-session", storage_root=str(tmp_path / "history")
     ).for_scope("parent-scope")
@@ -2541,7 +2544,8 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
     assert str(worktree_root.joinpath("child.txt").resolve()) in child_read._state_cache._cache
     assert child_read._state_cache._cache[
         str(worktree_root.joinpath("child.txt").resolve())
-    ][0] == "after"
+    ] == worktree_root.joinpath("child.txt").stat().st_mtime_ns
+    assert worktree_root.joinpath("child.txt").read_text(encoding="utf-8") == "after"
     assert child.file_history is not parent.file_history
     assert child.file_history._coordinator.workspace_root == worktree_root.resolve()
     assert [s.message_index for s in parent.file_history.get_snapshots()] == []
@@ -2573,7 +2577,7 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
     parent_state = FileStateCache()
     parent_file = parent_root / "parent.txt"
     parent_file.write_text("parent", encoding="utf-8")
-    parent_state.record(str(parent_file), "parent", parent_file.stat().st_mtime_ns)
+    parent_state.record(str(parent_file), parent_file.stat().st_mtime_ns)
     parent_history = FileHistory(
         str(parent_root), "parent-session", storage_root=str(tmp_path / "history")
     ).for_scope("parent-scope")

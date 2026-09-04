@@ -25,9 +25,7 @@ class RecordingHistory:
 
 def _record_read(state_cache: FileStateCache, path: Path) -> None:
     resolved = str(path.resolve())
-    state_cache.record(
-        resolved, path.read_text(encoding="utf-8"), path.stat().st_mtime_ns
-    )
+    state_cache.record(resolved, path.stat().st_mtime_ns)
 
 
 @pytest.mark.asyncio

@@ -96,6 +96,18 @@ class RemoteFileHistory:
             storage_root=storage_root,
         )
 
+    async def begin_request(self, message_index: int, user_text: str, context: ToolExecutionContext | None = None) -> int:
+        return await self._worker.request(
+            "history.begin_request", self._params({"message_index": message_index, "user_text": user_text}),
+            self._context(context),
+        )
+
+    async def set_limit(self, limit: int, context: ToolExecutionContext | None = None) -> None:
+        await self._worker.request("history.set_limit", self._params({"limit": limit}), self._context(context))
+
+    async def info(self, context: ToolExecutionContext | None = None) -> dict:
+        return await self._worker.request("history.info", self._params({}), self._context(context))
+
     async def make_snapshot(
         self,
         message_index: int,
@@ -128,6 +140,9 @@ class RemoteFileHistory:
                     backups=backups,
                     timestamp=item["timestamp"],
                     sequence=item.get("sequence", 0),
+                    modern=item.get("modern", False), owner_done=item.get("owner_done", True),
+                    after=item.get("after", {}), git_before=item.get("git_before", {}),
+                    committed_paths=item.get("committed_paths", {}), pending_paths=set(item.get("pending_paths", [])),
                 )
             )
         return snapshots
@@ -143,12 +158,13 @@ class RemoteFileHistory:
         )
 
     async def rewind(
-        self, index: int, context: ToolExecutionContext | None = None
+        self, index: int, context: ToolExecutionContext | None = None, *, expected_sequence: int | None = None
     ) -> list[str]:
         context = self._context(context)
-        result = await self._worker.request(
-            "history.rewind", self._params({"index": index}), context
-        )
+        params = {"index": index}
+        if expected_sequence is not None:
+            params["expected_sequence"] = expected_sequence
+        result = await self._worker.request("history.rewind", self._params(params), context)
         return [str(path) for path in result]
 
     def _params(self, params: dict[str, object]) -> dict[str, object]:

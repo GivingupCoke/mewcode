@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from mewcode.commands.handlers.clear import CLEAR_COMMAND
+from mewcode.commands.handlers.diff import DIFF_COMMAND
 from mewcode.commands.handlers.compact import COMPACT_COMMAND
 from mewcode.commands.handlers.do import DO_COMMAND
 from mewcode.commands.handlers.help import HELP_COMMAND
@@ -31,6 +32,7 @@ ALL_COMMANDS = [
     MEMORY_COMMAND,
     PERMISSION_COMMAND,
     REWIND_COMMAND,
+    DIFF_COMMAND,
     STATUS_COMMAND,
     SKILL_COMMAND,
 ]

@@ -95,7 +95,7 @@ class ReadFile(Tool):
         if self._state_cache:
             try:
                 mtime_ns = path.stat().st_mtime_ns
-                self._state_cache.record(resolved, text, mtime_ns)
+                self._state_cache.record(resolved, mtime_ns)
             except OSError:
                 pass
 

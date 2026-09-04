@@ -108,7 +108,7 @@ async def test_resume_reloads_history_but_rebuilds_memory_file_state(
     assert target.read_text(encoding="utf-8") == "after"
 
 
-def test_history_v3_persists_backup_integrity_metadata(tmp_path: Path) -> None:
+def test_history_v4_persists_backup_integrity_metadata(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     target = workspace / "target.txt"
@@ -122,7 +122,7 @@ def test_history_v3_persists_backup_integrity_metadata(tmp_path: Path) -> None:
     state = json.loads(
         _state_path(workspace, "integrity-session").read_text(encoding="utf-8")
     )
-    assert state["version"] == 3
+    assert state["version"] == 4
     backup = next(
         iter(
             state["scopes"]["main-integrity-session"]["snapshots"][0][

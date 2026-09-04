@@ -592,16 +592,45 @@ class Agent:
                     if not self.hook_engine.persist_allow(hook):
                         log.warning("Could not persist Hook approval for %s", hook.id)
 
+    async def _begin_history_request(self, conversation: ConversationManager) -> None:
+        begin = getattr(self.file_history, "begin_request", None)
+        if not callable(begin):
+            return
+        await self._ensure_history_scope()
+        index = next((i for i in range(len(conversation.history) - 1, -1, -1)
+                      if conversation.history[i].role == "user"), len(conversation.history))
+        text = str(conversation.history[index].content)[:120] if index < len(conversation.history) else "request"
+        result = begin(index, text)
+        if inspect.isawaitable(result):
+            await result
+
+    async def _finish_history_request(self, conversation: ConversationManager) -> None:
+        if self.file_history is None:
+            return
+        await self._ensure_history_scope()
+        result = self.file_history.make_snapshot(len(conversation.history), "request completed or interrupted")
+        if inspect.isawaitable(result):
+            await result
+
     async def run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
+        # Insert environment messages before recording the user-message boundary.
+        conversation.inject_environment(build_environment_context(
+            self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
+        ))
+        memory_content = self.memory_manager.load() if self.memory_manager else ""
+        conversation.inject_long_term_memory(self.instructions_content, memory_content)
+        await self._begin_history_request(conversation)
+        try:
+            async for event in self._run_request(conversation):
+                yield event
+        finally:
+            await self._finish_history_request(conversation)
+
+    async def _run_request(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
         self._current_conversation = conversation
         env_context = build_environment_context(
             self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
         )
-        conversation.inject_environment(env_context)
-
-        memory_content = self.memory_manager.load() if self.memory_manager else ""
-        conversation.inject_long_term_memory(self.instructions_content, memory_content)
-
         async for request in self._prepare_hooks(interactive=True):
             yield request
 
@@ -793,12 +822,6 @@ class Agent:
                     await self.hook_engine.run_hooks("session_end", ctx)
                     for he in self._drain_hook_events():
                         yield he
-                if self.file_history is not None:
-                    await self._ensure_history_scope()
-                    summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
-                    snapshot = self.file_history.make_snapshot(len(conversation.history), summary)
-                    if inspect.isawaitable(snapshot):
-                        await snapshot
                 yield LoopComplete(total_turns=iteration)
                 break
 
@@ -1484,6 +1507,19 @@ class Agent:
         self, task: str, conversation: ConversationManager | None = None,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
+        # Build the conversation in the existing implementation before beginning history.
+        try:
+            return await self._run_to_completion_request(task, conversation, event_callback)
+        finally:
+            active_conversation = getattr(self, "_history_conversation", None)
+            if active_conversation is not None:
+                await self._finish_history_request(active_conversation)
+                self._history_conversation = None
+
+    async def _run_to_completion_request(
+        self, task: str, conversation: ConversationManager | None = None,
+        event_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> str:
         if conversation is None:
             conversation = ConversationManager()
 
@@ -1500,6 +1536,9 @@ class Agent:
 
         if task:
             conversation.add_user_message(task)
+
+        await self._begin_history_request(conversation)
+        self._history_conversation = conversation
 
         # Non-interactive callers cannot consume PermissionRequest events.  The
         # same fail-closed decision as a denied prompt is applied without ever
@@ -1605,12 +1644,6 @@ class Agent:
 
             if not response.tool_calls:
                 conversation.add_assistant_message(response.text)
-                if self.file_history is not None:
-                    await self._ensure_history_scope()
-                    summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
-                    snapshot = self.file_history.make_snapshot(len(conversation.history), summary)
-                    if inspect.isawaitable(snapshot):
-                        await snapshot
                 break
 
             tool_uses = [

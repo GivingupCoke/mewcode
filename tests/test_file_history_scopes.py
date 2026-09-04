@@ -110,7 +110,7 @@ def test_concurrent_scopes_use_unique_backups_and_monotonic_global_sequence(
     assert len(set(sequences)) == 2
     assert sorted(sequences) == list(range(min(sequences), max(sequences) + 1))
     state = json.loads(_state_path(storage).read_text(encoding="utf-8"))
-    assert state["version"] == 3
+    assert state["version"] == 4
     assert state["sequence"] >= max(sequences)
 
 
@@ -247,8 +247,8 @@ def test_parent_rewind_restores_interleaved_parent_child_paths_and_syncs_state(
     assert parent_file.read_text(encoding="utf-8") == "parent-1"
     assert child_file.read_text(encoding="utf-8") == "child-0"
     assert later_file.read_text(encoding="utf-8") == "later-0"
-    assert [snapshot.message_index for snapshot in parent.get_snapshots()] == [10, 20]
-    assert [snapshot.message_index for snapshot in child.get_snapshots()] == [20]
+    assert [snapshot.message_index for snapshot in parent.get_snapshots()] == [10]
+    assert [snapshot.message_index for snapshot in child.get_snapshots()] == []
 
     # A path first tracked after the rewind target must not leak back into a
     # later parent snapshot through stale tracked/latest-backup metadata.
@@ -264,7 +264,7 @@ def test_parent_rewind_restores_interleaved_parent_child_paths_and_syncs_state(
     assert later_file.read_text(encoding="utf-8") == "later-0"
 
 
-def test_v1_state_is_readable_and_first_save_upgrades_to_v3(tmp_path: Path) -> None:
+def test_v1_state_is_readable_and_first_save_upgrades_to_v4(tmp_path: Path) -> None:
     history, workspace, storage = _history(tmp_path)
     target = workspace / "legacy.txt"
     target.write_text("after", encoding="utf-8")
@@ -299,7 +299,7 @@ def test_v1_state_is_readable_and_first_save_upgrades_to_v3(tmp_path: Path) -> N
     assert str(target.resolve()) in loaded.rewind(0)
     assert target.read_text(encoding="utf-8") == "before"
     upgraded = json.loads(_state_path(storage).read_text(encoding="utf-8"))
-    assert upgraded["version"] == 3
+    assert upgraded["version"] == 4
 
 
 @pytest.mark.parametrize(

@@ -717,6 +717,40 @@ async def test_file_history_runs_in_worker_and_survives_boundary_restart(
 
 
 @pytest.mark.asyncio
+async def test_remote_request_groups_child_writes_and_checks_checkpoint_sequence(tmp_path, sandbox_manager):
+    worker = FileWorkerClient(sandbox_manager.backend)
+    root = RemoteFileHistory(worker)
+    context = _context(sandbox_manager, tmp_path)
+    child_context = _scope_context(sandbox_manager, tmp_path, "child")
+    root.configure(workspace_root=tmp_path, session_id="grouped", storage_root=sandbox_manager.session_tmp)
+    parent = root.for_scope("main")
+    child = root.for_scope("child", parent_scope_id="main")
+    try:
+        await _create_main_scope(worker, context)
+        sequence = await parent.begin_request(3, "one request", context)
+        await _create_scope(worker, child_context, "child", parent_scope_id="main")
+        assert await child.begin_request(20, "child task", child_context) == sequence
+        for active_context, name in ((context, "parent.txt"), (child_context, "child.txt")):
+            result = await worker.execute("WriteFile", {"file_path": name, "content": "created"}, active_context)
+            assert not result.is_error, result.output
+        await child.make_snapshot(21, "child done", child_context)
+        await worker.close_scope("child", child_context)
+        await parent.make_snapshot(5, "parent done", context)
+        snapshots = await parent.get_snapshots(context)
+        assert len(snapshots) == 1
+        assert snapshots[0].message_index == 3
+        assert len(snapshots[0].backups) == 2
+        with pytest.raises(FileWorkerProtocolError, match="checkpoint list changed"):
+            await parent.rewind(0, context, expected_sequence=sequence + 1)
+        assert (tmp_path / "parent.txt").exists()
+        await parent.rewind(0, context, expected_sequence=sequence)
+        assert not (tmp_path / "parent.txt").exists()
+        assert not (tmp_path / "child.txt").exists()
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
 async def test_remote_history_uses_stable_workspace_storage_and_resumes_with_empty_state(
     tmp_path: Path, sandbox_manager: SandboxManager
 ) -> None:
