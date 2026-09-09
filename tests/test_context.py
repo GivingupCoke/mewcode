@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -52,11 +53,31 @@ class TestPersistToolResult:
         assert fp.exists()
         assert fp.read_text() == "hello world"
 
-    def test_idempotent(self, tmp_path: Path) -> None:
-        persist_tool_result("toolu_002", "first", tmp_path)
-        persist_tool_result("toolu_002", "second", tmp_path)
-        fp = tmp_path / "toolu_002.txt"
-        assert fp.read_text() == "first"
+    def test_content_addressed_for_reused_tool_id(self, tmp_path: Path) -> None:
+        first = persist_tool_result("toolu_002", "first", tmp_path)
+        second = persist_tool_result("toolu_002", "second", tmp_path)
+
+        assert first != second
+        assert first.read_text() == "first"
+        assert second.read_text() == "second"
+
+    def test_untrusted_tool_id_cannot_escape_storage_root(
+        self, tmp_path: Path
+    ) -> None:
+        storage = tmp_path / "tool-results"
+        storage.mkdir()
+
+        result = persist_tool_result("../../escaped", "secret", storage)
+
+        assert result.parent.resolve() == storage.resolve()
+        assert result.read_text(encoding="utf-8") == "secret"
+        assert not (tmp_path / "escaped.txt").exists()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
+    def test_persisted_result_is_private(self, tmp_path: Path) -> None:
+        result = persist_tool_result("toolu_private", "secret", tmp_path)
+
+        assert stat.S_IMODE(result.stat().st_mode) == 0o600
 
 # ---------------------------------------------------------------------------
 # make_persisted_preview
@@ -104,9 +125,41 @@ class TestApplyToolResultBudget:
 
         tr = api_conv.history[0].tool_results[0]
         assert tr.content.startswith(PERSISTED_TAG)
-        assert (tmp_path / "toolu_big.txt").exists()
+        persisted = list(tmp_path.glob("*.txt"))
+        assert len(persisted) == 1
+        assert persisted[0].read_text(encoding="utf-8") == big_content
         assert conv.history[0].tool_results[0].content == big_content  # 原始内容未被改动
         assert len(records) == 1 and records[0].tool_use_id == "toolu_big"
+
+    def test_missing_persisted_result_is_recreated_from_authoritative_content(
+        self, tmp_path: Path
+    ) -> None:
+        content = "x" * (SINGLE_RESULT_CHAR_LIMIT + 100)
+        conv = ConversationManager(
+            history=[
+                Message(
+                    role="user",
+                    content="",
+                    tool_results=[
+                        ToolResultBlock(tool_use_id="toolu_recreate", content=content)
+                    ],
+                )
+            ]
+        )
+        state = create_replacement_state()
+        first, _ = apply_tool_result_budget(conv, tmp_path, state)
+        preview = first.history[0].tool_results[0].content
+        stored = Path(preview.split("完整内容已保存到：\n", 1)[1].split("\n", 1)[0])
+        stored.unlink()
+
+        second, _ = apply_tool_result_budget(conv, tmp_path, state)
+        replacement = second.history[0].tool_results[0].content
+        recreated = Path(
+            replacement.split("完整内容已保存到：\n", 1)[1].split("\n", 1)[0]
+        )
+
+        assert recreated.exists()
+        assert recreated.read_text(encoding="utf-8") == content
 
     def test_under_limit_untouched(self, tmp_path: Path) -> None:
         conv = ConversationManager()
@@ -395,40 +448,6 @@ class TestStreamUsageCacheFields:
             cache_creation=4,
         )
         assert end.cache_read == 3 and end.cache_creation == 4
-
-    def test_collector_propagates_cache_fields_into_response(self) -> None:
-        import asyncio
-
-        from mewcode.agent import StreamCollector
-        from mewcode.tools.base import StreamEnd
-
-        async def _stream():
-            yield StreamEnd(
-                stop_reason="end_turn",
-                input_tokens=1000,
-                output_tokens=200,
-                cache_read=5000,
-                cache_creation=300,
-            )
-
-        async def _run():
-            collector = StreamCollector()
-            async for _ in collector.consume(_stream()):
-                pass
-            return collector.response
-
-        resp = asyncio.run(_run())
-        assert resp.cache_read == 5000
-        assert resp.cache_creation == 300
-
-        # 把这个 response 喂给锚点，能复现出完整的基准值。
-        conv = ConversationManager()
-        conv.record_usage_anchor(
-            resp.input_tokens, resp.output_tokens,
-            resp.cache_read, resp.cache_creation,
-        )
-        assert conv.baseline_tokens == 1000 + 5000 + 300 + 200
-
 
 # ---------------------------------------------------------------------------
 # 保留最近原文的窗口：keepStartIndex 计算 + 工具配对

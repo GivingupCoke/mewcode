@@ -132,6 +132,46 @@ def test_reviewer_red_app_config_second_positional_argument_is_permission_mode()
     assert config.permission_mode == "plan"
 
 
+def test_user_can_configure_main_agent_max_iterations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    _provider_config(home)
+    config_path = home / ".mewcode" / "config.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "max_iterations: 75\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+
+    config = load_config(path=config_path)
+
+    assert config.max_iterations == 75
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "50"])
+def test_main_agent_max_iterations_must_be_a_positive_integer(value: object) -> None:
+    with pytest.raises(ConfigError, match="max_iterations.*positive integer"):
+        validate_config_structure(
+            {
+                "providers": [_user_provider("primary", "user-model")],
+                "max_iterations": value,
+            }
+        )
+
+
+def test_project_cannot_override_user_max_iterations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ConfigError, match="max_iterations"):
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"max_iterations": 500},
+        )
+
+
 @pytest.mark.parametrize(
     ("local_config", "private_values"),
     [

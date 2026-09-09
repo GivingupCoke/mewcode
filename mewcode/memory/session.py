@@ -5,15 +5,25 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import random
+import re
 import string
+import tempfile
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import IO, Any
 
-from mewcode.conversation import ConversationManager, Message, ToolResultBlock, ToolUseBlock
+from mewcode.conversation import (
+    ConversationManager,
+    Message,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 
 SESSIONS_DIR = ".mewcode/sessions"
 DEFAULT_MAX_AGE_DAYS = 30
@@ -25,6 +35,39 @@ SESSION_SUMMARY_PROMPT = (
 )
 
 TIME_GAP_THRESHOLD = timedelta(hours=24)
+log = logging.getLogger(__name__)
+_SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+
+
+def _is_valid_session_id(session_id: str) -> bool:
+    return bool(_SESSION_ID_PATTERN.fullmatch(session_id)) and session_id not in {
+        ".",
+        "..",
+    }
+
+
+def _ensure_private_directory(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
+def _atomic_write_private(path: Path, content: str) -> None:
+    _ensure_private_directory(path.parent)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        if os.name != "nt":
+            os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, path)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def build_time_gap_message(last_active: datetime) -> Message | None:
@@ -41,6 +84,7 @@ def build_time_gap_message(last_active: datetime) -> Message | None:
             "继续操作前请重新检查相关文件的当前内容。"
         ),
     )
+
 
 # ---------------------------------------------------------------------------
 # RecordType & SessionRecord
@@ -67,6 +111,7 @@ class SessionRecord:
     timestamp: datetime
     tool_use_id: str | None = None
     is_error: bool = False
+    message_id: str | None = None
 
     def to_jsonl(self) -> str:
         data: dict[str, Any] = {
@@ -76,10 +121,11 @@ class SessionRecord:
         }
         if self.tool_use_id is not None:
             data["tool_use_id"] = self.tool_use_id
+        if self.message_id is not None:
+            data["message_id"] = self.message_id
         if self.type == RecordType.TOOL_RESULT:
             data["is_error"] = self.is_error
         return json.dumps(data, ensure_ascii=False)
-
 
     @classmethod
     def from_jsonl(cls, line: str) -> SessionRecord | None:
@@ -91,6 +137,7 @@ class SessionRecord:
                 timestamp=datetime.fromisoformat(data["timestamp"]),
                 tool_use_id=data.get("tool_use_id"),
                 is_error=data.get("is_error", False),
+                message_id=data.get("message_id"),
             )
         except (json.JSONDecodeError, KeyError, ValueError):
             return None
@@ -109,6 +156,7 @@ class SessionRecord:
                         timestamp=now,
                         tool_use_id=tr.tool_use_id,
                         is_error=tr.is_error,
+                        message_id=message.message_id,
                     )
                 )
         elif message.role == "assistant":
@@ -126,15 +174,30 @@ class SessionRecord:
                         }
                     )
                 records.append(
-                    cls(type=RecordType.ASSISTANT, content=content_blocks, timestamp=now)
+                    cls(
+                        type=RecordType.ASSISTANT,
+                        content=content_blocks,
+                        timestamp=now,
+                        message_id=message.message_id,
+                    )
                 )
             else:
                 records.append(
-                    cls(type=RecordType.ASSISTANT, content=message.content, timestamp=now)
+                    cls(
+                        type=RecordType.ASSISTANT,
+                        content=message.content,
+                        timestamp=now,
+                        message_id=message.message_id,
+                    )
                 )
         else:
             records.append(
-                cls(type=RecordType.USER, content=message.content, timestamp=now)
+                cls(
+                    type=RecordType.USER,
+                    content=message.content,
+                    timestamp=now,
+                    message_id=message.message_id,
+                )
             )
 
         return records
@@ -158,6 +221,8 @@ def _message_to_record_dicts(message: Message) -> list[dict[str, Any]]:
         data: dict[str, Any] = {"type": rec.type.value, "content": rec.content}
         if rec.tool_use_id is not None:
             data["tool_use_id"] = rec.tool_use_id
+        if rec.message_id is not None:
+            data["message_id"] = rec.message_id
         if rec.type == RecordType.TOOL_RESULT:
             data["is_error"] = rec.is_error
         dicts.append(data)
@@ -165,11 +230,10 @@ def _message_to_record_dicts(message: Message) -> list[dict[str, Any]]:
 
 
 def make_compact_boundary(summary: str, keep: list[Message]) -> SessionRecord:
-    """构建一条 COMPACT_BOUNDARY record，内联摘要和原样保留的 keep 尾部。
+    """构建供人工检查的 COMPACT_BOUNDARY 日志记录。
 
     `keep` 是 auto_compact 原样保留的近期尾部消息。将其存储在 boundary record
-    内部（而不是依赖它在文件中的物理位置），意味着 resume 可以仅凭 boundary
-    重建压缩后的状态——boundary 之前的原始前缀保留在磁盘上但不会被重放。
+    内部，可以让 JSONL 独立呈现本次压缩结果；会话恢复不会读取这条记录。
     """
     keep_dicts: list[dict[str, Any]] = []
     for msg in keep:
@@ -183,10 +247,9 @@ def make_compact_boundary(summary: str, keep: list[Message]) -> SessionRecord:
 
 
 def parse_compact_boundary(record: SessionRecord) -> tuple[str, list[Message]]:
-    """make_compact_boundary 的逆操作：返回 (summary, keep_messages)。
+    """解析人工日志中的压缩记录，返回 (summary, keep_messages)。
 
-    对遗留或格式异常的 payload 降级返回 ("", [])，确保单条损坏的 boundary
-    不会导致 resume 崩溃。
+    对遗留或格式异常的 payload 降级返回 ("", [])。该函数不参与会话恢复。
     """
     content = record.content
     if not isinstance(content, dict):
@@ -205,6 +268,7 @@ def parse_compact_boundary(record: SessionRecord) -> tuple[str, list[Message]]:
                     timestamp=record.timestamp,
                     tool_use_id=item.get("tool_use_id"),
                     is_error=item.get("is_error", False),
+                    message_id=item.get("message_id"),
                 )
             )
         except ValueError:
@@ -220,9 +284,12 @@ def parse_compact_boundary(record: SessionRecord) -> tuple[str, list[Message]]:
 def records_to_messages(records: list[SessionRecord]) -> list[Message]:
     messages: list[Message] = []
     pending_tool_results: list[ToolResultBlock] = []
+    pending_tool_result_message_id: str | None = None
 
     for record in records:
         if record.type == RecordType.TOOL_RESULT:
+            if pending_tool_result_message_id is None:
+                pending_tool_result_message_id = record.message_id
             pending_tool_results.append(
                 ToolResultBlock(
                     tool_use_id=record.tool_use_id or "",
@@ -238,9 +305,15 @@ def records_to_messages(records: list[SessionRecord]) -> list[Message]:
 
         if pending_tool_results:
             messages.append(
-                Message(role="user", content="", tool_results=pending_tool_results)
+                Message(
+                    role="user",
+                    content="",
+                    tool_results=pending_tool_results,
+                    message_id=pending_tool_result_message_id or uuid.uuid4().hex,
+                )
             )
             pending_tool_results = []
+            pending_tool_result_message_id = None
 
         if record.type == RecordType.SYSTEM_PROMPT:
             continue
@@ -249,7 +322,8 @@ def records_to_messages(records: list[SessionRecord]) -> list[Message]:
             messages.append(
                 Message(
                     role="user",
-                    content="本次会话延续自之前的对话，因上下文空间不足进行了压缩。以下是早期对话的摘要：\n\n" + (record.content or ""),
+                    content="本次会话延续自之前的对话，因上下文空间不足进行了压缩。以下是早期对话的摘要：\n\n"
+                    + (record.content or ""),
                 )
             )
             continue
@@ -260,12 +334,24 @@ def records_to_messages(records: list[SessionRecord]) -> list[Message]:
             # 权威的那一条；但在此展开可以保证 records_to_messages 对任何
             # 直接调用者都保持自洽。
             summary, keep_messages = parse_compact_boundary(record)
-            messages.append(Message(role="user", content="本次会话延续自之前的对话，因上下文空间不足进行了压缩。以下是早期对话的摘要：\n\n" + summary))
+            messages.append(
+                Message(
+                    role="user",
+                    content="本次会话延续自之前的对话，因上下文空间不足进行了压缩。以下是早期对话的摘要：\n\n"
+                    + summary,
+                )
+            )
             messages.extend(keep_messages)
             continue
 
         if record.type == RecordType.USER:
-            messages.append(Message(role="user", content=record.content or ""))
+            messages.append(
+                Message(
+                    role="user",
+                    content=record.content or "",
+                    message_id=record.message_id or uuid.uuid4().hex,
+                )
+            )
         elif record.type == RecordType.ASSISTANT:
             if isinstance(record.content, list):
                 text = ""
@@ -284,16 +370,30 @@ def records_to_messages(records: list[SessionRecord]) -> list[Message]:
                             )
                         )
                 messages.append(
-                    Message(role="assistant", content=text, tool_uses=tool_uses)
+                    Message(
+                        role="assistant",
+                        content=text,
+                        tool_uses=tool_uses,
+                        message_id=record.message_id or uuid.uuid4().hex,
+                    )
                 )
             else:
                 messages.append(
-                    Message(role="assistant", content=record.content or "")
+                    Message(
+                        role="assistant",
+                        content=record.content or "",
+                        message_id=record.message_id or uuid.uuid4().hex,
+                    )
                 )
 
     if pending_tool_results:
         messages.append(
-            Message(role="user", content="", tool_results=pending_tool_results)
+            Message(
+                role="user",
+                content="",
+                tool_results=pending_tool_results,
+                message_id=pending_tool_result_message_id or uuid.uuid4().hex,
+            )
         )
 
     return messages
@@ -337,6 +437,8 @@ class SessionMeta:
     summary: str = ""
     message_count: int = 0
     total_tokens: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_active: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -347,27 +449,32 @@ class SessionMeta:
             "summary": self.summary,
             "message_count": self.message_count,
             "total_tokens": self.total_tokens,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
             "created_at": self.created_at.isoformat(),
             "last_active": self.last_active.isoformat(),
         }
-        path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        _atomic_write_private(path, json.dumps(data, ensure_ascii=False, indent=2))
 
     @classmethod
     def load(cls, path: Path) -> SessionMeta | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            total_tokens = int(data.get("total_tokens", 0))
+            input_tokens = int(data.get("input_tokens", total_tokens))
+            output_tokens = int(data.get("output_tokens", 0))
             return cls(
                 id=data["id"],
                 title=data.get("title", ""),
                 summary=data.get("summary", ""),
                 message_count=data.get("message_count", 0),
-                total_tokens=data.get("total_tokens", 0),
+                total_tokens=total_tokens,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
                 created_at=datetime.fromisoformat(data["created_at"]),
                 last_active=datetime.fromisoformat(data["last_active"]),
             )
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError):
             return None
 
 
@@ -380,7 +487,7 @@ class Session:
     def __init__(
         self,
         session_id: str,
-        file: IO[str],
+        file: IO[str] | None,
         meta: SessionMeta,
         sessions_dir: Path,
     ) -> None:
@@ -390,34 +497,65 @@ class Session:
         self._sessions_dir = sessions_dir
 
     def append(self, message: Message) -> None:
-        records = SessionRecord.from_message(message)
-        for record in records:
-            self._file.write(record.to_jsonl() + "\n")
-        self._file.flush()
+        """Append an observational JSONL record and update catalog metadata.
 
+        LangGraph checkpoint state remains the only source used for resume.
+        """
         self.meta.message_count += 1
         self.meta.last_active = datetime.now(timezone.utc)
 
         if not self.meta.title and message.role == "user" and message.content:
             self.meta.title = message.content[:TITLE_MAX_LENGTH]
 
-        self.meta.save(self._sessions_dir / f"{self.session_id}.meta")
+        self._append_records(SessionRecord.from_message(message))
+        self._save_meta()
 
     def append_record(self, record: SessionRecord) -> None:
-        """追加一条原始 SessionRecord（例如 compact_boundary 标记）。
-
-        与 append() 不同，此方法不会更新 message_count/title——boundary 是
-        结构性标记而非对话轮次。last_active 仍会更新，以保证 session 按最近
-        使用排序。
-        """
-        self._file.write(record.to_jsonl() + "\n")
-        self._file.flush()
+        """Append a human-readable event without making it resume state."""
         self.meta.last_active = datetime.now(timezone.utc)
-        self.meta.save(self._sessions_dir / f"{self.session_id}.meta")
+        self._append_records([record])
+        self._save_meta()
 
+    def update_usage(self, *, input_tokens: int, output_tokens: int) -> None:
+        """Persist cumulative runtime usage used when resuming this session."""
+        self.meta.input_tokens = max(input_tokens, 0)
+        self.meta.output_tokens = max(output_tokens, 0)
+        self.meta.total_tokens = self.meta.input_tokens + self.meta.output_tokens
+        self.meta.last_active = datetime.now(timezone.utc)
+        self._save_meta()
+
+    def _append_records(self, records: list[SessionRecord]) -> None:
+        owned_file: IO[str] | None = None
+        try:
+            target = self._file
+            if target is None:
+                jsonl_path = self._sessions_dir / f"{self.session_id}.jsonl"
+                descriptor = os.open(
+                    jsonl_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o600,
+                )
+                if os.name != "nt":
+                    os.fchmod(descriptor, 0o600)
+                owned_file = os.fdopen(descriptor, "a", encoding="utf-8")
+                target = owned_file
+            for record in records:
+                target.write(record.to_jsonl() + "\n")
+            target.flush()
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("Unable to append observational session JSONL: %s", exc)
+        finally:
+            if owned_file is not None:
+                owned_file.close()
+
+    def _save_meta(self) -> None:
+        try:
+            self.meta.save(self._sessions_dir / f"{self.session_id}.meta")
+        except OSError as exc:
+            log.warning("Unable to update session catalog metadata: %s", exc)
 
     def close(self) -> None:
-        if self._file and not self._file.closed:
+        if self._file is not None and not self._file.closed:
             self._file.flush()
             self._file.close()
 
@@ -458,9 +596,7 @@ async def generate_session_summary(
 
     collected = ""
     try:
-        async for event in client.stream(
-            summary_conv, system=SESSION_SUMMARY_PROMPT
-        ):
+        async for event in client.stream(summary_conv, system=SESSION_SUMMARY_PROMPT):
             if isinstance(event, TextDelta):
                 collected += event.text
             elif isinstance(event, StreamEnd):
@@ -485,23 +621,18 @@ def _generate_session_id() -> str:
 class SessionManager:
     def __init__(self, work_dir: str) -> None:
         self._sessions_dir = Path(work_dir) / SESSIONS_DIR
-        self._sessions_dir.mkdir(parents=True, exist_ok=True)
-
+        _ensure_private_directory(self._sessions_dir)
 
     def create(self) -> Session:
         session_id = _generate_session_id()
-        jsonl_path = self._sessions_dir / f"{session_id}.jsonl"
         meta = SessionMeta(id=session_id)
         meta.save(self._sessions_dir / f"{session_id}.meta")
-
-        file = open(jsonl_path, "a", encoding="utf-8")  # noqa: SIM115
         return Session(
             session_id=session_id,
-            file=file,
+            file=None,
             meta=meta,
             sessions_dir=self._sessions_dir,
         )
-
 
     def list(self) -> list[SessionMeta]:
         metas: list[SessionMeta] = []
@@ -513,56 +644,28 @@ class SessionManager:
         return metas
 
     def resume(self, session_id: str) -> ResumeResult | None:
-        jsonl_path = self._sessions_dir / f"{session_id}.jsonl"
-        meta_path = self._sessions_dir / f"{session_id}.meta"
-
-        if not jsonl_path.exists():
+        if not _is_valid_session_id(session_id):
             return None
-
+        meta_path = self._sessions_dir / f"{session_id}.meta"
         meta = SessionMeta.load(meta_path)
         if meta is None:
             return None
-
-        records: list[SessionRecord] = []
-        with open(jsonl_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                record = SessionRecord.from_jsonl(line)
-                if record is not None:
-                    records.append(record)
-
-        # 重建压缩后的状态：仅从最后一个 compact_boundary 开始重放。
-        # 该标记之前的 record 是已被摘要过的原始前缀——保留在磁盘上供审计，
-        # 但不再重放。标记本身内联了摘要 + 原样 keep 尾部，标记之后追加的
-        # 普通消息（续写）照常重放。没有 boundary 则全量重放（兼容旧 session）。
-        last_boundary = -1
-        for i, rec in enumerate(records):
-            if rec.type == RecordType.COMPACT_BOUNDARY:
-                last_boundary = i
-        if last_boundary >= 0:
-            records = records[last_boundary:]
-
-        valid_count = validate_message_chain(records)
-        records = records[:valid_count]
-        messages = records_to_messages(records)
-
-        file = open(jsonl_path, "a", encoding="utf-8")  # noqa: SIM115
         session = Session(
             session_id=session_id,
-            file=file,
+            file=None,
             meta=meta,
             sessions_dir=self._sessions_dir,
         )
 
         return ResumeResult(
             session=session,
-            messages=messages,
+            messages=[],
             last_active=meta.last_active,
         )
 
     def delete(self, session_id: str) -> bool:
+        if not _is_valid_session_id(session_id):
+            return False
         jsonl_path = self._sessions_dir / f"{session_id}.jsonl"
         meta_path = self._sessions_dir / f"{session_id}.meta"
 
@@ -576,13 +679,45 @@ class SessionManager:
         return deleted
 
     def cleanup(self, max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
-        removed = 0
+        """Remove expired catalog files only.
 
+        Production callers should use ``cleanup_expired_sessions`` so the
+        authoritative LangGraph checkpoint is deleted first.
+        """
+        expired = self.expired_session_ids(max_age_days)
+        return sum(1 for session_id in expired if self.delete(session_id))
+
+    def expired_session_ids(
+        self, max_age_days: int = DEFAULT_MAX_AGE_DAYS
+    ) -> list[str]:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+        expired: list[str] = []
         for meta_path in list(self._sessions_dir.glob("*.meta")):
             meta = SessionMeta.load(meta_path)
-            if meta is not None and meta.last_active < cutoff:
-                self.delete(meta.id)
-                removed += 1
+            if (
+                meta is not None
+                and _is_valid_session_id(meta.id)
+                and meta.last_active < cutoff
+            ):
+                expired.append(meta.id)
+        return expired
 
-        return removed
+
+async def cleanup_expired_sessions(
+    manager: SessionManager,
+    runtime: Any,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+) -> int:
+    """Delete checkpoint state before removing its human-readable catalog."""
+
+    removed = 0
+    for session_id in manager.expired_session_ids(max_age_days):
+        try:
+            deleted_checkpoint = await runtime.delete_session(session_id)
+        except Exception as exc:  # noqa: BLE001 - preserve catalog on storage failure
+            log.warning("Unable to delete expired checkpoint %s: %s", session_id, exc)
+            continue
+        if deleted_checkpoint and manager.delete(session_id):
+            removed += 1
+
+    return removed

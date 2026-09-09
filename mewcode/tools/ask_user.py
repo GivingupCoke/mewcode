@@ -4,9 +4,6 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
-import asyncio
-from typing import Any
-
 from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolResult
@@ -28,18 +25,6 @@ class AskUserParams(BaseModel):
     )
 
 
-class AskUserEvent:
-
-
-    def __init__(
-        self,
-        questions: list[dict[str, Any]],
-        future: asyncio.Future[dict[str, str]],
-    ) -> None:
-        self.questions = questions
-        self.future = future
-
-
 class AskUserTool(Tool):
     name = "AskUserQuestion"
     description = (
@@ -54,29 +39,12 @@ class AskUserTool(Tool):
     should_defer = True
 
 
-    def __init__(self) -> None:
-        self._pending_event: AskUserEvent | None = None
-
     async def execute(self, params: AskUserParams) -> ToolResult:
-        questions_data = [q.model_dump() for q in params.questions]
-
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[dict[str, str]] = loop.create_future()
-
-        self._pending_event = AskUserEvent(questions=questions_data, future=future)
-
-        try:
-            answers = await asyncio.wait_for(future, timeout=300)
-        except asyncio.TimeoutError:
-            return ToolResult(
-                output="User did not respond within 5 minutes", is_error=True
-            )
-        finally:
-            self._pending_event = None
-
-        lines = []
-        for q in params.questions:
-            answer = answers.get(q.name, "(no answer)")
-            lines.append(f"{q.name}: {answer}")
-
-        return ToolResult(output="\n".join(lines))
+        del params
+        return ToolResult(
+            output=(
+                "AskUserQuestion must be executed inside the LangGraph runtime "
+                "so the request can be checkpointed and resumed."
+            ),
+            is_error=True,
+        )

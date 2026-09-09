@@ -1,0 +1,988 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+from pydantic import BaseModel
+
+from mewcode.hooks import ToolRejectedError
+from mewcode.langgraph_runtime import (
+    MewCodeSecureToolNode,
+    build_mewcode_graph,
+    langchain_tools_from_registry,
+)
+from mewcode.langgraph_runtime.tools import _serialize_execution_context
+from mewcode.permissions import Decision, PermissionMode
+from mewcode.tools import ToolRegistry
+from mewcode.tools.ask_user import AskUserTool
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+
+
+class _CountParams(BaseModel):
+    count: int
+
+
+class _RecordingTool(Tool):
+    name = "Record"
+    description = "Record a canonical integer."
+    params_model = _CountParams
+    category = "write"
+
+    def __init__(self, calls: list[tuple[str, Any]]) -> None:
+        self.calls = calls
+
+    async def execute(self, params: _CountParams) -> ToolResult:
+        raise AssertionError("secure execution must use execute_authorized")
+
+    async def execute_authorized(
+        self,
+        params: _CountParams,
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
+        self.calls.append(("execute", (params.count, context)))
+        return ToolResult(output=f"recorded:{params.count}")
+
+
+class _RecordingHooks:
+    def __init__(
+        self,
+        calls: list[tuple[str, Any]],
+        *,
+        reject: bool = False,
+    ) -> None:
+        self.calls = calls
+        self.reject = reject
+
+    async def run_pre_tool_hooks(self, ctx):
+        self.calls.append(("pre_hook", ctx.tool_args))
+        if self.reject:
+            return ToolRejectedError(ctx.tool_name, "blocked", "test-hook")
+        return None
+
+    async def run_hooks(self, event: str, ctx) -> None:
+        self.calls.append((event, ctx.tool_args))
+
+    def drain_notifications(self) -> list[Any]:
+        return []
+
+
+class _RecordingChecker:
+    mode = PermissionMode.DEFAULT
+
+    def __init__(
+        self,
+        calls: list[tuple[str, Any]],
+        *,
+        effect: str = "allow",
+        working_directory: str = "/workspace",
+    ) -> None:
+        self.calls = calls
+        self.effect = effect
+        self.working_directory = working_directory
+
+    def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+        self.calls.append(("permission", arguments))
+        return Decision(
+            self.effect,  # type: ignore[arg-type]
+            "test decision",
+            ToolExecutionContext(working_directory=self.working_directory),
+        )
+
+
+def test_checkpoint_context_excludes_environment_values() -> None:
+    context = ToolExecutionContext.from_environment(
+        {"OPENAI_API_KEY": "checkpoint-secret-value"},
+        working_directory="/workspace",
+    )
+
+    serialized = _serialize_execution_context(context)
+
+    assert serialized is not None
+    assert "checkpoint-secret-value" not in repr(serialized)
+    assert serialized["environment_names"] == ["OPENAI_API_KEY"]
+
+
+def _tool_call(count: Any = "7") -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[{"id": "call-1", "name": "Record", "args": {"count": count}}],
+    )
+
+
+@pytest.mark.asyncio
+async def test_secure_tool_node_preserves_mewcode_lifecycle_order() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),  # type: ignore[arg-type]
+        execution_scope_id="graph-scope",
+    )
+
+    update = await node({"messages": [_tool_call()]})
+
+    assert [name for name, _ in calls] == [
+        "pre_hook",
+        "permission",
+        "permission",
+        "execute",
+        "post_tool_use",
+    ]
+    assert calls[0][1] == {"count": 7}
+    assert calls[1][1] == {"count": 7}
+    assert calls[2][1] == {"count": 7}
+    count, context = calls[3][1]
+    assert count == 7
+    assert context.execution_scope_id == "graph-scope"
+    message = update["messages"][0]
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == "call-1"
+    assert message.content == "recorded:7"
+    assert message.status == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_by", ["hook", "permission"])
+async def test_secure_tool_node_fails_closed_before_execution(blocked_by: str) -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RecordingChecker(
+            calls,
+            effect="deny" if blocked_by == "permission" else "allow",
+        ),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(
+            calls,
+            reject=blocked_by == "hook",
+        ),  # type: ignore[arg-type]
+    )
+
+    update = await node({"messages": [_tool_call()]})
+
+    assert "execute" not in [name for name, _ in calls]
+    assert "post_tool_use" not in [name for name, _ in calls]
+    message = update["messages"][0]
+    assert isinstance(message, ToolMessage)
+    assert message.status == "error"
+    expected = "Hook rejected" if blocked_by == "hook" else "Permission denied"
+    assert expected in str(message.content)
+
+
+@pytest.mark.asyncio
+async def test_secure_tool_node_requires_explicit_approval_for_ask() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    async def approve(request) -> str:
+        calls.append(("approval", request.tool_name))
+        return "allow"
+
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RecordingChecker(calls, effect="ask"),  # type: ignore[arg-type]
+        approval_handler=approve,
+    )
+
+    update = await node({"messages": [_tool_call()]})
+
+    assert [name for name, _ in calls] == [
+        "permission",
+        "approval",
+        "permission",
+        "execute",
+    ]
+    assert update["messages"][0].status == "success"
+
+
+@pytest.mark.asyncio
+async def test_secure_tool_node_revalidates_dynamic_state_after_approval() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    async def approve(_request) -> str:
+        registry.disable("Record")
+        return "allow"
+
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RecordingChecker(calls, effect="ask"),  # type: ignore[arg-type]
+        approval_handler=approve,
+    )
+
+    update = await node({"messages": [_tool_call()]})
+
+    assert "execute" not in [name for name, _ in calls]
+    assert update["messages"][0].status == "error"
+    assert "unavailable" in str(update["messages"][0].content).lower()
+
+
+@pytest.mark.asyncio
+async def test_only_concurrency_safe_tools_execute_in_parallel() -> None:
+    class _ParallelTool(_RecordingTool):
+        name = "Parallel"
+        category = "read"
+        is_concurrency_safe = True
+
+        def __init__(self) -> None:
+            super().__init__([])
+            self.started = 0
+            self.both_started = asyncio.Event()
+
+        async def execute_authorized(self, params, context=None) -> ToolResult:
+            self.started += 1
+            if self.started == 2:
+                self.both_started.set()
+            await asyncio.wait_for(self.both_started.wait(), timeout=1)
+            return ToolResult(str(params.count))
+
+    tool = _ParallelTool()
+    registry = ToolRegistry()
+    registry.register(tool)
+    node = MewCodeSecureToolNode(registry)
+    message = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "call-1", "name": "Parallel", "args": {"count": 1}},
+            {"id": "call-2", "name": "Parallel", "args": {"count": 2}},
+        ],
+    )
+
+    update = await node({"messages": [message]})
+
+    assert tool.started == 2
+    assert [item.content for item in update["messages"]] == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_langchain_tool_adapters_execute_allowed_tools_securely() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    [adapter] = langchain_tools_from_registry(
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),  # type: ignore[arg-type]
+    )
+
+    assert adapter.name == "Record"
+    assert adapter.args_schema is _CountParams
+    result = await adapter.ainvoke({"count": 1})
+    assert result == "recorded:1"
+    assert [name for name, _ in calls] == [
+        "pre_hook",
+        "permission",
+        "permission",
+        "execute",
+        "post_tool_use",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mewcode_graph_runs_model_tool_model_cycle() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.bound_tools = []
+            self.invocations = 0
+
+        def bind_tools(self, tools, **kwargs):
+            del kwargs
+            self.bound_tools = tools
+            return self
+
+        async def ainvoke(self, messages):
+            self.invocations += 1
+            if self.invocations == 1:
+                return _tool_call(3)
+            assert isinstance(messages[-1], ToolMessage)
+            return AIMessage(content=f"final:{messages[-1].content}")
+
+    model = _ScriptedModel()
+    graph = build_mewcode_graph(
+        model,
+        registry,
+    )
+
+    result = await graph.ainvoke({"messages": [HumanMessage(content="record 3")]})
+
+    assert [tool.name for tool in model.bound_tools] == ["Record"]
+    assert model.invocations == 2
+    assert result["messages"][-1].content == "final:recorded:3"
+
+
+@pytest.mark.asyncio
+async def test_model_sees_tool_registered_during_same_agent_run() -> None:
+    class _EmptyParams(BaseModel):
+        pass
+
+    dynamic_calls: list[str] = []
+    registry = ToolRegistry()
+
+    class _DynamicTool(Tool):
+        name = "NewTool"
+        description = "A tool registered while the agent is already running."
+        params_model = _EmptyParams
+        category = "read"
+
+        async def execute(self, params: _EmptyParams) -> ToolResult:
+            del params
+            dynamic_calls.append(self.name)
+            return ToolResult("dynamic tool executed")
+
+    class _LoadSkillTools(Tool):
+        name = "LoadSkillTools"
+        description = "Register a skill's executable tools."
+        params_model = _EmptyParams
+        category = "read"
+
+        async def execute(self, params: _EmptyParams) -> ToolResult:
+            del params
+            registry.register(_DynamicTool())
+            return ToolResult("registered NewTool")
+
+    class _DynamicToolModel:
+        def __init__(self) -> None:
+            self.bound_tools: list[Any] = []
+            self.bound_snapshots: list[list[str]] = []
+            self.invocations = 0
+
+        def bind_tools(self, tools, **kwargs):
+            del kwargs
+            self.bound_tools = list(tools)
+            self.bound_snapshots.append([tool.name for tool in tools])
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del kwargs
+            self.invocations += 1
+            visible_names = [tool.name for tool in self.bound_tools]
+            if self.invocations == 1:
+                assert visible_names == ["LoadSkillTools"]
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "load-skill", "name": "LoadSkillTools", "args": {}}
+                    ],
+                )
+            if self.invocations == 2:
+                assert visible_names == ["LoadSkillTools", "NewTool"]
+                assert isinstance(messages[-1], ToolMessage)
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": "use-new-tool", "name": "NewTool", "args": {}}],
+                )
+            assert isinstance(messages[-1], ToolMessage)
+            return AIMessage(content=str(messages[-1].content))
+
+    registry.register(_LoadSkillTools())
+    model = _DynamicToolModel()
+    graph = build_mewcode_graph(model, registry)
+
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="load and use the skill tool")]}
+    )
+
+    assert dynamic_calls == ["NewTool"]
+    assert model.bound_snapshots == [
+        ["LoadSkillTools"],
+        ["LoadSkillTools", "NewTool"],
+        ["LoadSkillTools", "NewTool"],
+    ]
+    assert result["messages"][-1].content == "dynamic tool executed"
+
+
+@pytest.mark.asyncio
+async def test_create_agent_runtime_interrupts_and_resumes_permission() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **kwargs):
+            del kwargs
+            return self
+
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del kwargs
+            self.invocations += 1
+            if self.invocations == 1:
+                return _tool_call(4)
+            assert isinstance(messages[-1], ToolMessage)
+            return AIMessage(content="done")
+
+    graph = build_mewcode_graph(
+        _ScriptedModel(),
+        registry,
+        permission_checker=_RecordingChecker(calls, effect="ask"),  # type: ignore[arg-type]
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "approval-thread"}}
+
+    first = await graph.ainvoke(
+        {"messages": [HumanMessage(content="record 4")]},
+        config=config,
+    )
+    assert first["__interrupt__"][0].value["kind"] == "permission"
+    assert "execute" not in [name for name, _ in calls]
+
+    resumed = await graph.ainvoke(Command(resume="allow"), config=config)
+
+    assert resumed["messages"][-1].content == "done"
+    assert "execute" in [name for name, _ in calls]
+
+
+@pytest.mark.asyncio
+async def test_restart_drops_sensitive_environment_authorization() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    class _EnvironmentChecker(_RecordingChecker):
+        def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+            self.calls.append(("permission", arguments))
+            return Decision(
+                "ask",
+                "test decision",
+                ToolExecutionContext.from_environment(
+                    {"OPENAI_API_KEY": "must-not-be-checkpointed"},
+                    working_directory="/workspace",
+                ),
+            )
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **kwargs):
+            del kwargs
+            return self
+
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            self.invocations += 1
+            return _tool_call(4) if self.invocations == 1 else AIMessage(content="done")
+
+    checkpointer = InMemorySaver()
+    model = _ScriptedModel()
+    checker = _EnvironmentChecker(calls, effect="ask")
+    config = {"configurable": {"thread_id": "restart-sensitive-context"}}
+    first_graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=checker,  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+    )
+
+    first = await first_graph.ainvoke(
+        {"messages": [HumanMessage(content="record 4")]},
+        config=config,
+    )
+    assert first["__interrupt__"]
+
+    restarted_graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=checker,  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+    )
+    resumed = await restarted_graph.ainvoke(Command(resume="allow"), config=config)
+
+    assert "execute" not in [name for name, _ in calls]
+    tool_message = next(
+        message
+        for message in reversed(resumed["messages"])
+        if isinstance(message, ToolMessage)
+    )
+    assert tool_message.status == "error"
+    assert "environment authorization expired" in str(tool_message.content)
+
+
+@pytest.mark.asyncio
+async def test_permission_is_rechecked_when_an_interrupted_call_resumes() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+
+    class _ModeAwareChecker(_RecordingChecker):
+        def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+            self.effect = "deny" if self.mode is PermissionMode.PLAN else "ask"
+            return super().check(tool, arguments)
+
+    checker = _ModeAwareChecker(calls, effect="ask")
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **kwargs):
+            del kwargs
+            return self
+
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            self.invocations += 1
+            return _tool_call(5) if self.invocations == 1 else AIMessage(content="done")
+
+    graph = build_mewcode_graph(
+        _ScriptedModel(),
+        registry,
+        permission_checker=checker,  # type: ignore[arg-type]
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "permission-recheck-thread"}}
+
+    first = await graph.ainvoke(
+        {"messages": [HumanMessage(content="record 5")]},
+        config=config,
+    )
+    assert first["__interrupt__"][0].value["kind"] == "permission"
+
+    checker.mode = PermissionMode.PLAN
+    resumed = await graph.ainvoke(Command(resume="allow"), config=config)
+
+    assert [name for name, _ in calls].count("permission") == 2
+    assert "execute" not in [name for name, _ in calls]
+    tool_message = next(
+        message
+        for message in reversed(resumed["messages"])
+        if isinstance(message, ToolMessage)
+    )
+    assert tool_message.status == "error"
+    assert "Permission denied" in str(tool_message.content)
+
+
+@pytest.mark.asyncio
+async def test_permission_recheck_uses_the_current_execution_context() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    checker = _RecordingChecker(
+        calls,
+        effect="ask",
+        working_directory="/old-workspace",
+    )
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **kwargs):
+            del kwargs
+            return self
+
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            self.invocations += 1
+            return _tool_call(6) if self.invocations == 1 else AIMessage(content="done")
+
+    graph = build_mewcode_graph(
+        _ScriptedModel(),
+        registry,
+        permission_checker=checker,  # type: ignore[arg-type]
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "execution-context-recheck"}}
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="record 6")]},
+        config=config,
+    )
+
+    checker.effect = "allow"
+    checker.working_directory = "/new-workspace"
+    await graph.ainvoke(Command(resume="allow"), config=config)
+
+    _, (_, context) = next(item for item in calls if item[0] == "execute")
+    assert context.working_directory == "/new-workspace"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [True, False])
+async def test_plan_approval_accepts_mapping_responses(approved: bool) -> None:
+    calls: list[tuple[str, Any]] = []
+
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+        category = "read"
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **kwargs):
+            del kwargs
+            return self
+
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del kwargs
+            self.invocations += 1
+            if self.invocations == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "exit-plan",
+                            "name": "ExitPlanMode",
+                            "args": {"count": 1},
+                        }
+                    ],
+                )
+            assert isinstance(messages[-1], ToolMessage)
+            assert messages[-1].status == ("success" if approved else "error")
+            return AIMessage(content="done")
+
+    registry = ToolRegistry()
+    registry.register(_ExitPlanModeTool(calls))
+    graph = build_mewcode_graph(
+        _ScriptedModel(),
+        registry,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": f"plan-approval-{approved}"}}
+
+    first = await graph.ainvoke(
+        {"messages": [HumanMessage(content="exit plan mode")]},
+        config=config,
+    )
+    assert first["__interrupt__"][0].value["kind"] == "plan_approval"
+
+    resumed = await graph.ainvoke(
+        Command(resume={"approved": approved, "feedback": "revise"}),
+        config=config,
+    )
+
+    assert resumed["messages"][-1].content == "done"
+    assert "execute" not in [name for name, _ in calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "tool_call", "response"),
+    [
+        (
+            AskUserTool(),
+            {
+                "id": "ask-user",
+                "name": "AskUserQuestion",
+                "args": {
+                    "questions": [
+                        {
+                            "type": "text",
+                            "name": "answer",
+                            "message": "Continue?",
+                            "options": [],
+                        }
+                    ]
+                },
+            },
+            {"answer": "yes"},
+        ),
+        (
+            _RecordingTool([]),
+            {
+                "id": "exit-plan",
+                "name": "ExitPlanMode",
+                "args": {"count": 1},
+            },
+            {"approved": True},
+        ),
+    ],
+)
+async def test_interactive_tools_run_post_tool_hook(tool, tool_call, response) -> None:
+    calls: list[tuple[str, Any]] = []
+    if tool_call["name"] == "ExitPlanMode":
+        tool.name = "ExitPlanMode"
+        tool.calls = calls
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **_kwargs):
+            return self
+
+        def bind_tools(self, _tools, **_kwargs):
+            return self
+
+        async def ainvoke(self, _messages, **_kwargs):
+            self.invocations += 1
+            if self.invocations == 1:
+                return AIMessage(content="", tool_calls=[tool_call])
+            return AIMessage(content="done")
+
+    registry = ToolRegistry()
+    registry.register(tool)
+    graph = build_mewcode_graph(
+        _ScriptedModel(),
+        registry,
+        hook_engine=_RecordingHooks(calls),
+        checkpointer=InMemorySaver(),
+    )
+    config = {
+        "configurable": {"thread_id": f"interactive-hook-{tool_call['name']}"}
+    }
+
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="interact")]},
+        config=config,
+    )
+    await graph.ainvoke(Command(resume=response), config=config)
+
+    lifecycle = [name for name, _ in calls if name in {"pre_hook", "post_tool_use"}]
+    assert lifecycle == ["pre_hook", "post_tool_use"]
+
+
+@pytest.mark.asyncio
+async def test_ordered_plan_interrupt_resumes_with_a_rebuilt_graph() -> None:
+    calls: list[tuple[str, Any]] = []
+
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+        category = "read"
+
+    class _ScriptedModel:
+        def __init__(self) -> None:
+            self.invocations = 0
+
+        def bind(self, **_kwargs):
+            return self
+
+        def bind_tools(self, _tools, **_kwargs):
+            return self
+
+        async def ainvoke(self, _messages, **_kwargs):
+            self.invocations += 1
+            if self.invocations == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "record", "name": "Record", "args": {"count": 1}},
+                        {
+                            "id": "exit-plan",
+                            "name": "ExitPlanMode",
+                            "args": {"count": 2},
+                        },
+                    ],
+                )
+            return AIMessage(content="done")
+
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    registry.register(_ExitPlanModeTool(calls))
+    model = _ScriptedModel()
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "rebuilt-ordered-plan"}}
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        checkpointer=checkpointer,
+    )
+
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="record then exit plan mode")]},
+        config=config,
+    )
+    assert [item for item in calls if item[0] == "execute"] == [
+        ("execute", (1, None))
+    ]
+
+    restarted_graph = build_mewcode_graph(
+        model,
+        registry,
+        checkpointer=checkpointer,
+    )
+    resumed = await asyncio.wait_for(
+        restarted_graph.ainvoke(Command(resume={"approved": True}), config=config),
+        timeout=1,
+    )
+
+    assert resumed["messages"][-1].content == "done"
+    assert [item for item in calls if item[0] == "execute"] == [
+        ("execute", (1, None))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_agent_preserves_order_around_unsafe_tool_batches() -> None:
+    order: list[str] = []
+    release_safe = asyncio.Event()
+
+    class _SafeTool(_RecordingTool):
+        name = "Safe"
+        category = "read"
+        is_concurrency_safe = True
+
+        async def execute_authorized(self, params, context=None) -> ToolResult:
+            order.append(f"safe-start:{params.count}")
+            if params.count in {1, 2}:
+                if sum(item.startswith("safe-start") for item in order) == 2:
+                    release_safe.set()
+                await release_safe.wait()
+                await asyncio.sleep(0.02)
+            order.append(f"safe-end:{params.count}")
+            return ToolResult(str(params.count))
+
+    class _UnsafeTool(_RecordingTool):
+        name = "Unsafe"
+        is_concurrency_safe = False
+
+        async def execute_authorized(self, params, context=None) -> ToolResult:
+            order.append("unsafe")
+            return ToolResult(str(params.count))
+
+    registry = ToolRegistry()
+    registry.register(_SafeTool([]))
+    registry.register(_UnsafeTool([]))
+
+    class _BatchModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def bind(self, **kwargs):
+            del kwargs
+            return self
+
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            self.calls += 1
+            if self.calls > 1:
+                return AIMessage(content="done")
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "s1", "name": "Safe", "args": {"count": 1}},
+                    {"id": "s2", "name": "Safe", "args": {"count": 2}},
+                    {"id": "u", "name": "Unsafe", "args": {"count": 3}},
+                    {"id": "s3", "name": "Safe", "args": {"count": 4}},
+                ],
+            )
+
+    graph = build_mewcode_graph(_BatchModel(), registry)
+    await graph.ainvoke({"messages": [HumanMessage(content="run batch")]})
+
+    unsafe_index = order.index("unsafe")
+    assert all(order.index(f"safe-end:{value}") < unsafe_index for value in (1, 2))
+    assert unsafe_index < order.index("safe-start:4")
+
+
+@pytest.mark.asyncio
+async def test_invalid_parameters_stop_before_hooks_and_permissions() -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),  # type: ignore[arg-type]
+    )
+
+    update = await node({"messages": [_tool_call("not-an-integer")]})
+
+    assert calls == []
+    assert update["messages"][0].status == "error"
+    assert "Parameter validation error" in str(update["messages"][0].content)
+
+
+@pytest.mark.asyncio
+async def test_file_worker_tool_requires_execution_scope_initializer() -> None:
+    class _Worker:
+        async def create_scope(self) -> None:
+            pass
+
+    calls: list[tuple[str, Any]] = []
+    tool = _RecordingTool(calls)
+    tool._file_worker = _Worker()  # type: ignore[attr-defined]
+    registry = ToolRegistry()
+    registry.register(tool)
+
+    update = await MewCodeSecureToolNode(registry)({"messages": [_tool_call()]})
+
+    assert calls == []
+    assert update["messages"][0].status == "error"
+    assert "execution scope initializer" in str(update["messages"][0].content)
+
+
+@pytest.mark.asyncio
+async def test_execution_scope_initialization_failure_is_a_tool_error() -> None:
+    class _Worker:
+        async def create_scope(self) -> None:
+            pass
+
+    calls: list[tuple[str, Any]] = []
+    tool = _RecordingTool(calls)
+    tool._file_worker = _Worker()  # type: ignore[attr-defined]
+    registry = ToolRegistry()
+    registry.register(tool)
+
+    async def fail_scope(tool, context) -> None:
+        raise RuntimeError("scope unavailable")
+
+    node = MewCodeSecureToolNode(
+        registry,
+        execution_scope_initializer=fail_scope,
+    )
+
+    update = await node({"messages": [_tool_call()]})
+
+    assert calls == []
+    assert update["messages"][0].status == "error"
+    assert "Execution scope initialization failed: scope unavailable" in str(
+        update["messages"][0].content
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_event_does_not_duplicate_unbounded_tool_output() -> None:
+    class _LargeOutputTool(_RecordingTool):
+        async def execute_authorized(self, params, context=None) -> ToolResult:
+            return ToolResult("x" * 5000)
+
+    registry = ToolRegistry()
+    registry.register(_LargeOutputTool([]))
+
+    update = await MewCodeSecureToolNode(registry)({"messages": [_tool_call()]})
+
+    assert len(update["messages"][0].content) == 5000
+    event = update["tool_events"][0]
+    assert "output" not in event
+    assert event["output_preview"] == "x" * 1000

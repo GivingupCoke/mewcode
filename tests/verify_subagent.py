@@ -424,10 +424,10 @@ def verify_permission():
 # ---------------------------------------------------------------------------
 def verify_agent_fields():
     print("\n== 9. Agent 扩展字段 ==")
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
     from unittest.mock import MagicMock
 
-    agent = Agent(
+    agent = LangChainRuntimeAgent(
         client=MagicMock(),
         registry=ToolRegistry(),
         protocol="anthropic",

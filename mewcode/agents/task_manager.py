@@ -9,13 +9,14 @@ import inspect
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
+    from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
 
@@ -32,13 +33,13 @@ class ProgressInfo:
 class BackgroundTask:
     id: str
     name: str
-    agent: Agent
+    agent: RuntimeAgent
     task: str
     status: str = "running"
     result: str = ""
     start_time: float = field(default_factory=time.monotonic)
     end_time: float | None = None
-    cancel: Callable[[], None] | None = None
+    cancel: Callable[[], bool] | None = None
     progress: ProgressInfo = field(default_factory=ProgressInfo)
 
 
@@ -55,7 +56,25 @@ class TaskManager:
         self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
 
     @staticmethod
-    async def _close_agent_scope(agent: Agent, status: str = "completed") -> None:
+    async def _close_agent_scope(
+        agent: RuntimeAgent, status: str = "completed"
+    ) -> None:
+        close_agent = getattr(agent, "close", None)
+        if callable(close_agent):
+            try:
+                close_signature = inspect.signature(close_agent)
+            except (TypeError, ValueError):
+                close_signature = None
+            if close_signature is None or "status" in close_signature.parameters:
+                try:
+                    result = close_agent(status=status)
+                    if inspect.isawaitable(result):
+                        await result
+                    return
+                except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+                    log.warning("Could not close background Agent: %s", exc)
+                    return
+
         close_scope = getattr(agent, "close_execution_scope", None)
         if not callable(close_scope):
             return
@@ -78,13 +97,13 @@ class TaskManager:
                 result = close_scope(status=status)
             if inspect.isawaitable(result):
                 await result
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - cleanup is best effort
             log.warning("Could not close background Agent execution scope: %s", exc)
 
 
     def launch(
         self,
-        agent: Agent,
+        agent: RuntimeAgent,
         task: str,
         name: str = "",
         fork_conversation: Any = None,
@@ -178,7 +197,7 @@ class TaskManager:
 
     def adopt_running(
         self,
-        agent: Agent,
+        agent: RuntimeAgent,
         task_description: str,
         partial_result: str = "",
         name: str = "",

@@ -4,9 +4,11 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -61,12 +63,11 @@ SESSION_SUBDIR = ".mewcode/session/tool-results"
 
 @dataclass
 class CompactBoundary:
-    """Layer 2 压缩的结构化结果，上交给 session 层处理。
+    """Layer 2 压缩的结构化结果，上交给 session 日志层记录。
 
     `summary` 是大模型对被摘要前缀生成的摘要；`keep` 是 auto_compact 原样保留、
-    未做改动的近期尾部消息。session 层（持有 sessionId / 文件句柄）会把二者一起
-    内联进一条 compact_boundary 记录，这样 resume 时就能重建压缩后的状态。
-    用这种方式把写操作解耦出去，能让 auto_compact 保持纯粹、不依赖任何 session。
+    未做改动的近期尾部消息。session 层可把二者写入便于人工检查的
+    compact_boundary 记录；恢复始终读取 LangGraph SQLite checkpoint。
     """
 
     summary: str
@@ -117,8 +118,16 @@ def append_replacement_records(
 ) -> None:
     if not records:
         return
+    session_dir = _ensure_private_directory(session_dir)
     path = session_dir / REPLACEMENT_RECORDS_FILENAME
-    with path.open("a", encoding="utf-8") as f:
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+        0o600,
+    )
+    if os.name != "nt":
+        os.fchmod(descriptor, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps({
                 "kind": r.kind,
@@ -171,16 +180,26 @@ def reconstruct_replacement_state(
 # Session 目录管理
 # ---------------------------------------------------------------------------
 
-def ensure_session_dir(work_dir: str) -> Path:
+def _ensure_private_directory(path: Path) -> Path:
+    path = path.expanduser().resolve(strict=False)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+    return path
+
+
+def ensure_session_dir(work_dir: str, session_id: str | None = None) -> Path:
     session_dir = Path(work_dir) / SESSION_SUBDIR
-    session_dir.mkdir(parents=True, exist_ok=True)
-    return session_dir
+    if session_id:
+        session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+        session_dir /= session_key
+    return _ensure_private_directory(session_dir)
 
 
 def cleanup_tool_results(session_dir: Path) -> None:
     if session_dir.exists():
         shutil.rmtree(session_dir)
-        session_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_directory(session_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -188,14 +207,43 @@ def cleanup_tool_results(session_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def persist_tool_result(tool_use_id: str, content: str, session_dir: Path) -> Path:
-    file_path = session_dir / f"{tool_use_id}.txt"
+    session_dir = _ensure_private_directory(session_dir)
+    digest = hashlib.sha256()
+    digest.update(tool_use_id.encode("utf-8", errors="surrogatepass"))
+    digest.update(b"\0")
+    digest.update(content.encode("utf-8", errors="surrogatepass"))
+    file_path = session_dir / f"{digest.hexdigest()}.txt"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".tool-result-", dir=session_dir
+    )
+    temporary_path = Path(temporary_name)
     try:
-        fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if os.name != "nt":
+            os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as f:
             f.write(content)
-    except FileExistsError:
-        pass
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, file_path)
+        if os.name != "nt":
+            os.chmod(file_path, 0o600)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     return file_path
+
+
+def _persisted_preview_path(content: str, session_dir: Path) -> Path | None:
+    marker = "完整内容已保存到：\n"
+    if not content.startswith(PERSISTED_TAG) or marker not in content:
+        return None
+    raw_path = content.split(marker, 1)[1].split("\n", 1)[0]
+    try:
+        candidate = Path(raw_path).expanduser().resolve(strict=False)
+        root = session_dir.expanduser().resolve(strict=False)
+        candidate.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return candidate
 
 
 def make_persisted_preview(content: str, file_path: Path) -> str:
@@ -307,7 +355,21 @@ def apply_tool_result_budget(
 
         for tr in msg.tool_results:
             if tr.tool_use_id in state.replacements:
-                decisions[tr.tool_use_id] = state.replacements[tr.tool_use_id]
+                replacement = state.replacements[tr.tool_use_id]
+                persisted_path = _persisted_preview_path(replacement, session_dir)
+                if persisted_path is not None and not persisted_path.is_file():
+                    persisted_path = persist_tool_result(
+                        tr.tool_use_id, tr.content, session_dir
+                    )
+                    replacement = make_persisted_preview(tr.content, persisted_path)
+                    state.replacements[tr.tool_use_id] = replacement
+                    new_records.append(
+                        ContentReplacementRecord(
+                            tool_use_id=tr.tool_use_id,
+                            replacement=replacement,
+                        )
+                    )
+                decisions[tr.tool_use_id] = replacement
             elif tr.tool_use_id in state.seen_ids:
                 decisions[tr.tool_use_id] = tr.content
             elif tr.content.startswith(PERSISTED_TAG):
@@ -791,7 +853,7 @@ async def auto_compact(
 
     for attempt in range(max_retries):
         try:
-            from mewcode.tools.base import StreamEnd, StreamEvent, TextDelta
+            from mewcode.tools.base import StreamEnd, TextDelta
 
             collected_text = ""
             async for event in client.stream(summary_conv, system=SUMMARY_PROMPT):
@@ -840,7 +902,6 @@ async def auto_compact(
     # 不清零会导致 current_tokens() 对增量的估算出错。
     # 下一次 API 响应会基于重建后的 history 重新锚定。
     conversation.replace_history(new_messages)
-    cleanup_tool_results(session_dir)
 
     if breaker is not None:
         breaker.record_success()

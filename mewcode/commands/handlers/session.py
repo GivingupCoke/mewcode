@@ -12,7 +12,7 @@ from mewcode.memory.session import build_time_gap_message
 
 async def handle_session(ctx: CommandContext) -> None:
     sm = ctx.session_manager
-    if sm is None:
+    if sm is None or ctx.agent is None:
         ctx.ui.add_system_message("会话管理器未初始化")
         return
 
@@ -70,34 +70,45 @@ async def handle_session(ctx: CommandContext) -> None:
         if result is None:
             ctx.ui.add_system_message(f"会话未找到: {session_id}")
             return
+        if not await ctx.agent.has_session(session_id):
+            result.session.close()
+            ctx.ui.add_system_message(
+                f"会话无法恢复: {session_id}（SQLite 历史记录不存在）"
+            )
+            return
         if ctx.session:
             ctx.session.close()
+        await ctx.agent.replace_session(
+            session_id,
+            input_tokens=result.session.meta.input_tokens,
+            output_tokens=result.session.meta.output_tokens,
+        )
         ctx.config["set_session"](result.session)
-        conv = ConversationManager()
-        for msg in result.messages:
-            conv.history.append(msg)
-        time_gap_message = build_time_gap_message(result.last_active)
-        if time_gap_message is not None:
-            conv.history.append(time_gap_message)
+        conv = await ctx.agent.restore_conversation()
         ctx.config["set_conversation"](conv)
-        if ctx.agent:
-            ctx.agent._loop_count = 0
-        await ctx.config["render_restored"](result.messages)
-        if time_gap_message is not None:
-            ctx.ui.add_system_message(time_gap_message.content)
+        await ctx.config["render_restored"](conv.history)
         ctx.ui.add_system_message(
             f"会话已恢复: {session_id} ({result.session.meta.message_count} msgs)"
         )
+        if await ctx.agent.has_pending_interrupt():
+            resume_interrupted = ctx.config.get("resume_interrupted")
+            if not callable(resume_interrupted):
+                raise RuntimeError("当前界面无法恢复会话中未完成的审批")
+            ctx.ui.add_system_message("检测到未完成的审批，正在恢复原请求")
+            await resume_interrupted(conv)
+        time_gap_message = build_time_gap_message(result.last_active)
+        if time_gap_message is not None:
+            conv.history.append(time_gap_message)
+            ctx.ui.add_system_message(time_gap_message.content)
 
 
     elif sub == "new":
         if ctx.session:
             ctx.session.close()
         new_session = sm.create()
+        await ctx.agent.replace_session(new_session.session_id)
         ctx.config["set_session"](new_session)
         ctx.config["set_conversation"](ConversationManager())
-        if ctx.agent:
-            ctx.agent._loop_count = 0
         ctx.config["clear_chat"]()
         ctx.ui.add_system_message(f"新会话已创建: {new_session.session_id}")
 
@@ -109,7 +120,8 @@ async def handle_session(ctx: CommandContext) -> None:
         if ctx.session and ctx.session.session_id == session_id:
             ctx.ui.add_system_message("不能删除当前活跃的会话。")
             return
-        if sm.delete(session_id):
+        deleted_graph = await ctx.agent.delete_session(session_id)
+        if sm.delete(session_id) or deleted_graph:
             ctx.ui.add_system_message(f"会话已删除: {session_id}")
         else:
             ctx.ui.add_system_message(f"会话未找到: {session_id}")

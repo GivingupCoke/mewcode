@@ -15,13 +15,14 @@ async def handle_clear(ctx: CommandContext) -> None:
 
     if ctx.session_manager:
         new_session = ctx.session_manager.create()
+        if ctx.agent:
+            await ctx.agent.replace_session(new_session.session_id)
         ctx.config["set_session"](new_session)
 
 
     ctx.config["set_conversation"](ConversationManager())
 
     if ctx.agent:
-        ctx.agent._loop_count = 0
         ctx.agent.clear_active_skills()
 
     ctx.config["clear_chat"]()
@@ -36,4 +37,3 @@ CLEAR_COMMAND = Command(
     type=CommandType.LOCAL_UI,
     handler=handle_clear,
 )
-

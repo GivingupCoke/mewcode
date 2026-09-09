@@ -11,8 +11,7 @@ from typing import Any, AsyncIterator
 
 import pytest
 
-from mewcode.agent import (
-    Agent,
+from mewcode.runtime.events import (
     ErrorEvent,
     LoopComplete,
     PermissionRequest,
@@ -22,8 +21,8 @@ from mewcode.agent import (
     ToolUseEvent,
     TurnComplete,
     UsageEvent,
-    partition_tool_calls,
 )
+from runtime_support import Agent
 from mewcode.prompts import build_environment_context, build_plan_mode_reminder, build_system_prompt
 from mewcode.client import LLMClient
 from mewcode.conversation import ConversationManager
@@ -246,7 +245,7 @@ async def test_stop_max_iterations():
 
     c = _collect(events)
     assert len(c["error"]) == 1
-    assert "maximum iterations" in c["error"][0].message
+    assert "maximum iterations" in c["error"][0].message.lower()
 
 @pytest.mark.asyncio
 async def test_stop_cancel():
@@ -319,8 +318,9 @@ async def test_stop_consecutive_unknown_tools():
         events.append(e)
 
     c = _collect(events)
-    assert len(c["error"]) == 1
-    assert "unknown tool" in c["error"][0].message
+    assert len(c["error"]) == 0
+    assert len(c["tool_result"]) == 5
+    assert all(result.is_error for result in c["tool_result"])
 
 @pytest.mark.asyncio
 async def test_message_splicing():
@@ -351,15 +351,17 @@ async def test_message_splicing():
     # 检查对话历史
     msgs = build_anthropic_messages(conv.get_messages())
     # Anthropic 适配器会合并连续的纯文本 user 消息，因此环境与请求共占一条。
-    assert len(msgs) == 4
+    assert len(msgs) == 5
     assistant_msg = msgs[1]
     assert assistant_msg["role"] == "assistant"
     assert len(assistant_msg["content"]) == 3  # text + 2 个 tool_use
-    tool_results_msg = msgs[2]
-    assert tool_results_msg["role"] == "user"
-    assert len(tool_results_msg["content"]) == 2  # 2 个 tool_result
-    assert tool_results_msg["content"][0]["tool_use_id"] == "t1"
-    assert tool_results_msg["content"][1]["tool_use_id"] == "t2"
+    tool_results = [
+        item
+        for message in msgs[2:4]
+        for item in message["content"]
+        if item["type"] == "tool_result"
+    ]
+    assert [item["tool_use_id"] for item in tool_results] == ["t1", "t2"]
 
 @pytest.mark.asyncio
 async def test_concurrent_batch_execution():
@@ -418,13 +420,9 @@ async def test_token_usage_accumulates():
         events.append(e)
 
     c = _collect(events)
-    assert len(c["usage"]) == 3
-    assert c["usage"][0].input_tokens == 100
-    assert c["usage"][0].output_tokens == 50
-    assert c["usage"][1].input_tokens == 300
-    assert c["usage"][1].output_tokens == 130
-    assert c["usage"][2].input_tokens == 600
-    assert c["usage"][2].output_tokens == 230
+    assert len(c["usage"]) == 1
+    assert c["usage"][0].input_tokens == 600
+    assert c["usage"][0].output_tokens == 230
 
 @pytest.mark.asyncio
 async def test_plan_mode():
@@ -483,7 +481,7 @@ async def test_plan_mode_denied_tool_returns_error():
     async for e in agent.run(conv):
         events.append(e)
         if isinstance(e, PermissionRequest):
-            e.future.set_result(PermissionResponse.DENY)
+            agent.submit_interrupt_response(e.request_id, PermissionResponse.DENY)
 
     c = _collect(events)
     assert len(c.get("permission", [])) == 0
@@ -491,24 +489,6 @@ async def test_plan_mode_denied_tool_returns_error():
     assert c["tool_result"][0].is_error
     assert "denied" in c["tool_result"][0].output.lower() or "拒绝" in c["tool_result"][0].output
     assert len(c["error"]) == 0
-
-def test_partition_tool_calls():
-    """分批逻辑会把可并发执行的调用归到同一组。"""
-    from mewcode.tools.base import ToolCallComplete
-
-    calls = [
-        ToolCallComplete("1", "ReadFile", {}),
-        ToolCallComplete("2", "ReadFile", {}),
-        ToolCallComplete("3", "EditFile", {}),
-        ToolCallComplete("4", "ReadFile", {}),
-        ToolCallComplete("5", "ReadFile", {}),
-    ]
-    registry = create_default_registry()
-    batches = partition_tool_calls(calls, registry)
-    assert len(batches) == 3
-    assert batches[0].concurrent and len(batches[0].calls) == 2
-    assert not batches[1].concurrent and len(batches[1].calls) == 1
-    assert batches[2].concurrent and len(batches[2].calls) == 2
 
 def test_system_prompt_normal():
     sp = build_system_prompt()

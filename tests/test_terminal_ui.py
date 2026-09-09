@@ -5,7 +5,7 @@ import io
 
 import pytest
 
-from mewcode.agent import LoopComplete, StreamText, ToolResultEvent, ToolUseEvent
+from mewcode.runtime.events import LoopComplete, StreamText, ToolResultEvent, ToolUseEvent
 from mewcode.commands import CommandRegistry
 from mewcode.commands.handlers import register_all_commands
 from mewcode.conversation import ConversationManager
@@ -170,6 +170,9 @@ def test_line_runner_persists_user_and_agent_messages_once() -> None:
 
         def append(self, message) -> None:
             self.messages.append(message)
+
+        def update_usage(self, *, input_tokens: int, output_tokens: int) -> None:
+            self.meta.total_tokens = input_tokens + output_tokens
 
     async def run() -> Session:
         session = Session()

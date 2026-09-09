@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from mewcode.tools.base import Tool, ToolResult
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
+    from mewcode.runtime.agent_protocol import RuntimeAgent
     from mewcode.skills.directory import register_skill_tools
     from mewcode.skills.loader import SkillLoader
 
@@ -35,13 +35,13 @@ class LoadSkill(Tool):
 
     def __init__(self) -> None:
         self._loader: SkillLoader | None = None
-        self._agent: Agent | None = None
+        self._agent: RuntimeAgent | None = None
 
 
     def set_loader(self, loader: SkillLoader) -> None:
         self._loader = loader
 
-    def set_agent(self, agent: Agent) -> None:
+    def set_agent(self, agent: RuntimeAgent) -> None:
         self._agent = agent
 
 
@@ -94,7 +94,7 @@ class LoadSkillTools(Tool):
         process_executor: Any = None,
     ) -> None:
         self._loader: SkillLoader | None = None
-        self._agent: Agent | None = None
+        self._agent: RuntimeAgent | None = None
         self._project_root = (
             Path(project_root).expanduser().resolve() if project_root is not None else None
         )
@@ -104,7 +104,7 @@ class LoadSkillTools(Tool):
     def set_loader(self, loader: SkillLoader) -> None:
         self._loader = loader
 
-    def set_agent(self, agent: Agent) -> None:
+    def set_agent(self, agent: RuntimeAgent) -> None:
         self._agent = agent
 
     async def execute(self, params: BaseModel) -> ToolResult:

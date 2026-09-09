@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -48,3 +48,18 @@ async def test_changed_conversation_blocks_both_restore_before_file_write(tmp_pa
     assert path.read_text() == "change A"
     assert ctx.conversation.history[0].content == "compacted conversation"
     assert "仅回退文件" in ctx.ui.add_system_message.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_conversation_rewind_updates_runtime_checkpoint(tmp_path):
+    history = FileHistory(str(tmp_path), "test")
+    path = tmp_path / "A.py"
+    record(history, path, "change A")
+    ctx = context(history, "1 2")
+    ctx.conversation.add_user_message("change A")
+    ctx.conversation.add_assistant_message("done")
+    ctx.agent.rewind_conversation = AsyncMock()
+
+    await _handle_rewind(ctx)
+
+    ctx.agent.rewind_conversation.assert_awaited_once_with(ctx.conversation, 0)

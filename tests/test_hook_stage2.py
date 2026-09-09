@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
-from mewcode.agent import Agent, HookEvent, PermissionRequest, PermissionResponse
 from mewcode.config import ConfigError, load_config
 from mewcode.conversation import ConversationManager
 from mewcode.hooks import Action, Hook, HookConfigError, HookContext, HookEngine
@@ -20,6 +19,7 @@ from mewcode.hooks.loader import (
 )
 from mewcode.hooks.state import HookStateStore
 from mewcode.permissions import PermissionMode
+from mewcode.runtime.events import HookEvent, PermissionRequest, PermissionResponse
 from mewcode.sandbox import (
     BackendAvailability,
     ProcessResult,
@@ -32,6 +32,7 @@ from mewcode.tools import create_default_registry
 from mewcode.tools.bash import Bash
 from mewcode.tools.base import StreamEnd, TextDelta
 from mewcode.client import LLMClient
+from runtime_support import Agent
 
 
 def _write_hooks(project: Path, content: str) -> Path:
@@ -332,7 +333,9 @@ async def test_agent_preflights_hooks_before_startup_and_persists_always(
         events.append(event)
         if isinstance(event, PermissionRequest):
             assert event.tool_name == "Hook"
-            event.future.set_result(PermissionResponse.ALLOW_ALWAYS)
+            agent.submit_interrupt_response(
+                event.request_id, PermissionResponse.ALLOW_ALWAYS
+            )
 
     assert isinstance(events[0], PermissionRequest)
     assert any(isinstance(event, HookEvent) for event in events)
@@ -484,12 +487,15 @@ def test_agent_switching_to_invalid_project_hooks_fails_closed(
     with pytest.raises(HookConfigError):
         agent.set_work_dir(str(project_b))
 
-    assert agent.work_dir == str(project_b.resolve())
-    assert engine.hooks == []
+    assert agent.work_dir == str(project_a.resolve())
+    assert [hook.id for hook in engine.hooks] == ["old-hook"]
     engine.set_permission_mode(PermissionMode.BYPASS)
-    assert engine.find_matching_hooks(
-        "startup", HookContext(event_name="startup")
-    ) == []
+    assert [
+        hook.id
+        for hook in engine.find_matching_hooks(
+            "startup", HookContext(event_name="startup")
+        )
+    ] == ["old-hook"]
 
 
 def test_unrestricted_policy_uses_a_dedicated_session_tmp(tmp_path: Path) -> None:

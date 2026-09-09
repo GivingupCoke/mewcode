@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 from pydantic import BaseModel
 
@@ -33,7 +33,7 @@ class ExitPlanModeTool(Tool):
         self._is_plan_mode = is_plan_mode
         self._plan_exists = plan_exists
 
-    async def execute(self, params: ExitPlanModeParams) -> ToolResult:
+    def validate_request(self) -> ToolResult | None:
         if self._is_plan_mode is not None and not self._is_plan_mode():
             return ToolResult(
                 output="You are not in plan mode. This tool is only for exiting plan mode after writing a plan.",
@@ -44,6 +44,13 @@ class ExitPlanModeTool(Tool):
                 output="No plan file found. Please write your plan to the plan file before calling ExitPlanMode.",
                 is_error=True,
             )
+        return None
+
+    async def execute(self, params: BaseModel) -> ToolResult:
+        del params
+        validation_error = self.validate_request()
+        if validation_error is not None:
+            return validation_error
         return ToolResult(
             output=(
                 "Plan mode will be exited after this turn. "

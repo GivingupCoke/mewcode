@@ -7,20 +7,22 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
     from mewcode.agents.loader import AgentLoader
+    from mewcode.agents.parser import AgentDef
     from mewcode.agents.task_manager import TaskManager
     from mewcode.agents.trace import TraceManager
     from mewcode.client import LLMClient
+    from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
 
@@ -125,7 +127,11 @@ def teammate_requested_permission_mode(parent_mode):
     from mewcode.permissions import PermissionMode
 
     mode = PermissionMode(parent_mode)
-    return PermissionMode.BYPASS if mode is PermissionMode.BYPASS else PermissionMode.DONT_ASK
+    return (
+        PermissionMode.BYPASS
+        if mode is PermissionMode.BYPASS
+        else PermissionMode.DONT_ASK
+    )
 
 
 class AgentTool(Tool):
@@ -143,13 +149,12 @@ class AgentTool(Tool):
     category = "command"
     is_concurrency_safe = False
 
-
     def __init__(
         self,
         agent_loader: AgentLoader,
         task_manager: TaskManager,
         trace_manager: TraceManager,
-        parent_agent: Agent,
+        parent_agent: RuntimeAgent,
         enable_fork: bool = False,
         provider_config: Any = None,
         worktree_manager: Any = None,
@@ -220,14 +225,13 @@ class AgentTool(Tool):
             return await self._execute_with_worktree(p, authorized_context)
 
         from mewcode.agents.fork import ForkError, build_forked_messages
-        from mewcode.agents.parser import AgentDef
         from mewcode.agents.tool_filter import (
             get_file_state_cache,
             rebind_file_tools,
             resolve_agent_tools,
         )
-        from mewcode.agent import Agent as AgentClass
         from mewcode.conversation import ConversationManager
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
         from mewcode.permissions import (
             DangerousCommandDetector,
             PathSandbox,
@@ -241,7 +245,7 @@ class AgentTool(Tool):
         conversation: ConversationManager
         if is_fork:
             try:
-                parent_conv = getattr(self._parent_agent, '_current_conversation', None)
+                parent_conv = getattr(self._parent_agent, "_current_conversation", None)
                 if parent_conv is None:
                     return ToolResult(
                         output="Cannot fork: no active conversation in parent agent.",
@@ -268,7 +272,10 @@ class AgentTool(Tool):
         )
 
         # 过滤工具（coordinator 模式可能缩减了注册表，这里用完整注册表）
-        _base_registry = getattr(self._parent_agent, '_full_registry', None) or self._parent_agent.registry
+        _base_registry = (
+            getattr(self._parent_agent, "_full_registry", None)
+            or self._parent_agent.registry
+        )
         filtered_registry = resolve_agent_tools(
             _base_registry, definition, is_background
         )
@@ -278,9 +285,7 @@ class AgentTool(Tool):
             if is_fork and parent_file_state_cache is not None
             else FileStateCache()
         )
-        filtered_registry = rebind_file_tools(
-            filtered_registry, child_file_state_cache
-        )
+        filtered_registry = rebind_file_tools(filtered_registry, child_file_state_cache)
 
         # 为子 agent 创建权限检查器
         pm_str = definition.permission_mode
@@ -319,7 +324,8 @@ class AgentTool(Tool):
             )
 
         # 创建子 agent
-        sub_agent = AgentClass(
+        sub_agent = LangChainRuntimeAgent(
+            model=self._select_langchain_model(p, definition),
             client=client,
             registry=filtered_registry,
             protocol=self._parent_agent.protocol,
@@ -333,14 +339,6 @@ class AgentTool(Tool):
         )
         sub_agent.parent_id = self._parent_agent.agent_id
         sub_agent.trace_id = self._parent_agent.trace_id or self._parent_agent.agent_id
-
-        # fork 子 agent 继承父 agent 的替换状态，确保共享的 tool_use_id 做出一致的
-        # 决策——这样父子共享的 prompt cache 前缀才能保持字节级一致
-        if is_fork:
-            from mewcode.context import clone_replacement_state
-            sub_agent.replacement_state = clone_replacement_state(
-                self._parent_agent.replacement_state
-            )
 
         # 注册追踪节点
         trace_node = self._trace_manager.create(
@@ -362,11 +360,9 @@ class AgentTool(Tool):
                 file_history=child_history,
             )
 
-        child_scope_context = self._context_for_agent(
-            sub_agent, authorized_context
-        )
+        child_scope_context = self._context_for_agent(sub_agent, authorized_context)
         try:
-            if is_fork or (self._agent_scope_id(self._parent_agent) is not None and isinstance(self._parent_agent, AgentClass)):
+            if is_fork or isinstance(self._parent_agent, LangChainRuntimeAgent):
                 parent_scope_context = self._context_for_agent(
                     self._parent_agent, authorized_context
                 )
@@ -427,9 +423,7 @@ class AgentTool(Tool):
             except Exception as e:
                 terminal_status = "failed"
                 self._trace_manager.complete(trace_node.agent_id, "failed")
-                return ToolResult(
-                    output=f"Sub-agent failed: {e}", is_error=True
-                )
+                return ToolResult(output=f"Sub-agent failed: {e}", is_error=True)
 
             self._trace_manager.update(
                 trace_node.agent_id,
@@ -458,31 +452,38 @@ class AgentTool(Tool):
         if self._team_manager is None:
             return ToolResult(output="TeamManager not configured.", is_error=True)
         if self._worktree_manager is None:
-            return ToolResult(output="WorktreeManager not configured for team spawn.", is_error=True)
+            return ToolResult(
+                output="WorktreeManager not configured for team spawn.", is_error=True
+            )
 
         from mewcode.agents.fork import ForkError, build_forked_messages
-        from mewcode.agents.parser import AgentDef
         from mewcode.agents.tool_filter import (
             build_teammate_tools,
             rebind_file_tools,
         )
-        from mewcode.agent import Agent as AgentClass
         from mewcode.conversation import ConversationManager
+        from mewcode.hooks.loader import load_project_hooks
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
         from mewcode.permissions import (
             DangerousCommandDetector,
             PathSandbox,
             PermissionChecker,
-            PermissionMode,
             RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
-        from mewcode.hooks.loader import load_project_hooks
         from mewcode.teams.models import BackendType, TeammateInfo
         from mewcode.teams.registry import AgentNameRegistry
 
-        team = self._team_manager.get_team(p.team_name)
+        team_name = p.team_name
+        if team_name is None:
+            return ToolResult(output="team_name is required for teammate mode", is_error=True)
+
+        team = self._team_manager.get_team(team_name)
         if team is None:
-            return ToolResult(output=f"Team '{p.team_name}' not found. Create it first with TeamCreate.", is_error=True)
+            return ToolResult(
+                output=f"Team '{p.team_name}' not found. Create it first with TeamCreate.",
+                is_error=True,
+            )
 
         base_name = p.name or p.subagent_type or "worker"
         existing_names = {m.name for m in team.members}
@@ -494,7 +495,6 @@ class AgentTool(Tool):
             teammate_name = f"{base_name}-{counter}"
 
         # 1. 加载 agent 定义
-        definition: AgentDef
         conversation: ConversationManager | None = None
         definition = self._agent_loader.get(p.subagent_type)
         if definition is None:
@@ -516,9 +516,11 @@ class AgentTool(Tool):
 
         if is_fork:
             try:
-                parent_conv = getattr(self._parent_agent, '_current_conversation', None)
+                parent_conv = getattr(self._parent_agent, "_current_conversation", None)
                 if parent_conv is None:
-                    return ToolResult(output="Cannot fork: no active conversation.", is_error=True)
+                    return ToolResult(
+                        output="Cannot fork: no active conversation.", is_error=True
+                    )
                 conversation = build_forked_messages(
                     parent_conv,
                     p.prompt,
@@ -531,7 +533,6 @@ class AgentTool(Tool):
         # Detect the backend before creating the worktree. Pane teammates cannot
         # carry an in-process fork conversation into a separate terminal.
         backend = self._team_manager.detect_backend()
-        from mewcode.teams.models import BackendType
         if is_fork and backend in (BackendType.TMUX, BackendType.ITERM2):
             return ToolResult(
                 output=(
@@ -542,11 +543,13 @@ class AgentTool(Tool):
             )
 
         # 2. 创建 worktree
-        wt_name = f"team-{p.team_name}/{teammate_name}"
+        wt_name = f"team-{team_name}/{teammate_name}"
         try:
             wt = await self._worktree_manager.create(wt_name, "HEAD")
         except Exception as e:
-            return ToolResult(output=f"Failed to create worktree for teammate: {e}", is_error=True)
+            return ToolResult(
+                output=f"Failed to create worktree for teammate: {e}", is_error=True
+            )
 
         child_hook_engine = None
         if self._parent_agent.hook_engine is not None:
@@ -554,9 +557,7 @@ class AgentTool(Tool):
                 child_hooks = load_project_hooks(wt.path)
             except Exception as e:
                 try:
-                    await self._worktree_manager.auto_cleanup(
-                        wt_name, wt.head_commit
-                    )
+                    await self._worktree_manager.auto_cleanup(wt_name, wt.head_commit)
                 except Exception as cleanup_error:
                     log.warning(
                         "Failed to clean up teammate worktree after Hook error: %s",
@@ -583,20 +584,25 @@ class AgentTool(Tool):
         )
         agent_id = trace_node.agent_id
 
-        _has_full = getattr(self._parent_agent, '_full_registry', None) is not None
-        full_registry = getattr(self._parent_agent, '_full_registry', None) or self._parent_agent.registry
+        _has_full = getattr(self._parent_agent, "_full_registry", None) is not None
+        full_registry = (
+            getattr(self._parent_agent, "_full_registry", None)
+            or self._parent_agent.registry
+        )
         _full_tools = [t.name for t in full_registry.list_tools()]
         log.info(
             "[teammate] has_full_registry=%s full_tools=%d names=%s backend=%s def_tools=%s def_disallowed=%s",
-            _has_full, len(_full_tools), _full_tools,
+            _has_full,
+            len(_full_tools),
+            _full_tools,
             backend.value,
-            getattr(definition, 'tools', []),
-            getattr(definition, 'disallowed_tools', []),
+            getattr(definition, "tools", []),
+            getattr(definition, "disallowed_tools", []),
         )
         teammate_registry = build_teammate_tools(
             parent_registry=full_registry,
             team_manager=self._team_manager,
-            team_name=p.team_name,
+            team_name=team_name,
             agent_id=agent_id,
             agent_name=teammate_name,
             backend_type=backend.value,
@@ -652,7 +658,8 @@ class AgentTool(Tool):
                 wt.path, child_file_worker, checker
             )
 
-        sub_agent = AgentClass(
+        sub_agent = LangChainRuntimeAgent(
+            model=self._select_langchain_model(p, definition),
             client=client,
             registry=teammate_registry,
             protocol=self._parent_agent.protocol,
@@ -667,9 +674,10 @@ class AgentTool(Tool):
         sub_agent.parent_id = self._parent_agent.agent_id
         sub_agent.trace_id = self._parent_agent.trace_id or self._parent_agent.agent_id
         sub_agent.agent_id = agent_id
-        sub_agent.team_name = p.team_name
+        sub_agent.team_name = team_name
         sub_agent._team_manager = self._team_manager
         if backend == BackendType.IN_PROCESS:
+            assert child_file_state_cache is not None
             sub_agent._owned_file_worker = child_file_worker
             child_history = self._worktree_history_view(
                 child_history_root, sub_agent, task_id=teammate_name
@@ -682,12 +690,6 @@ class AgentTool(Tool):
                     file_history=child_history,
                     file_worker=child_file_worker,
                 )
-        if is_fork:
-            from mewcode.context import clone_replacement_state
-            sub_agent.replacement_state = clone_replacement_state(
-                self._parent_agent.replacement_state
-            )
-
         # 7. 注册名称和成员信息
         AgentNameRegistry.instance().register(teammate_name, agent_id)
 
@@ -698,7 +700,8 @@ class AgentTool(Tool):
             model=getattr(
                 client,
                 "model",
-                p.model or (
+                p.model
+                or (
                     definition.model
                     if definition.model != "inherit"
                     else getattr(self._provider_config, "model", "")
@@ -708,13 +711,20 @@ class AgentTool(Tool):
             backend_type=backend.value,
             is_active=True,
         )
-        self._team_manager.register_member(p.team_name, member)
+        self._team_manager.register_member(team_name, member)
 
         # 8. 按后端类型启动队友
         if backend in (BackendType.TMUX, BackendType.ITERM2):
             return await self._spawn_pane_teammate(
-                p, team, member, backend, wt, agent_id, teammate_name,
-                definition, child_permissions.mode,
+                p,
+                team,
+                member,
+                backend,
+                wt,
+                agent_id,
+                teammate_name,
+                definition,
+                child_permissions.mode,
             )
 
         # 进程内模式：直接用 task_manager 执行并通知结果
@@ -737,21 +747,31 @@ class AgentTool(Tool):
             )
         )
 
-
     async def _spawn_pane_teammate(
-        self, p: Any, team: Any, member: Any, backend: Any, wt: Any,
-        agent_id: str, teammate_name: str, definition: Any,
+        self,
+        p: Any,
+        team: Any,
+        member: Any,
+        backend: Any,
+        wt: Any,
+        agent_id: str,
+        teammate_name: str,
+        definition: Any,
         child_permission_mode: Any,
     ) -> ToolResult:
-        from mewcode.teams.models import BackendType
         from mewcode.teams.child_launch import prepare_team_child_launch
+        from mewcode.teams.models import BackendType
 
         mailbox = self._team_manager.get_mailbox(p.team_name)
         if mailbox is None:
             return ToolResult(output="Team mailbox is unavailable.", is_error=True)
-        sandbox_manager = getattr(self._parent_agent.permission_checker, "sandbox_manager", None)
+        sandbox_manager = getattr(
+            self._parent_agent.permission_checker, "sandbox_manager", None
+        )
         if sandbox_manager is None:
-            return ToolResult(output="OS sandbox manager is unavailable.", is_error=True)
+            return ToolResult(
+                output="OS sandbox manager is unavailable.", is_error=True
+            )
 
         provider = self._provider_config
         model = member.model or getattr(provider, "model", "")
@@ -777,6 +797,7 @@ class AgentTool(Tool):
             )
             if backend == BackendType.TMUX:
                 from mewcode.teams.spawn_tmux import spawn_tmux_teammate
+
                 pane_info = spawn_tmux_teammate(
                     team_name=p.team_name,
                     teammate_name=teammate_name,
@@ -785,6 +806,7 @@ class AgentTool(Tool):
                 self._team_manager.register_pane_id(agent_id, pane_info.pane_id)
             elif backend == BackendType.ITERM2:
                 from mewcode.teams.spawn_iterm2 import spawn_iterm2_teammate
+
                 pane_info = spawn_iterm2_teammate(
                     team_name=p.team_name,
                     teammate_name=teammate_name,
@@ -797,7 +819,9 @@ class AgentTool(Tool):
                     break
                 await __import__("asyncio").sleep(0.1)
             else:
-                raise RuntimeError("independent teammate did not report ready within 10 seconds")
+                raise RuntimeError(
+                    "independent teammate did not report ready within 10 seconds"
+                )
         except Exception as e:
             if launch is not None:
                 launch.spec_path.unlink(missing_ok=True)
@@ -820,7 +844,6 @@ class AgentTool(Tool):
             )
         )
 
-
     @staticmethod
     def _file_worker_for_agent(agent: Any) -> Any | None:
         values = vars(agent)
@@ -833,7 +856,7 @@ class AgentTool(Tool):
         list_tools = getattr(registry, "list_tools", None)
         if not callable(list_tools):
             return None
-        for tool in list_tools():
+        for tool in cast(Any, list_tools)():
             worker = getattr(tool, "_file_worker", None)
             if worker is not None and callable(getattr(worker, "create_scope", None)):
                 return worker
@@ -862,9 +885,7 @@ class AgentTool(Tool):
         child_agent.file_history = child_history
         return child_history
 
-    def _derive_worktree_file_worker(
-        self, worktree_root: str | Path
-    ) -> Any | None:
+    def _derive_worktree_file_worker(self, worktree_root: str | Path) -> Any | None:
         """Create a file worker whose process boundary is the child worktree."""
         parent_worker = self._file_worker_for_agent(self._parent_agent)
         derive = getattr(parent_worker, "derive_for_worktree", None)
@@ -885,7 +906,10 @@ class AgentTool(Tool):
             context_provider = getattr(checker, "execution_context", None)
             if not callable(context_provider):
                 context_provider = getattr(checker, "_execution_context", None)
-            return RemoteFileHistory(file_worker, context_provider)
+            return RemoteFileHistory(
+                file_worker,
+                cast(Callable[[], ToolExecutionContext] | None, context_provider),
+            )
 
         parent_history = getattr(self._parent_agent, "file_history", None)
         from mewcode.filehistory.history import ScopedFileHistory
@@ -952,7 +976,11 @@ class AgentTool(Tool):
                 context,
                 scope_id=scope_id,
                 parent_scope_id=parent_scope_id,
-                **({"history_parent_scope_id": history_parent_scope_id} if history_parent_scope_id is not None else {}),
+                **(
+                    {"history_parent_scope_id": history_parent_scope_id}
+                    if history_parent_scope_id is not None
+                    else {}
+                ),
                 task_id=task_id,
             )
         except TypeError as exc:
@@ -972,6 +1000,18 @@ class AgentTool(Tool):
         status: str = "completed",
         context: ToolExecutionContext | None = None,
     ) -> None:
+        close_agent = getattr(agent, "close", None)
+        if callable(close_agent):
+            try:
+                close_signature = inspect.signature(close_agent)
+            except (TypeError, ValueError):
+                close_signature = None
+            if close_signature is None or "status" in close_signature.parameters:
+                result = close_agent(status=status)
+                if inspect.isawaitable(result):
+                    await result
+                return
+
         method = getattr(agent, "close_execution_scope", None)
         if callable(method):
             try:
@@ -1046,19 +1086,14 @@ class AgentTool(Tool):
             return builder()
         return replace(
             context,
-            working_directory=str(
-                Path(work_dir).expanduser().resolve(strict=False)
-            ),
+            working_directory=str(Path(work_dir).expanduser().resolve(strict=False)),
         )
-
 
     def _select_llm(
         self,
         params: AgentToolParams,
         definition: AgentDef,
     ) -> LLMClient:
-        from mewcode.agents.parser import AgentDef
-
         model_override = params.model or (
             definition.model if definition.model != "inherit" else None
         )
@@ -1069,7 +1104,6 @@ class AgentTool(Tool):
                 return client
 
         return self._parent_agent.client
-
 
     async def _execute_with_worktree(
         self,
@@ -1095,8 +1129,8 @@ class AgentTool(Tool):
             rebind_file_tools,
             resolve_agent_tools,
         )
-        from mewcode.agent import Agent as AgentClass
-        from mewcode.conversation import ConversationManager
+        from mewcode.hooks.loader import load_project_hooks
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
         from mewcode.permissions import (
             DangerousCommandDetector,
             PathSandbox,
@@ -1105,7 +1139,6 @@ class AgentTool(Tool):
             RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
-        from mewcode.hooks.loader import load_project_hooks
         from mewcode.tools.file_state_cache import FileStateCache
         from mewcode.worktree.integration import (
             build_worktree_notice,
@@ -1148,9 +1181,7 @@ class AgentTool(Tool):
                 child_hooks = load_project_hooks(wt.path)
             except Exception as e:
                 try:
-                    await self._worktree_manager.auto_cleanup(
-                        wt_name, wt.head_commit
-                    )
+                    await self._worktree_manager.auto_cleanup(wt_name, wt.head_commit)
                 except Exception as cleanup_error:
                     log.warning(
                         "Failed to clean up worktree after Hook error: %s",
@@ -1171,10 +1202,11 @@ class AgentTool(Tool):
 
         client = self._select_llm(p, definition)
 
-        _base_registry = getattr(self._parent_agent, '_full_registry', None) or self._parent_agent.registry
-        filtered_registry = resolve_agent_tools(
-            _base_registry, definition, False
+        _base_registry = (
+            getattr(self._parent_agent, "_full_registry", None)
+            or self._parent_agent.registry
         )
+        filtered_registry = resolve_agent_tools(_base_registry, definition, False)
         # A worktree has an independent filesystem, so no read-before-edit
         # state may be inherited from the parent process.
         child_file_state_cache = FileStateCache()
@@ -1218,7 +1250,8 @@ class AgentTool(Tool):
             wt.path, child_file_worker, checker
         )
 
-        sub_agent = AgentClass(
+        sub_agent = LangChainRuntimeAgent(
+            model=self._select_langchain_model(p, definition),
             client=client,
             registry=filtered_registry,
             protocol=self._parent_agent.protocol,
@@ -1276,9 +1309,7 @@ class AgentTool(Tool):
             )
             self._trace_manager.complete(trace_node.agent_id, "completed")
 
-            cleanup = await self._worktree_manager.auto_cleanup(
-                wt_name, wt.head_commit
-            )
+            cleanup = await self._worktree_manager.auto_cleanup(wt_name, wt.head_commit)
             if cleanup.kept:
                 result_text = (result_text or "") + (
                     f"\n[Worktree preserved at {cleanup.path}, branch {cleanup.branch}]"
@@ -1287,7 +1318,6 @@ class AgentTool(Tool):
             return ToolResult(output=result_text or "(sub-agent returned no output)")
         finally:
             await self._close_agent_scope_safely(sub_agent, terminal_status)
-
 
     def _create_client_for_model(self, model_alias: str) -> LLMClient | None:
         if self._provider_config is None:
@@ -1315,3 +1345,30 @@ class AgentTool(Tool):
             return create_client(config)
         except Exception:
             return None
+
+    def _select_langchain_model(self, params: AgentToolParams, definition: Any) -> Any:
+        model_override = params.model or (
+            definition.model if definition.model != "inherit" else None
+        )
+        if not model_override or model_override == "inherit":
+            return self._parent_agent.model
+        if self._provider_config is None:
+            return self._parent_agent.model
+
+        from mewcode.config import ProviderConfig
+        from mewcode.langgraph_runtime.models import create_langchain_chat_model
+
+        model_map = {
+            "haiku": "claude-haiku-4-5-20251001",
+            "sonnet": "claude-sonnet-4-6-20250514",
+            "opus": "claude-opus-4-6-20250514",
+        }
+        config = ProviderConfig(
+            name=f"sub-{model_override}",
+            protocol=self._provider_config.protocol,
+            base_url=self._provider_config.base_url,
+            model=model_map.get(model_override, model_override),
+            api_key=self._provider_config.api_key,
+            context_window=self._provider_config.context_window,
+        )
+        return create_langchain_chat_model(config)

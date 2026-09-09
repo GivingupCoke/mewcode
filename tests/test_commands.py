@@ -22,6 +22,7 @@ from mewcode.commands.registry import (
     CommandType,
     UIController,
 )
+from mewcode.conversation import ConversationManager
 
 # ---------------------------------------------------------------------------
 # 测试夹具（Fixtures）
@@ -525,6 +526,8 @@ class TestSessionHandler:
         old_session = MagicMock()
         restored_session = MagicMock()
         restored_session.meta.message_count = 2
+        restored_session.meta.input_tokens = 120
+        restored_session.meta.output_tokens = 30
         session_manager = MagicMock()
         session_manager.resume.return_value = SimpleNamespace(
             session=restored_session,
@@ -537,20 +540,61 @@ class TestSessionHandler:
         ctx.session = old_session
         ctx.session_manager = session_manager
         ctx.agent = MagicMock()
+        ctx.agent.has_session = AsyncMock(return_value=True)
+        ctx.agent.has_pending_interrupt = AsyncMock(return_value=True)
+        ctx.agent.replace_session = AsyncMock()
+        restored_conversation = ConversationManager()
+        restored_conversation.add_user_message("old question")
+        ctx.agent.restore_conversation = AsyncMock(return_value=restored_conversation)
+        history_seen_during_recovery = []
+
+        async def resume_interrupted(conversation) -> None:
+            history_seen_during_recovery.extend(
+                message.content for message in conversation.history
+            )
+
         ctx.config = {
             "set_session": MagicMock(),
             "set_conversation": set_conversation,
             "render_restored": render_restored,
+            "resume_interrupted": resume_interrupted,
         }
 
         await handle_session(ctx)
 
+        ctx.agent.replace_session.assert_awaited_once_with(
+            "old-session", input_tokens=120, output_tokens=30
+        )
+        ctx.agent.has_pending_interrupt.assert_awaited_once_with()
+        assert history_seen_during_recovery == ["old question"]
         restored_conversation = set_conversation.call_args.args[0]
         assert any(
             "代码可能有变更" in message.content
             for message in restored_conversation.history
         )
         assert any("代码可能有变更" in message for message in ui.messages)
+
+    @pytest.mark.asyncio
+    async def test_resume_rejects_catalog_without_sqlite_checkpoint(self) -> None:
+        from mewcode.commands.handlers.session import handle_session
+
+        ui = MockUI()
+        session_manager = MagicMock()
+        session_manager.resume.return_value = SimpleNamespace(
+            session=MagicMock(),
+            messages=[],
+            last_active=datetime.now(timezone.utc),
+        )
+        ctx = _make_context(args="resume orphan-session", ui=ui)
+        ctx.session_manager = session_manager
+        ctx.agent = MagicMock()
+        ctx.agent.has_session = AsyncMock(return_value=False)
+        ctx.agent.replace_session = AsyncMock()
+
+        await handle_session(ctx)
+
+        ctx.agent.replace_session.assert_not_awaited()
+        assert "SQLite" in ui.messages[-1]
 
 
 @pytest.mark.asyncio

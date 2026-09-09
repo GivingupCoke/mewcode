@@ -18,12 +18,12 @@ from mewcode.memory.session import (
     SessionMeta,
     SessionRecord,
     build_time_gap_message,
+    cleanup_expired_sessions,
     generate_session_summary,
     make_compact_boundary,
     parse_compact_boundary,
     validate_message_chain,
 )
-
 
 __all__ = [
     "MemoryManager",
@@ -42,4 +42,5 @@ __all__ = [
     "render_reminder",
     "validate_message_chain",
     "build_time_gap_message",
+    "cleanup_expired_sessions",
 ]

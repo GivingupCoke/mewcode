@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from mewcode.agent import Agent
 from mewcode.agents.task_manager import TaskManager
 from mewcode.conversation import ConversationManager
 from mewcode.hooks import Action, Hook, HookContext, HookEngine
@@ -18,6 +17,7 @@ from mewcode.runtime.background_tasks import (
     TaskStatus,
 )
 from mewcode.tools import ToolRegistry
+from runtime_support import Agent
 
 
 class TestBackgroundTaskSupervisor:
@@ -243,11 +243,18 @@ class TestBackgroundTaskIntegration:
             task_supervisor=supervisor,
         )
 
-        async def extract(snapshot: ConversationManager) -> None:
+        async def extract(
+            _client: object,
+            snapshot: ConversationManager,
+            _protocol: str,
+            *,
+            session_id: str,
+        ) -> None:
+            assert session_id == agent.session_id
             seen.append(snapshot)
             await release.wait()
 
-        agent._extract_memories = extract
+        memory_manager.extract = AsyncMock(side_effect=extract)
         conversation = ConversationManager()
         conversation.add_user_message("first")
 

@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mewcode.permissions.dangerous import DangerousCommandDetector
-from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
 from mewcode.permissions.mcp_policy import MCPToolPolicy
+from mewcode.permissions.modes import DecisionEffect, PermissionMode, mode_decide
 from mewcode.permissions.protected import (
     is_exact_project_hook_config_path,
     is_protected_rule_path,
@@ -67,6 +67,28 @@ class PermissionChecker:
 
 
     def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+        return self._check(tool, arguments, prior_execution_context=None)
+
+    def recheck(
+        self,
+        tool: Tool,
+        arguments: dict[str, Any],
+        prior_execution_context: ToolExecutionContext | None,
+    ) -> Decision:
+        """Re-evaluate policy while preserving the authorized environment snapshot."""
+        return self._check(
+            tool,
+            arguments,
+            prior_execution_context=prior_execution_context,
+        )
+
+    def _check(
+        self,
+        tool: Tool,
+        arguments: dict[str, Any],
+        *,
+        prior_execution_context: ToolExecutionContext | None,
+    ) -> Decision:
         content = extract_content(tool.name, arguments)
         bypass_permissions = self.mode is PermissionMode.BYPASS
         plan_exception = False
@@ -80,25 +102,28 @@ class PermissionChecker:
         if self.mode == PermissionMode.PLAN:
             if tool.name in _PLAN_MODE_ALLOWED_TOOLS:
                 plan_exception = True
-            if tool.name in ("WriteFile", "EditFile") and content:
-                if self._is_plan_file(content):
-                    plan_exception = True
-                    if (
-                        execution_context is not None
-                        and execution_context.sandbox_policy is not None
-                    ):
-                        plan_path = Path(content).expanduser()
-                        if not plan_path.is_absolute():
-                            plan_path = self.sandbox.project_root / plan_path
-                        plan_path = plan_path.resolve(strict=False)
-                        policy = execution_context.sandbox_policy
-                        execution_context = replace(
-                            execution_context,
-                            sandbox_policy=replace(
-                                policy,
-                                additional_writable_paths=(plan_path,),
-                            ),
-                        )
+            if (
+                tool.name in ("WriteFile", "EditFile")
+                and content
+                and self._is_plan_file(content)
+            ):
+                plan_exception = True
+                if (
+                    execution_context is not None
+                    and execution_context.sandbox_policy is not None
+                ):
+                    plan_path = Path(content).expanduser()
+                    if not plan_path.is_absolute():
+                        plan_path = self.sandbox.project_root / plan_path
+                    plan_path = plan_path.resolve(strict=False)
+                    policy = execution_context.sandbox_policy
+                    execution_context = replace(
+                        execution_context,
+                        sandbox_policy=replace(
+                            policy,
+                            additional_writable_paths=(plan_path,),
+                        ),
+                    )
 
         # MCP 是外部服务操作，必须在文件/Shell 通用分类之前走独立策略。
         if getattr(tool, "authorization_kind", "generic") == "mcp":
@@ -143,10 +168,10 @@ class PermissionChecker:
                 requested_environment = tuple(
                     dict.fromkeys((*ast_environment, *resource_environment))
                 )
-                authorized_environment = shell_environment(
-                    self.shell_dialect,
+                authorized_environment = self._authorized_environment(
                     requested_environment,
                     allow_sensitive_requested=True,
+                    prior_execution_context=prior_execution_context,
                 )
                 for name in requested_environment:
                     value = authorized_environment.get(name)
@@ -203,10 +228,10 @@ class PermissionChecker:
             requested_environment = tuple(
                 dict.fromkeys((*ast_environment, *resource_environment))
             )
-            authorized_environment = shell_environment(
-                self.shell_dialect,
+            authorized_environment = self._authorized_environment(
                 requested_environment,
                 allow_sensitive_requested=bypass_permissions,
+                prior_execution_context=prior_execution_context,
             )
             authorized_environment = self._sandbox_environment(
                 authorized_environment
@@ -455,6 +480,21 @@ class PermissionChecker:
         sanitized["TMP"] = session_tmp
         sanitized["TEMP"] = session_tmp
         return sanitized
+
+    def _authorized_environment(
+        self,
+        requested_names: tuple[str, ...],
+        *,
+        allow_sensitive_requested: bool,
+        prior_execution_context: ToolExecutionContext | None,
+    ) -> dict[str, str]:
+        if prior_execution_context is not None:
+            return dict(prior_execution_context.environment)
+        return shell_environment(
+            self.shell_dialect,
+            requested_names,
+            allow_sensitive_requested=allow_sensitive_requested,
+        )
 
     def derive(
         self,

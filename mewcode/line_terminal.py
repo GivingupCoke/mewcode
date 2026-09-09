@@ -15,14 +15,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, TextIO
 
-from mewcode.agent import (
-    Agent,
+from mewcode.runtime.agent_protocol import RuntimeAgent
+from mewcode.runtime.events import (
+    AskUserEvent,
     CompactNotification,
     ErrorEvent,
     HookEvent,
     LoopComplete,
     PermissionRequest,
     PermissionResponse,
+    PlanApprovalRequest,
     RetryEvent,
     StreamText,
     ToolResultEvent,
@@ -31,9 +33,7 @@ from mewcode.agent import (
 from mewcode.commands import CommandContext, CommandRegistry, parse_command
 from mewcode.commands.handlers import register_all_commands
 from mewcode.conversation import ConversationManager
-from mewcode.memory.session import make_compact_boundary
 from mewcode.permissions import PermissionMode
-from mewcode.tools.ask_user import AskUserEvent, AskUserTool
 from mewcode.tools.base import ToolExecutionContext
 
 
@@ -665,7 +665,7 @@ class LineTerminalRunner:
 
     def __init__(
         self,
-        agent: Agent,
+        agent: RuntimeAgent,
         *,
         transcript: LineTranscript | None = None,
         input_fn=input,
@@ -895,6 +895,7 @@ class LineTerminalRunner:
             "set_conversation": self._set_conversation,
             "clear_chat": lambda: None,
             "render_restored": _render_restored,
+            "resume_interrupted": self._resume_interrupted_session,
             "skill_loader": self.config.get("skill_loader"),
             "skill_executor": self.config.get("skill_executor"),
         }
@@ -935,6 +936,12 @@ class LineTerminalRunner:
 
     def _set_conversation(self, conversation: ConversationManager) -> None:
         self._conversation = conversation
+
+    async def _resume_interrupted_session(
+        self, conversation: ConversationManager
+    ) -> None:
+        self._conversation = conversation
+        await self._run_turn("", conversation)
 
     def _finish_stream(self) -> None:
         if self._stream_active:
@@ -999,13 +1006,12 @@ class LineTerminalRunner:
     async def _run_turn(self, text: str, conversation: ConversationManager) -> None:
         from mewcode.conversation import Message
 
-        user_message = Message(role="user", content=text)
-        conversation.add_user_message(text)
-        if self.session is not None:
-            self.session.append(user_message)
+        if text:
+            user_message = Message(role="user", content=text)
+            conversation.add_user_message(text)
+            if self.session is not None:
+                self.session.append(user_message)
         persisted_ids = {id(message) for message in conversation.history}
-        # The just-added user object is represented by the equivalent object in history.
-        persisted_ids.add(id(conversation.history[-1]))
 
         self._turn_active = True
         self._set_run_state("Working")
@@ -1019,15 +1025,19 @@ class LineTerminalRunner:
                     self._finish_stream()
                     self._append_transcript("tool", f"{event.tool_name} {event.arguments}")
                 elif isinstance(event, PermissionRequest):
-                    if not event.future.done():
-                        event.future.set_result(await self._permission(event))
+                    self.agent.submit_interrupt_response(
+                        event.request_id, await self._permission(event)
+                    )
                     if self._cancel_turn_requested:
                         raise asyncio.CancelledError
+                elif isinstance(event, AskUserEvent):
+                    await self._ask_user(event)
+                elif isinstance(event, PlanApprovalRequest):
+                    await self._approve_plan(event)
                 elif isinstance(event, ToolResultEvent):
                     self._finish_stream()
                     status = "error" if event.is_error else "ok"
                     self._append_transcript("tool", self._format_tool_result(event, status))
-                    await self._ask_user_if_needed()
                 elif isinstance(event, HookEvent):
                     self._finish_stream()
                     status = "ok" if event.success else "error"
@@ -1040,10 +1050,6 @@ class LineTerminalRunner:
                     self._append_transcript("error", event.message)
                 elif isinstance(event, CompactNotification):
                     self._finish_stream()
-                    if self.session is not None and event.boundary is not None:
-                        self.session.append_record(
-                            make_compact_boundary(event.boundary.summary, event.boundary.keep)
-                        )
                 elif isinstance(event, LoopComplete):
                     self._finish_stream()
                     self._persist_new_messages(conversation, persisted_ids)
@@ -1056,8 +1062,9 @@ class LineTerminalRunner:
         finally:
             self._persist_new_messages(conversation, persisted_ids)
             if self.session is not None:
-                self.session.meta.total_tokens = (
-                    self.agent.total_input_tokens + self.agent.total_output_tokens
+                self.session.update_usage(
+                    input_tokens=self.agent.total_input_tokens,
+                    output_tokens=self.agent.total_output_tokens,
                 )
             self._turn_active = False
             self._set_run_state("Ready")
@@ -1100,19 +1107,34 @@ class LineTerminalRunner:
             return PermissionResponse.ALLOW_ALWAYS
         return PermissionResponse.DENY
 
-    async def _ask_user_if_needed(self) -> None:
-        tool = self.agent.registry.get("AskUserQuestion")
-        if not isinstance(tool, AskUserTool) or tool._pending_event is None:
-            return
-        event: AskUserEvent = tool._pending_event
+    async def _ask_user(self, event: AskUserEvent) -> None:
         self._set_run_state("Input required")
         answers: dict[str, str] = {}
         for question in event.questions:
             answer = await self.input.read(question.get("message", question.get("name", "Answer:")))
             if answer is None:
-                event.future.set_result(answers)
+                self.agent.submit_interrupt_response(event.request_id, answers)
                 self._set_run_state("Working")
                 return
             answers[question.get("name", "answer")] = answer
-        event.future.set_result(answers)
+        self.agent.submit_interrupt_response(event.request_id, answers)
+        self._set_run_state("Working")
+
+    async def _approve_plan(self, event: PlanApprovalRequest) -> None:
+        self._set_run_state("Approval required")
+        if event.plan_content:
+            self._append_transcript("plan", event.plan_content)
+        answer = await self.input.read(
+            "Execute plan with [1] dontAsk (safety checks still apply) / "
+            "[2] bypassPermissions (full access; bypasses permission rules "
+            "and sandbox restrictions) / [c]ancel"
+        )
+        normalized = answer.strip().lower() if answer is not None else "cancel"
+        permission_mode = {
+            "1": PermissionMode.DONT_ASK,
+            "dontask": PermissionMode.DONT_ASK,
+            "2": PermissionMode.BYPASS,
+            "bypasspermissions": PermissionMode.BYPASS,
+        }.get(normalized)
+        self.agent.submit_plan_approval(event.request_id, permission_mode)
         self._set_run_state("Working")

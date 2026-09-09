@@ -188,6 +188,7 @@ class AppConfig:
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
     provider_models: list[dict[str, str]] = field(default_factory=list, repr=False)
+    max_iterations: int = 50
 
 
 def _load_single_file(
@@ -303,6 +304,7 @@ def _load_single_file(
         worktree=worktree_cfg,
         teammate_mode=validated["teammate_mode"],
         enable_coordinator_mode=validated["enable_coordinator_mode"],
+        max_iterations=validated["max_iterations"],
     )
 
 

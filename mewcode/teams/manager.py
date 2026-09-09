@@ -24,7 +24,7 @@ from mewcode.teams.shared_task import SharedTaskStore
 from mewcode.teams.spawn_inprocess import InProcessTeammateHandle
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
+    from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
 

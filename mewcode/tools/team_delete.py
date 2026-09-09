@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from mewcode.tools.base import Tool, ToolResult
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
+    from mewcode.runtime.agent_protocol import RuntimeAgent
     from mewcode.teams.manager import TeamManager
 
 
@@ -35,7 +35,7 @@ class TeamDeleteTool(Tool):
     is_concurrency_safe = False
 
 
-    def __init__(self, team_manager: TeamManager, parent_agent: Agent | None = None) -> None:
+    def __init__(self, team_manager: TeamManager, parent_agent: RuntimeAgent | None = None) -> None:
         self._team_manager = team_manager
         self._parent_agent = parent_agent
 

@@ -12,8 +12,8 @@ from mewcode.skills.parser import SkillDef, substitute_arguments
 from mewcode.tools import ToolRegistry
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent, AgentEvent
     from mewcode.client import LLMClient
+    from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ class SkillExecutor:
 
     def __init__(
         self,
-        agent: Agent,
+        agent: RuntimeAgent,
         client: LLMClient,
         protocol: str,
     ) -> None:
@@ -96,9 +96,11 @@ class SkillExecutor:
         except SkillDependencyError as e:
             return f"Skill execution failed: {e}"
 
-        from mewcode.agent import Agent as AgentClass, StreamText, LoopComplete, ErrorEvent
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
+        from mewcode.runtime.events import ErrorEvent, LoopComplete, StreamText
 
-        fork_agent = AgentClass(
+        fork_agent = LangChainRuntimeAgent(
+            model=self.agent.model,
             client=self.client,
             registry=filtered_registry,
             protocol=self.protocol,
@@ -121,6 +123,7 @@ class SkillExecutor:
             elif isinstance(event, LoopComplete):
                 break
 
+        await fork_agent.close()
         return "".join(result_parts)
 
 

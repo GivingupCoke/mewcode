@@ -13,9 +13,14 @@ import sys
 from pathlib import Path
 
 from mewcode.config import ConfigError, UntrustedProjectError, load_config
-from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
-from mewcode.hooks import HookConfigError, HookEngine, HookStateStore, load_project_hooks
+from mewcode.hooks import (
+    HookConfigError,
+    HookEngine,
+    HookStateStore,
+    load_project_hooks,
+)
 from mewcode.permissions import PermissionMode
+from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
 from mewcode.sandbox import SandboxManager, SandboxUnavailableError
 
 
@@ -277,43 +282,47 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     from mewcode.line_terminal import LineTerminalRunner
 
     provider = config.providers[0]
-    from mewcode.agent import Agent
+    from mewcode.agents.loader import AgentLoader
+    from mewcode.agents.task_manager import TaskManager
+    from mewcode.agents.trace import TraceManager
     from mewcode.client import create_client, resolve_context_window
-    from mewcode.memory.instructions import load_instructions
-    from mewcode.memory.auto_memory import MemoryManager
-    from mewcode.memory import SessionManager
+    from mewcode.commands import CommandRegistry
+    from mewcode.commands.handlers import register_all_commands
+    from mewcode.commands.handlers.skill_register import register_skill_commands
+    from mewcode.commands.handlers.tasks import create_tasks_command
+    from mewcode.commands.handlers.trace import create_trace_command
+    from mewcode.commands.handlers.worktree import create_worktree_command
+    from mewcode.config import WorktreeConfig
     from mewcode.file_worker.history import RemoteFileHistory
     from mewcode.filehistory import (
         FileHistory,
         rebind_session_file_runtime,
     )
-    from mewcode.skills import SkillLoader, SkillExecutor
-    from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
-    from mewcode.tools.exit_plan_mode import ExitPlanModeTool
-    from mewcode.commands import CommandRegistry
-    from mewcode.commands.handlers import register_all_commands
-    from mewcode.commands.handlers.skill_register import register_skill_commands
-    from mewcode.commands.handlers.worktree import create_worktree_command
-    from mewcode.commands.handlers.tasks import create_tasks_command
-    from mewcode.commands.handlers.trace import create_trace_command
-    from mewcode.permissions import DangerousCommandDetector, PathSandbox, PermissionChecker, RuleEngine, MCPToolPolicy
-    from mewcode.tools import create_default_registry
-    from mewcode.agents.loader import AgentLoader
-    from mewcode.agents.task_manager import TaskManager
-    from mewcode.agents.trace import TraceManager
-    from mewcode.tools.agent_tool import AgentTool
-    from mewcode.tools.impl.tool_search import ToolSearchTool
-    from mewcode.file_worker.history import RemoteFileHistory
-    from mewcode.filehistory import FileHistory, bind_agent_file_history
-    from mewcode.memory import SessionManager
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
+    from mewcode.langgraph_runtime.models import create_langchain_chat_model
+    from mewcode.mcp import MCPManager
+    from mewcode.memory import SessionManager, cleanup_expired_sessions
+    from mewcode.memory.auto_memory import MemoryManager
+    from mewcode.memory.instructions import load_instructions
+    from mewcode.permissions import (
+        DangerousCommandDetector,
+        MCPToolPolicy,
+        PathSandbox,
+        PermissionChecker,
+        RuleEngine,
+    )
+    from mewcode.skills import SkillExecutor, SkillLoader
     from mewcode.teams.manager import TeamManager
+    from mewcode.tools import create_default_registry
+    from mewcode.tools.agent_tool import AgentTool
+    from mewcode.tools.enter_worktree import EnterWorktreeTool
+    from mewcode.tools.exit_plan_mode import ExitPlanModeTool
+    from mewcode.tools.exit_worktree import ExitWorktreeTool
+    from mewcode.tools.impl.tool_search import ToolSearchTool
+    from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
-    from mewcode.tools.enter_worktree import EnterWorktreeTool
-    from mewcode.tools.exit_worktree import ExitWorktreeTool
     from mewcode.worktree import WorktreeManager
-    from mewcode.config import WorktreeConfig
-    from mewcode.mcp import MCPManager
 
     client = create_client(provider)
     await resolve_context_window(provider)
@@ -344,7 +353,6 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     registry.register(exit_plan)
     memory_manager = MemoryManager(work_dir)
     session_manager = SessionManager(work_dir)
-    session_manager.cleanup()
     session = session_manager.create()
     if file_worker is not None:
         file_history = RemoteFileHistory(
@@ -368,12 +376,15 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     for tool in registry.list_tools():
         if hasattr(tool, "file_history"):
             tool.file_history = file_history
-    agent = Agent(
+    agent = LangChainRuntimeAgent(
+        model=create_langchain_chat_model(provider),
         client=client, registry=registry, protocol=provider.protocol, work_dir=work_dir,
         permission_checker=checker, context_window=provider.get_context_window(),
         instructions_content=load_instructions(work_dir), hook_engine=hook_engine,
-        memory_manager=memory_manager,
+        memory_manager=memory_manager, session_id=session.session_id,
+        max_iterations=config.max_iterations,
     )
+    await cleanup_expired_sessions(session_manager, agent)
     runtime = rebind_session_file_runtime(
         agent=agent,
         registry=registry,
@@ -496,10 +507,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             permission_mode=permission_mode.value,
         ).run()
     finally:
-        if hook_engine is not None:
-            from mewcode.hooks import HookContext
-
-            await hook_engine.run_hooks("shutdown", HookContext(event_name="shutdown"))
+        await agent.close()
         for team_name in list(team_manager._teams):
             try:
                 team = team_manager._teams[team_name]
@@ -527,35 +535,35 @@ async def _run_prompt(
     task_supervisor,
     child_context=None,
 ) -> None:
-    from mewcode.agent import Agent
+    from mewcode.agents.loader import AgentLoader
+    from mewcode.agents.task_manager import TaskManager
+    from mewcode.agents.trace import TraceManager
     from mewcode.client import create_client, resolve_context_window
+    from mewcode.config import WorktreeConfig
     from mewcode.conversation import ConversationManager
-    from mewcode.memory.instructions import load_instructions
-    from mewcode.memory import SessionManager
     from mewcode.file_worker.history import RemoteFileHistory
     from mewcode.filehistory import (
         FileHistory,
         rebind_session_file_runtime,
     )
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
+    from mewcode.langgraph_runtime.models import create_langchain_chat_model
+    from mewcode.memory import SessionManager, cleanup_expired_sessions
+    from mewcode.memory.instructions import load_instructions
     from mewcode.permissions import (
         DangerousCommandDetector,
+        MCPToolPolicy,
         PathSandbox,
         PermissionChecker,
         RuleEngine,
-        MCPToolPolicy,
     )
+    from mewcode.teams.manager import TeamManager
     from mewcode.tools import create_default_registry
-    from mewcode.agents.loader import AgentLoader
-    from mewcode.agents.task_manager import TaskManager
-    from mewcode.agents.trace import TraceManager
     from mewcode.tools.agent_tool import AgentTool
     from mewcode.tools.impl.tool_search import ToolSearchTool
-    from mewcode.teams.manager import TeamManager
-    from mewcode.teams.models import BackendType
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
     from mewcode.worktree import WorktreeManager
-    from mewcode.config import WorktreeConfig
 
     provider = config.providers[0]
     client = create_client(provider)
@@ -590,7 +598,6 @@ async def _run_prompt(
     )
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
     session_manager = SessionManager(work_dir)
-    session_manager.cleanup()
     session = session_manager.create()
     if file_worker is not None:
         file_history = RemoteFileHistory(
@@ -623,6 +630,7 @@ async def _run_prompt(
     agent_loader.load_all()
     team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
 
+    runtime_max_iterations = config.max_iterations
     if child_context is not None:
         from mewcode.agents.parser import AgentDef
         from mewcode.agents.tool_filter import build_teammate_tools
@@ -657,8 +665,10 @@ async def _run_prompt(
             definition=definition,
         )
         instructions = (definition.system_prompt or instructions) + TEAMMATE_ADDENDUM
+        runtime_max_iterations = definition.max_turns
 
-    agent = Agent(
+    agent = LangChainRuntimeAgent(
+        model=create_langchain_chat_model(provider),
         client=client,
         registry=registry,
         protocol=provider.protocol,
@@ -668,7 +678,10 @@ async def _run_prompt(
         instructions_content=instructions,
         hook_engine=hook_engine,
         task_supervisor=task_supervisor,
+        session_id=session.session_id,
+        max_iterations=runtime_max_iterations,
     )
+    await cleanup_expired_sessions(session_manager, agent)
     runtime = rebind_session_file_runtime(
         agent=agent,
         registry=registry,
@@ -741,6 +754,7 @@ async def _run_prompt(
         last_result = await agent.run_to_completion(prompt, conv)
     except BaseException:
         session.close()
+        await agent.close()
         raise
     print(last_result, flush=True)
 
@@ -760,23 +774,21 @@ async def _run_prompt(
                 ),
             )
         session.close()
+        await agent.close()
         return
 
     if not team_manager._teams:
         session.close()
+        await agent.close()
         return
 
-    import sys
-    for i in range(90):
+    for _ in range(90):
         await asyncio.sleep(2)
         running = {k: not t.done() for k, t in task_manager._async_tasks.items()}
-        completed_ids = [t.id for t in task_manager._tasks.values() if t.status != "running"]
-        print(f"[poll {i}] running={running} completed={completed_ids} teams={list(team_manager._teams.keys())} queue_size={task_manager._notify_queue.qsize()}", file=sys.stderr, flush=True)
         notes = drain_notifications()
         if not notes:
             has_running = any(v for v in running.values())
             if not has_running:
-                print(f"[poll {i}] no running tasks, breaking", file=sys.stderr, flush=True)
                 break
             continue
         for note in notes:
@@ -786,6 +798,7 @@ async def _run_prompt(
         )
         print(last_result, flush=True)
     session.close()
+    await agent.close()
 
 
 async def _run_prompt_with_worker_cleanup(

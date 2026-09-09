@@ -581,6 +581,13 @@ def validate_bool_field(value: object, field_name: str) -> bool:
     return value
 
 
+def validate_positive_int_field(value: object, field_name: str) -> int:
+    """校验一个严格正整数配置字段，明确拒绝 bool。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ConfigError(f"'{field_name}' must be a positive integer")
+    return value
+
+
 def validate_worktree(raw_wt: dict | None) -> dict:
     """校验 worktree 配置段，返回清洗后的配置字典。"""
     defaults = {
@@ -642,6 +649,11 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
             "project configuration cannot declare 'providers'; configure providers "
             "and API keys only in ~/.mewcode/config.yaml"
         )
+    if project_layer and "max_iterations" in raw:
+        raise ConfigError(
+            "project configuration cannot declare 'max_iterations'; configure it "
+            "only in ~/.mewcode/config.yaml"
+        )
     if not project_layer and "provider_models" in raw:
         raise ConfigError(
             "'provider_models' is only allowed in project configuration"
@@ -684,6 +696,9 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
             else []
         ),
         "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
+        "max_iterations": validate_positive_int_field(
+            raw.get("max_iterations", 50), "max_iterations"
+        ),
         "sandbox": validate_sandbox(raw.get("sandbox")),
         "shell_dialect": validate_shell_dialect(
             raw.get("shell_dialect", "powershell" if os.name == "nt" else "bash")

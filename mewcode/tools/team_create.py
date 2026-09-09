@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from mewcode.tools.base import Tool, ToolResult
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
+    from mewcode.runtime.agent_protocol import RuntimeAgent
     from mewcode.teams.manager import TeamManager
 
 
@@ -73,7 +73,7 @@ class TeamCreateTool(Tool):
     def __init__(
         self,
         team_manager: TeamManager,
-        parent_agent: Agent,
+        parent_agent: RuntimeAgent,
         teammate_mode: str = "",
         is_interactive: bool = True,
         enable_coordinator_mode: bool = False,

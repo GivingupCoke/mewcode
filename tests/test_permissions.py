@@ -16,8 +16,7 @@ import pytest
 import yaml
 
 from mewcode.permissions.dangerous import is_safe_command
-from mewcode.agent import (
-    Agent,
+from mewcode.runtime.events import (
     ErrorEvent,
     LoopComplete,
     PermissionRequest,
@@ -45,6 +44,7 @@ from mewcode.permissions import (
 from mewcode.shell_analysis import ShellDialect, analyze_shell_command
 from mewcode.tools import create_default_registry
 from mewcode.tools.base import StreamEnd, StreamEvent, TextDelta, ToolCallComplete
+from runtime_support import Agent
 
 # ===========================================================================
 # 第一层：DangerousCommandDetector（危险命令检测器）
@@ -1114,7 +1114,7 @@ async def test_e2e_shell_uses_environment_snapshot_authorized_before_prompt(
         events.append(event)
         if isinstance(event, PermissionRequest):
             monkeypatch.setenv("SCRIPT", "../outside/changed.sh")
-            event.future.set_result(PermissionResponse.ALLOW)
+            agent.submit_interrupt_response(event.request_id, PermissionResponse.ALLOW)
 
     collected = _collect(events)
     assert len(collected["permission"]) == 1
@@ -1203,7 +1203,7 @@ async def test_e2e_default_mode_write_triggers_ask():
     async for e in agent.run(conv):
         if isinstance(e, PermissionRequest):
             events.append(e)
-            e.future.set_result(PermissionResponse.ALLOW)
+            agent.submit_interrupt_response(e.request_id, PermissionResponse.ALLOW)
         else:
             events.append(e)
 
@@ -1252,7 +1252,9 @@ async def test_e2e_allow_always_persists_structured_shell_prefix(tmp_path: Path)
     events = []
     async for event in agent.run(conv):
         if isinstance(event, PermissionRequest):
-            event.future.set_result(PermissionResponse.ALLOW_ALWAYS)
+            agent.submit_interrupt_response(
+                event.request_id, PermissionResponse.ALLOW_ALWAYS
+            )
         events.append(event)
 
     auto_rules = tmp_path / ".mewcode" / "rules" / "auto.rules"
@@ -1389,7 +1391,7 @@ async def test_e2e_user_denies_operation():
     async for e in agent.run(conv):
         if isinstance(e, PermissionRequest):
             events.append(e)
-            e.future.set_result(PermissionResponse.DENY)
+            agent.submit_interrupt_response(e.request_id, PermissionResponse.DENY)
         else:
             events.append(e)
 
@@ -1397,6 +1399,6 @@ async def test_e2e_user_denies_operation():
     assert len(c["permission"]) == 1
     assert len(c["tool_result"]) == 1
     assert c["tool_result"][0].is_error
-    assert "拒绝" in c["tool_result"][0].output
+    assert "denied" in c["tool_result"][0].output.lower()
     assert len(c["loop"]) == 1
     assert c["loop"][0].total_turns == 2

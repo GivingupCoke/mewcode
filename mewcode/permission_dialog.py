@@ -11,7 +11,7 @@ from textual.message import Message
 from textual.widgets import Static
 from rich.markup import escape
 
-from mewcode.agent import PermissionResponse
+from mewcode.runtime.events import PermissionResponse
 
 
 _PERM_OPTIONS = [

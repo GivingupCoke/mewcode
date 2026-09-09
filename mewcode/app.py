@@ -8,34 +8,26 @@ import asyncio
 import logging
 import os
 import random
+import re
 import shlex
 import time as _time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
+from rich.text import Text as RichText
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message as TMessage
+from textual.theme import Theme
 from textual.widgets import Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from mewcode.agent import (
-    Agent,
-    CompactNotification,
-    ErrorEvent,
-    HookEvent,
-    LoopComplete,
-    PermissionRequest,
-    PermissionResponse,
-    RetryEvent,
-    StreamText,
-    ThinkingText,
-    ToolResultEvent,
-    ToolUseEvent,
-    TurnComplete,
-    UsageEvent,
-)
+from mewcode.agents.loader import AgentLoader
+from mewcode.agents.notification import inject_task_notifications
+from mewcode.agents.task_manager import TaskManager
+from mewcode.agents.trace import TraceManager
+from mewcode.cache import FileCache
 from mewcode.client import (
     AuthenticationError,
     LLMClient,
@@ -51,57 +43,73 @@ from mewcode.commands import (
 )
 from mewcode.commands.completion import CompletionPopup
 from mewcode.commands.handlers import register_all_commands
+from mewcode.commands.handlers.skill_register import register_skill_commands
+from mewcode.commands.handlers.tasks import create_tasks_command
+from mewcode.commands.handlers.worktree import create_worktree_command
 from mewcode.config import MCPServerConfig, ProviderConfig
-from mewcode.hooks import HookContext, HookEngine
 from mewcode.conversation import ConversationManager, Message
+from mewcode.file_worker import FileWorkerClient, RemoteFileHistory
+from mewcode.filehistory import rebind_session_file_runtime
+from mewcode.hooks import HookEngine
+from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 from mewcode.mcp import MCPManager
 from mewcode.memory import (
     MemoryManager,
     Session,
     SessionManager,
+    cleanup_expired_sessions,
     find_relevant_memories,
     generate_session_summary,
     load_instructions,
-    make_compact_boundary,
     render_reminder,
 )
 from mewcode.permissions import (
     DangerousCommandDetector,
+    MCPPolicyConfig,
+    MCPToolPolicy,
     PathSandbox,
     PermissionChecker,
     PermissionMode,
     RuleEngine,
     ShellDialect,
-    MCPPolicyConfig,
-    MCPToolPolicy,
 )
-from mewcode.agents.loader import AgentLoader
-from mewcode.agents.task_manager import TaskManager
 from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
-from mewcode.agents.trace import TraceManager
-from mewcode.agents.notification import inject_task_notifications
-from mewcode.commands.handlers.tasks import create_tasks_command
+from mewcode.runtime.events import (
+    AskUserEvent,
+    CompactNotification,
+    ErrorEvent,
+    HookEvent,
+    LoopComplete,
+    PermissionRequest,
+    PlanApprovalRequest,
+    RetryEvent,
+    StreamText,
+    ThinkingText,
+    ToolResultEvent,
+    ToolUseEvent,
+    TurnComplete,
+    UsageEvent,
+)
+from mewcode.sandbox import SandboxManager
 from mewcode.skills.executor import SkillExecutor
 from mewcode.skills.loader import SkillLoader
-from mewcode.commands.handlers.skill_register import register_skill_commands
-from rich.text import Text as RichText
-from textual.theme import Theme
-from mewcode.cache import FileCache
-from mewcode.file_worker import FileWorkerClient, RemoteFileHistory
-from mewcode.filehistory import rebind_session_file_runtime
+from mewcode.teammate_tree import TeammateTree
 from mewcode.tools import ToolRegistry, create_default_registry
-from mewcode.sandbox import SandboxManager
-from mewcode.tools.base import ToolExecutionContext
 from mewcode.tools.agent_tool import AgentTool
-from mewcode.tools.ask_user import AskUserEvent, AskUserTool
+from mewcode.tools.ask_user import AskUserTool
+from mewcode.tools.base import ToolExecutionContext
 from mewcode.tools.impl.tool_search import ToolSearchTool
 from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
 from mewcode.worktree.cleanup import start_stale_cleanup_task
 from mewcode.worktree.manager import WorktreeManager
-from mewcode.commands.handlers.worktree import create_worktree_command
-from mewcode.teammate_tree import TeammateTree
 
-import re
+if TYPE_CHECKING:
+    from mewcode.askuser_dialog import InlineAskUserWidget
+    from mewcode.permission_dialog import (
+        InlineMCPServerTrustWidget,
+        InlinePermissionWidget,
+    )
+    from mewcode.plan_dialog import InlinePlanWidget
 
 MAX_TRUNCATED_LINES = 20
 MAX_AT_REF_BYTES = 10240
@@ -571,7 +579,6 @@ class MewCodeApp(App):
     CSS_PATH = "styles.tcss"
     TITLE = "MewCode"
     INLINE_PADDING = 0
-    theme = "mewcode"
     BINDINGS = [
         Binding("ctrl+c", "handle_ctrl_c", "Quit", priority=True),
         Binding("escape", "cancel", "Cancel", priority=True),
@@ -596,6 +603,7 @@ class MewCodeApp(App):
         shell_dialect: ShellDialect | str | None = None,
         sandbox_manager: SandboxManager | None = None,
         file_worker: FileWorkerClient | None = None,
+        max_iterations: int = 50,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -614,6 +622,7 @@ class MewCodeApp(App):
         self._worktree_config = worktree_config
         self._teammate_mode = teammate_mode
         self._enable_coordinator_mode = enable_coordinator_mode
+        self._max_iterations = max_iterations
         self.file_cache = FileCache()
         self.client: LLMClient | None = None
         self.conversation = ConversationManager()
@@ -627,7 +636,7 @@ class MewCodeApp(App):
             ),
             file_worker=self._file_worker,
         )
-        self.agent: Agent | None = None
+        self.agent: LangChainRuntimeAgent | None = None
         self.mcp_manager: MCPManager | None = None
         self._mcp_init_task: asyncio.Task[None] | None = None
         self._mcp_boundary_task: asyncio.Task[None] | None = None
@@ -642,7 +651,6 @@ class MewCodeApp(App):
         self._spinner_label: Static | None = None
         self._mcp_server_info: str = ""
         self._agent_task: asyncio.Task[None] | None = None
-        self._subagent_task: asyncio.Task[None] | None = None
         self._subagent_start_time: float | None = None
         self.session_manager: SessionManager | None = None
         self.session: Session | None = None
@@ -754,31 +762,31 @@ class MewCodeApp(App):
         self._instructions_content = load_instructions(work_dir)
         self.memory_manager = MemoryManager(work_dir)
         self.session_manager = SessionManager(work_dir)
-        self.session_manager.cleanup()
         self.session = self.session_manager.create()
 
-        if self._file_worker is not None and self._sandbox_manager is not None:
+        sandbox_manager = self._sandbox_manager
+        if self._file_worker is not None and sandbox_manager is not None:
             self.file_history = RemoteFileHistory(
                 self._file_worker,
                 context_provider=lambda: ToolExecutionContext(
-                    working_directory=self.agent.work_dir if self.agent else work_dir,
-                    sandbox_policy=self._sandbox_manager.policy_for(
-                        self.agent.permission_mode if self.agent else self._initial_permission_mode,
-                        workspace_root=self.agent.work_dir if self.agent else work_dir,
+                    working_directory=work_dir,
+                    sandbox_policy=sandbox_manager.policy_for(
+                        self._initial_permission_mode,
+                        workspace_root=work_dir,
                     ),
                 ),
             )
             self.file_history.configure(
                 workspace_root=work_dir,
                 session_id=self.session.session_id,
-                storage_root=self._sandbox_manager.session_tmp,
+                storage_root=sandbox_manager.session_tmp,
             )
         else:
             from mewcode.filehistory import FileHistory
             self.file_history = FileHistory(work_dir, self.session.session_id)
         for tool in self.registry.list_tools():
             if hasattr(tool, "file_history"):
-                tool.file_history = self.file_history
+                cast(Any, tool).file_history = self.file_history
 
         load_skill_tool = LoadSkill()
         self.registry.register(load_skill_tool)
@@ -803,7 +811,10 @@ class MewCodeApp(App):
         self._exit_plan_tool = ExitPlanModeTool()
         self.registry.register(self._exit_plan_tool)
 
-        self.agent = Agent(
+        from mewcode.langgraph_runtime.models import create_langchain_chat_model
+
+        agent = LangChainRuntimeAgent(
+            model=create_langchain_chat_model(provider),
             client=self.client,
             registry=self.registry,
             protocol=provider.protocol,
@@ -814,30 +825,37 @@ class MewCodeApp(App):
             memory_manager=self.memory_manager,
             hook_engine=self.hook_engine,
             task_supervisor=self.task_supervisor,
+            session_id=self.session.session_id,
+            max_iterations=self._max_iterations,
         )
-        self.agent.execution_boundary_changed = self._schedule_mcp_boundary_sync
+        self.agent = agent
+        self.run_worker(
+            cleanup_expired_sessions(self.session_manager, agent),
+            exclusive=False,
+        )
+        agent.execution_boundary_changed = self._schedule_mcp_boundary_sync
         runtime = rebind_session_file_runtime(
-            agent=self.agent,
+            agent=agent,
             registry=self.registry,
             workspace_root=work_dir,
             session_id=self.session.session_id,
             file_worker=self._file_worker,
             context_provider=(
                 lambda: ToolExecutionContext(
-                    working_directory=self.agent.work_dir,
-                    sandbox_policy=self._sandbox_manager.policy_for(
-                        self.agent.permission_mode,
-                        workspace_root=self.agent.work_dir,
+                    working_directory=agent.work_dir,
+                    sandbox_policy=sandbox_manager.policy_for(
+                        agent.permission_mode,
+                        workspace_root=agent.work_dir,
                     ),
                 )
             )
-            if self._file_worker is not None and self._sandbox_manager is not None
+            if self._file_worker is not None and sandbox_manager is not None
             else None,
         )
         self.file_history = runtime.root_history
 
-        self._exit_plan_tool._is_plan_mode = lambda: self.agent.plan_mode
-        self._exit_plan_tool._plan_exists = lambda: self.agent._get_plan_path().exists()
+        self._exit_plan_tool._is_plan_mode = lambda: agent.plan_mode
+        self._exit_plan_tool._plan_exists = lambda: agent._get_plan_path().exists()
 
         # Layer 2: 在后台异步拉取模型的 context window，不阻塞启动流程。
         # agent 已经有一个同步解析的窗口值（来自配置 / 映射表 / 默认值）；
@@ -881,32 +899,33 @@ class MewCodeApp(App):
         # --- Worktree 系统初始化 ---
         from mewcode.config import WorktreeConfig
         wt_cfg = self._worktree_config or WorktreeConfig()
-        self.worktree_manager = WorktreeManager(
+        worktree_manager = WorktreeManager(
             repo_root=work_dir,
             file_cache=self.file_cache,
             symlink_directories=wt_cfg.symlink_directories,
         )
-        restored = self.worktree_manager.restore_session()
+        self.worktree_manager = worktree_manager
+        restored = worktree_manager.restore_session()
         if restored:
             self.agent.set_work_dir(restored.worktree_path)
 
-        wt_command = create_worktree_command(self.worktree_manager)
+        wt_command = create_worktree_command(worktree_manager)
         self.command_registry.register_sync(wt_command)
 
         from mewcode.tools.enter_worktree import EnterWorktreeTool
         from mewcode.tools.exit_worktree import ExitWorktreeTool
         self.registry.register(EnterWorktreeTool(
-            worktree_manager=self.worktree_manager,
-            on_work_dir_changed=self.agent.set_work_dir,
+            worktree_manager=worktree_manager,
+            on_work_dir_changed=agent.set_work_dir,
         ))
         self.registry.register(ExitWorktreeTool(
-            worktree_manager=self.worktree_manager,
-            on_work_dir_changed=self.agent.set_work_dir,
+            worktree_manager=worktree_manager,
+            on_work_dir_changed=agent.set_work_dir,
         ))
 
         self._stale_cleanup_task = self._start_background_task(
             lambda: start_stale_cleanup_task(
-                self.worktree_manager,
+                worktree_manager,
                 wt_cfg.stale_cleanup_interval,
                 wt_cfg.stale_cutoff_hours,
             ),
@@ -925,23 +944,25 @@ class MewCodeApp(App):
         from mewcode.tools.team_create import TeamCreateTool
         from mewcode.tools.team_delete import TeamDeleteTool
 
-        self.team_manager = TeamManager(worktree_manager=self.worktree_manager, trace_manager=self.trace_manager)
+        self.team_manager = TeamManager(
+            worktree_manager=worktree_manager, trace_manager=self.trace_manager
+        )
 
         agent_tool = AgentTool(
             agent_loader=self.agent_loader,
             task_manager=self.task_manager,
             trace_manager=self.trace_manager,
-            parent_agent=self.agent,
+            parent_agent=agent,
             enable_fork=self._enable_fork,
             provider_config=provider,
-            worktree_manager=self.worktree_manager,
+            worktree_manager=worktree_manager,
             team_manager=self.team_manager,
         )
         self.registry.register(agent_tool)
 
         team_create_tool = TeamCreateTool(
             team_manager=self.team_manager,
-            parent_agent=self.agent,
+            parent_agent=agent,
             teammate_mode=self._teammate_mode,
             is_interactive=True,
             enable_coordinator_mode=self._enable_coordinator_mode,
@@ -950,7 +971,7 @@ class MewCodeApp(App):
 
         team_delete_tool = TeamDeleteTool(
             team_manager=self.team_manager,
-            parent_agent=self.agent,
+            parent_agent=agent,
         )
         self.registry.register(team_delete_tool)
 
@@ -982,20 +1003,20 @@ class MewCodeApp(App):
                 "returned, do not wait, sleep, or poll; report it to the user and "
                 "let the system deliver the completion notification."
             )
-            self.agent.set_agent_catalog("\n".join(lines), catalog_list=agent_catalog)
+            agent.set_agent_catalog("\n".join(lines), catalog_list=agent_catalog)
 
         tasks_cmd = create_tasks_command(self.task_manager)
         self.command_registry.register_sync(tasks_cmd)
 
         from mewcode.commands.handlers.trace import create_trace_command
-        trace_cmd = create_trace_command(self.trace_manager, self.agent.agent_id)
+        trace_cmd = create_trace_command(self.trace_manager, agent.agent_id)
         self.command_registry.register_sync(trace_cmd)
 
         # --- 协调者模式初始化（工具已注册，激活推迟到 TeamCreate 时） ---
         from mewcode.tools.synthetic_output import SyntheticOutputTool
 
         self.registry.register(SyntheticOutputTool())
-        self.agent._team_manager = self.team_manager
+        agent._team_manager = self.team_manager
 
         if self._mcp_server_configs:
             self._mcp_init_task = self._start_background_task(
@@ -1097,6 +1118,7 @@ class MewCodeApp(App):
                 "set_conversation": self._set_conversation,
                 "clear_chat": self._clear_chat,
                 "render_restored": self._render_restored_messages,
+                "resume_interrupted": self._resume_interrupted_session,
                 "skill_loader": self.skill_loader,
                 "skill_executor": self.skill_executor,
                 "task_supervisor": self.task_supervisor,
@@ -1105,46 +1127,43 @@ class MewCodeApp(App):
 
     def _set_session(self, session: Session) -> None:
         self.session = session
-        if self.agent:
-            work_dir = self.agent.work_dir
+        agent = self.agent
+        if agent:
+            work_dir = agent.work_dir
+            sandbox_manager = self._sandbox_manager
             runtime = rebind_session_file_runtime(
-                agent=self.agent,
+                agent=agent,
                 registry=self.registry,
                 workspace_root=work_dir,
                 session_id=session.session_id,
                 file_worker=self._file_worker,
                 context_provider=(
                     lambda: ToolExecutionContext(
-                        working_directory=self.agent.work_dir,
-                        sandbox_policy=self._sandbox_manager.policy_for(
-                            self.agent.permission_mode,
-                            workspace_root=self.agent.work_dir,
+                        working_directory=agent.work_dir,
+                        sandbox_policy=sandbox_manager.policy_for(
+                            agent.permission_mode,
+                            workspace_root=agent.work_dir,
                         ),
                     )
                 )
                 if self._file_worker is not None
-                and self._sandbox_manager is not None
+                and sandbox_manager is not None
                 else None,
             )
             self.file_history = runtime.root_history
 
     def _persist_compact_boundary(self, notification: CompactNotification) -> None:
-        """Layer-2 compact 后写入 compact_boundary 记录。
-
-        将摘要 + 原样保留的尾部内联到一条记录中，resume 时只需这一条
-        就能重建压缩后的状态。之前已写入磁盘的原始前缀不会被重放。
-        没有活跃 session 或 compact 未产出 boundary 时直接跳过。
-        """
-        if not self.session or notification.boundary is None:
-            return
-        record = make_compact_boundary(
-            notification.boundary.summary,
-            notification.boundary.keep,
-        )
-        self.session.append_record(record)
+        """Compaction is persisted atomically in the LangGraph checkpoint."""
+        del notification
 
     def _set_conversation(self, conv: ConversationManager) -> None:
         self.conversation = conv
+
+    async def _resume_interrupted_session(
+        self, conversation: ConversationManager
+    ) -> None:
+        self.conversation = conversation
+        await self._send_message("", is_notification=True)
 
     def _clear_chat(self) -> None:
         chat = self.query_one("#chat-area", VerticalScroll)
@@ -1294,16 +1313,34 @@ class MewCodeApp(App):
             self.query_one("#chat-input", ChatInput).focus()
             return
         if self._agent_task and not self._agent_task.done():
-            if self._subagent_task and not self._subagent_task.done():
-                task_id = self.task_manager.adopt_running(
-                    self._subagent_task, "background task"
-                ) if hasattr(self.task_manager, 'adopt_running') else None
-                if task_id:
-                    self._show_system_message(
-                        f"Task moved to background (id: {task_id})"
-                    )
-                    return
             self._agent_task.cancel()
+            self._clear_pending_interaction_ui()
+
+    def _clear_pending_interaction_ui(self) -> None:
+        """Clear every inline interrupt surface after response or cancellation."""
+
+        from mewcode.askuser_dialog import InlineAskUserWidget
+        from mewcode.permission_dialog import InlinePermissionWidget
+        from mewcode.plan_dialog import InlinePlanWidget
+
+        self._pending_perm_request = None
+        self._pending_askuser_event = None
+        self._pending_plan_request = None
+        for selector, widget_type in (
+            ("#perm-inline", InlinePermissionWidget),
+            ("#askuser-inline", InlineAskUserWidget),
+            ("#plan-inline", InlinePlanWidget),
+        ):
+            try:
+                self.query_one(selector, widget_type).remove()
+            except Exception:  # noqa: BLE001 - cancellation cleanup is best effort
+                continue
+        try:
+            input_widget = self.query_one("#chat-input")
+            input_widget.disabled = False
+            input_widget.focus()
+        except Exception:  # noqa: BLE001 - cancellation cleanup is best effort
+            return
 
     async def _prefetch_relevant_memories(self, query: str) -> str:
         """Run the recall selector as a side-query with an 8s timeout.
@@ -1405,7 +1442,7 @@ class MewCodeApp(App):
         await ai_row.mount(streaming_label)
 
         accumulated_text = ""
-        tool_blocks: dict[str, ToolCallBlock] = {}
+        tool_blocks: dict[str, ToolCallBlock | SubAgentBlock] = {}
 
         # 在聊天区底部启动持续旋转的加载动画
         self._thinking_start = _time.monotonic()
@@ -1439,6 +1476,7 @@ class MewCodeApp(App):
                         streaming_label = Static("", classes="message ai-message")
                         await ai_row.mount(streaming_label)
                     accumulated_text += event.text
+                    assert streaming_label is not None
                     from rich.text import Text as RichText
                     t = RichText()
                     t.append("● ", style="bold color(99)")
@@ -1483,15 +1521,18 @@ class MewCodeApp(App):
                 elif isinstance(event, PermissionRequest):
                     await self._handle_permission_request(event)
 
+                elif isinstance(event, AskUserEvent):
+                    await self._handle_askuser(event)
+
+                elif isinstance(event, PlanApprovalRequest):
+                    await self._handle_plan_approval(event)
+
                 elif isinstance(event, ToolResultEvent):
                     block = tool_blocks.get(event.tool_id)
                     if block:
                         block.set_result(event.output, event.is_error, event.elapsed)
                     self.call_after_refresh(chat.scroll_end, animate=False)
 
-                    ask_tool = self.registry.get("AskUserQuestion")
-                    if ask_tool and isinstance(ask_tool, AskUserTool) and ask_tool._pending_event:
-                        await self._handle_askuser(ask_tool._pending_event)
 
                 elif isinstance(event, TurnComplete):
                     if self.session:
@@ -1556,20 +1597,14 @@ class MewCodeApp(App):
                         for msg in self.conversation.history[history_cursor:]:
                             self.session.append(msg)
                         history_cursor = len(self.conversation.history)
-                        self.session.meta.total_tokens = (
-                            self.agent.total_input_tokens
-                            + self.agent.total_output_tokens
+                        self.session.update_usage(
+                            input_tokens=self.agent.total_input_tokens,
+                            output_tokens=self.agent.total_output_tokens,
                         )
                         self._start_background_task(
                             self._update_session_summary,
                             name="session-summary",
                             key="system:session-summary",
-                        )
-                    if self.agent.plan_mode:
-                        self._start_background_task(
-                            self._show_plan_approval,
-                            name="plan-approval",
-                            key="system:plan-approval",
                         )
 
             # 收尾：渲染剩余的累积文本
@@ -1583,6 +1618,10 @@ class MewCodeApp(App):
             self.call_after_refresh(chat.scroll_end, animate=False)
 
         except asyncio.CancelledError:
+            if self.session:
+                for msg in self.conversation.history[history_cursor:]:
+                    self.session.append(msg)
+                history_cursor = len(self.conversation.history)
             if accumulated_text:
                 if streaming_label is not None:
                     await streaming_label.remove()
@@ -1592,6 +1631,7 @@ class MewCodeApp(App):
                 )
                 await ai_row.mount(md)
             self._show_system_message("Operation cancelled")
+            self._clear_pending_interaction_ui()
         except LLMError as e:
             self._show_error(str(e))
         finally:
@@ -1643,11 +1683,12 @@ class MewCodeApp(App):
             name="agent-mailbox-response",
         )
 
-    async def _show_plan_approval(self) -> None:
+    async def _handle_plan_approval(self, request: PlanApprovalRequest) -> None:
         from mewcode.plan_dialog import InlinePlanWidget
 
         chat = self.query_one("#chat-area", VerticalScroll)
         widget = InlinePlanWidget()
+        self._pending_plan_request = request
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
         try:
@@ -1656,49 +1697,19 @@ class MewCodeApp(App):
             pass
 
     def on_inline_plan_widget_responded(
-        self, event: "InlinePlanWidget.Responded"
+        self, event: InlinePlanWidget.Responded
     ) -> None:
-        from mewcode.plan_dialog import InlinePlanWidget, PlanChoice
-
+        request = getattr(self, "_pending_plan_request", None)
         try:
-            self.query_one("#plan-inline", InlinePlanWidget).remove()
-        except Exception:
-            pass
-        try:
-            self.query_one("#chat-input").disabled = False
-            self.query_one("#chat-input").focus()
-        except Exception:
-            pass
-
-        if self.agent is None:
+            if request is not None and self.agent is not None:
+                self.agent.submit_plan_approval(
+                    request.request_id, event.permission_mode
+                )
+                self._update_mode_label()
+        except ValueError:
             return
-
-        choice = event.choice
-        feedback = event.feedback
-        plan_path = self.agent._get_plan_path()
-        plan_content = ""
-        if plan_path.exists():
-            try:
-                plan_content = plan_path.read_text(encoding="utf-8")
-            except Exception:
-                pass
-
-        pre = getattr(self, "_pre_plan_mode", PermissionMode.DEFAULT)
-        if choice == PlanChoice.YOLO:
-            self.agent.set_permission_mode(PermissionMode.BYPASS)
-            self._update_mode_label()
-            if plan_content:
-                self.send_user_message(f"Execute this plan:\n\n{plan_content}")
-        elif choice == PlanChoice.MANUAL:
-            self.agent.set_permission_mode(pre)
-            self._update_mode_label()
-            if plan_content:
-                self.send_user_message(f"Execute this plan:\n\n{plan_content}")
-        elif choice == PlanChoice.FEEDBACK:
-            if feedback:
-                self.send_user_message(feedback)
-            else:
-                self._show_system_message("Type your feedback and send.")
+        finally:
+            self._clear_pending_interaction_ui()
 
     async def _handle_askuser(self, event: AskUserEvent) -> None:
         from mewcode.askuser_dialog import InlineAskUserWidget
@@ -1714,23 +1725,18 @@ class MewCodeApp(App):
             pass
 
     def on_inline_ask_user_widget_responded(
-        self, event: "InlineAskUserWidget.Responded"
+        self, event: InlineAskUserWidget.Responded
     ) -> None:
-        from mewcode.askuser_dialog import InlineAskUserWidget
-
         req = getattr(self, "_pending_askuser_event", None)
-        if req is not None and not req.future.done():
-            req.future.set_result(event.answers if event.answers else {})
-            self._pending_askuser_event = None
         try:
-            self.query_one("#askuser-inline", InlineAskUserWidget).remove()
-        except Exception:
-            pass
-        try:
-            self.query_one("#chat-input").disabled = False
-            self.query_one("#chat-input").focus()
-        except Exception:
-            pass
+            if req is not None and self.agent is not None:
+                self.agent.submit_interrupt_response(
+                    req.request_id, event.answers if event.answers else {}
+                )
+        except ValueError:
+            return
+        finally:
+            self._clear_pending_interaction_ui()
 
     def _start_spinner(self) -> None:
         """启动 braille spinner 动画（每帧 80ms）。"""
@@ -1842,26 +1848,16 @@ class MewCodeApp(App):
             pass
 
     def on_inline_permission_widget_responded(
-        self, event: "InlinePermissionWidget.Responded"
+        self, event: InlinePermissionWidget.Responded
     ) -> None:
-        from mewcode.permission_dialog import InlinePermissionWidget
-
         req = getattr(self, "_pending_perm_request", None)
-        if req is not None:
-            req.future.set_result(event.response)
-            self._pending_perm_request = None
-        # 从聊天区移除权限弹窗组件
         try:
-            widget = self.query_one("#perm-inline", InlinePermissionWidget)
-            widget.remove()
-        except Exception:
-            pass
-        # 重新启用输入框
-        try:
-            self.query_one("#chat-input").disabled = False
-            self.query_one("#chat-input").focus()
-        except Exception:
-            pass
+            if req is not None and self.agent is not None:
+                self.agent.submit_interrupt_response(req.request_id, event.response)
+        except ValueError:
+            return
+        finally:
+            self._clear_pending_interaction_ui()
 
     # -----------------------------------------------------------------
     # 恢复 session 的消息渲染
@@ -1963,7 +1959,7 @@ class MewCodeApp(App):
         return await future
 
     def on_inline_mcpserver_trust_widget_responded(
-        self, event: "InlineMCPServerTrustWidget.Responded"
+        self, event: InlineMCPServerTrustWidget.Responded
     ) -> None:
         from mewcode.permission_dialog import InlineMCPServerTrustWidget
 
@@ -2030,13 +2026,15 @@ class MewCodeApp(App):
             parts = []
             for cfg in self._mcp_server_configs:
                 srv_name = cfg.name if hasattr(cfg, 'name') else str(cfg)
-                tool_names = [
-                    t.name
-                    for t in self.registry.list_tools()
-                    if getattr(t, "authorization_kind", "") == "mcp"
-                    and getattr(t, "mcp_identity", None) is not None
-                    and t.mcp_identity.server == srv_name
-                ]
+                tool_names = []
+                for tool in self.registry.list_tools():
+                    identity = getattr(tool, "mcp_identity", None)
+                    if (
+                        getattr(tool, "authorization_kind", "") == "mcp"
+                        and identity is not None
+                        and identity.server == srv_name
+                    ):
+                        tool_names.append(tool.name)
                 section = f"## {srv_name}\n"
                 if tool_names:
                     section += "Available tools: " + ", ".join(tool_names)
@@ -2054,13 +2052,14 @@ class MewCodeApp(App):
         mode: PermissionMode,
     ) -> None:
         self._pending_mcp_boundary = (work_dir, mode)
-        if self._file_worker is not None:
+        file_worker = self._file_worker
+        if file_worker is not None:
             if (
                 self._file_worker_boundary_task is None
                 or self._file_worker_boundary_task.done()
             ):
                 self._file_worker_boundary_task = self._start_background_task(
-                    lambda: self._file_worker.rebind(
+                    lambda: file_worker.rebind(
                         ToolExecutionContext(
                             working_directory=work_dir,
                             sandbox_policy=(
@@ -2183,25 +2182,17 @@ class MewCodeApp(App):
             # Stop producers and all previously detached work before finalizers.
             await self._shutdown_background_tasks(timeout=2.0)
 
-            if self.agent and self.agent.memory_manager:
+            agent = self.agent
+            if agent and agent.memory_manager:
                 await self._run_shutdown_task(
-                    lambda: self.agent._extract_memories(self.conversation),
+                    lambda: agent._extract_memories(self.conversation),
                     kind=TaskKind.MEMORY,
                     name="final-memory-extraction",
                     timeout=2.0,
                 )
 
-            if self.hook_engine:
-                await self._run_shutdown_task(
-                    lambda: self.hook_engine.run_hooks(
-                            "shutdown",
-                            HookContext(event_name="shutdown"),
-                            force_sync=True,
-                        ),
-                    kind=TaskKind.HOOK,
-                    name="hook:shutdown",
-                    timeout=2.0,
-                )
+            if self.agent:
+                await self.agent.close()
 
             await self._shutdown_mcp()
 
@@ -2252,7 +2243,7 @@ class MewCodeApp(App):
         PermissionMode.DEFAULT: "default",
         PermissionMode.ACCEPT_EDITS: "accept-edits",
         PermissionMode.PLAN: "plan",
-        PermissionMode.BYPASS: "YOLO",
+        PermissionMode.BYPASS: "bypassPermissions",
     }
 
     def _update_mode_label(self) -> None:

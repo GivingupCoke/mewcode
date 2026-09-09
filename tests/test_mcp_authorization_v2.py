@@ -692,7 +692,7 @@ def test_mcp_permission_description_redacts_sensitive_arguments() -> None:
 
 
 def test_explicit_prompt_widget_only_offers_once_or_deny() -> None:
-    from mewcode.agent import PermissionResponse
+    from mewcode.runtime.events import PermissionResponse
     from mewcode.permission_dialog import InlinePermissionWidget
 
     widget = InlinePermissionWidget(
@@ -726,7 +726,6 @@ def test_first_connection_widget_shows_stdio_sandbox_boundary() -> None:
 async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
     tmp_path: Path,
 ) -> None:
-    from mewcode.agent import Agent, PermissionRequest, PermissionResponse
     from mewcode.client import LLMClient
     from mewcode.conversation import ConversationManager
     from mewcode.permissions import (
@@ -735,7 +734,9 @@ async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
         PermissionChecker,
         RuleEngine,
     )
+    from mewcode.runtime.events import PermissionRequest, PermissionResponse
     from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
+    from runtime_support import Agent
 
     class FakeLLMClient(LLMClient):
         def __init__(self) -> None:
@@ -795,6 +796,8 @@ async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
     async for event in agent.run(conversation):
         if isinstance(event, PermissionRequest):
             assert event.allow_always is False
-            event.future.set_result(PermissionResponse.ALLOW_ALWAYS)
+            agent.submit_interrupt_response(
+                event.request_id, PermissionResponse.ALLOW_ALWAYS
+            )
 
     assert not store_path.exists()

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from mewcode.teams.progress import TeammateProgress, random_verb
 
 if TYPE_CHECKING:
-    from mewcode.agent import Agent
+    from mewcode.runtime.agent_protocol import RuntimeAgent
     from mewcode.conversation import ConversationManager
     from mewcode.teams.models import TeammateInfo
 
@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 class InProcessTeammateHandle:
     def __init__(
         self,
-        agent: Agent,
+        agent: RuntimeAgent,
         task: asyncio.Task[str],
         name: str,
         progress: TeammateProgress | None = None,
@@ -52,7 +52,7 @@ class InProcessTeammateHandle:
 
 
 def spawn_inprocess_teammate(
-    agent: Agent,
+    agent: RuntimeAgent,
     prompt: str,
     name: str,
     conversation: ConversationManager | None = None,

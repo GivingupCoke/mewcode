@@ -98,12 +98,12 @@ async def _rewind(ctx) -> None:
         changed = fh.rewind(idx, expected_sequence=snap.sequence)
         if inspect.isawaitable(changed):
             changed = await changed
-        ctx.conversation.replace_history(ctx.conversation.history[: snap.message_index])
+        await ctx.agent.rewind_conversation(ctx.conversation, snap.message_index)
         ctx.ui.add_system_message(
             f"⟲ Rewound to checkpoint {checkpoint}. Restored {len(changed)} file(s) and conversation."
         )
     elif option == 2:
-        ctx.conversation.replace_history(ctx.conversation.history[: snap.message_index])
+        await ctx.agent.rewind_conversation(ctx.conversation, snap.message_index)
         ctx.ui.add_system_message(
             f"⟲ Rewound conversation to checkpoint {checkpoint}. Files unchanged."
         )

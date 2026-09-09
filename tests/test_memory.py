@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-import json
-import tempfile
+import os
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -26,7 +26,6 @@ from mewcode.memory.instructions import (
 )
 from mewcode.memory.session import (
     RecordType,
-    ResumeResult,
     Session,
     SessionManager,
     SessionMeta,
@@ -166,7 +165,23 @@ class TestSessionRecord:
 # =========================================================================
 
 class TestSession:
-    def test_append_writes_jsonl_and_updates_meta(self, tmp_path: Path) -> None:
+    def test_update_usage_persists_input_and_output_tokens(
+        self, tmp_path: Path
+    ) -> None:
+        manager = SessionManager(str(tmp_path))
+        session = manager.create()
+
+        session.update_usage(input_tokens=120, output_tokens=30)
+
+        resumed = manager.resume(session.session_id)
+        assert resumed is not None
+        assert resumed.session.meta.input_tokens == 120
+        assert resumed.session.meta.output_tokens == 30
+        assert resumed.session.meta.total_tokens == 150
+
+    def test_append_writes_human_readable_jsonl_and_updates_metadata(
+        self, tmp_path: Path
+    ) -> None:
         sessions_dir = tmp_path / ".mewcode" / "sessions"
         sessions_dir.mkdir(parents=True)
         meta = SessionMeta(id="test_session")
@@ -178,10 +193,40 @@ class TestSession:
             session.append(Message(role="user", content="hello"))
             session.append(Message(role="assistant", content="hi"))
 
-        lines = jsonl_path.read_text(encoding="utf-8").strip().split("\n")
-        assert len(lines) == 2
+        lines = jsonl_path.read_text(encoding="utf-8").strip().splitlines()
+        records = [SessionRecord.from_jsonl(line) for line in lines]
+        assert [record.content for record in records if record is not None] == [
+            "hello",
+            "hi",
+        ]
         assert meta.message_count == 2
         assert meta.title == "hello"
+
+    def test_jsonl_write_failure_does_not_block_metadata_update(
+        self, tmp_path: Path
+    ) -> None:
+        sessions_dir = tmp_path / ".mewcode" / "sessions"
+        sessions_dir.mkdir(parents=True)
+        meta = SessionMeta(id="test_session")
+        (sessions_dir / "test_session.jsonl").mkdir()
+        session = Session("test_session", None, meta, sessions_dir)
+
+        session.append(Message(role="user", content="hello"))
+
+        assert meta.message_count == 1
+        assert SessionMeta.load(sessions_dir / "test_session.meta") is not None
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
+    def test_jsonl_and_metadata_are_private(self, tmp_path: Path) -> None:
+        manager = SessionManager(str(tmp_path))
+        session = manager.create()
+        session.append(Message(role="user", content="secret"))
+
+        jsonl_path = manager._sessions_dir / f"{session.session_id}.jsonl"
+        meta_path = manager._sessions_dir / f"{session.session_id}.meta"
+        assert stat.S_IMODE(jsonl_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(meta_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(manager._sessions_dir.stat().st_mode) == 0o700
 
     def test_title_set_from_first_user_message(self, tmp_path: Path) -> None:
         sessions_dir = tmp_path / ".mewcode" / "sessions"
@@ -232,6 +277,36 @@ class TestSessionManager:
         removed = mgr.cleanup(max_age_days=30)
         assert removed == 1
         assert len(mgr.list()) == 0
+
+    @pytest.mark.asyncio
+    async def test_coordinated_cleanup_removes_checkpoint_before_catalog(
+        self, tmp_path: Path
+    ) -> None:
+        from mewcode.memory.session import cleanup_expired_sessions
+
+        manager = SessionManager(str(tmp_path))
+        session = manager.create()
+        session.meta.last_active = datetime.now(timezone.utc) - timedelta(days=31)
+        session.meta.save(manager._sessions_dir / f"{session.session_id}.meta")
+        deleted_threads: list[str] = []
+
+        class _Runtime:
+            async def delete_session(self, session_id: str) -> bool:
+                deleted_threads.append(session_id)
+                return True
+
+        removed = await cleanup_expired_sessions(manager, _Runtime(), max_age_days=30)
+
+        assert removed == 1
+        assert deleted_threads == [session.session_id]
+        assert manager.resume(session.session_id) is None
+
+    def test_resume_rejects_catalog_path_traversal(self, tmp_path: Path) -> None:
+        manager = SessionManager(str(tmp_path))
+        escaped = manager._sessions_dir.parent / "escaped.meta"
+        SessionMeta(id="escaped").save(escaped)
+
+        assert manager.resume("../escaped") is None
 
     def test_create_generates_valid_id(self, tmp_path: Path) -> None:
         mgr = SessionManager(str(tmp_path))
@@ -337,7 +412,7 @@ class TestRecordsToMessages:
         assert messages[0].content == "hi"
 
 class TestSessionResume:
-    def test_resume_restores_messages(self, tmp_path: Path) -> None:
+    def test_resume_returns_catalog_entry_without_duplicate_messages(self, tmp_path: Path) -> None:
         mgr = SessionManager(str(tmp_path))
         s = mgr.create()
         sid = s.session_id
@@ -347,9 +422,7 @@ class TestSessionResume:
 
         result = mgr.resume(sid)
         assert result is not None
-        assert len(result.messages) == 2
-        assert result.messages[0].content == "hello"
-        assert result.messages[1].content == "hi"
+        assert result.messages == []
         result.session.close()
 
     def test_resume_nonexistent_returns_none(self, tmp_path: Path) -> None:
@@ -375,7 +448,7 @@ class TestSessionResume:
 
         result = mgr.resume(sid)
         assert result is not None
-        assert len(result.messages) == 2
+        assert result.messages == []
         result.session.close()
 
 # =========================================================================
@@ -441,12 +514,8 @@ class TestCompactBoundaryRoundTrip:
         assert summary == ""
         assert keep_msgs == []
 
-    def test_resume_rebuilds_compacted_state(self, tmp_path: Path) -> None:
-        """核心往返流程：原始前缀 + 边界（摘要 + 保留消息）+ 边界之后的消息。
-
-        恢复时必须重建出「已压缩」的状态：摘要存在、保留的消息原样保留、
-        边界之前的原始前缀不被重放，且边界之后追加的消息正常存在。
-        """
+    def test_resume_ignores_compacted_jsonl_history(self, tmp_path: Path) -> None:
+        """JSONL 只供人工查看，SessionManager 不再从中恢复消息。"""
         mgr = SessionManager(str(tmp_path))
         s = mgr.create()
         sid = s.session_id
@@ -471,28 +540,11 @@ class TestCompactBoundaryRoundTrip:
 
         result = mgr.resume(sid)
         assert result is not None
-        contents = [m.content for m in result.messages]
-
-        # 摘要存在（以一条 user 消息的形式呈现）
-        assert any("SUMMARY OF OLD STUFF" in c for c in contents)
-        # 保留的尾部消息原样存在
-        assert "KEPT recent question" in contents
-        assert "KEPT recent answer" in contents
-        # 边界之后的续写存在
-        assert "NEW followup" in contents
-        assert "NEW reply" in contents
-        # 边界之前的原始前缀未被重放
-        assert all("OLD raw" not in c for c in contents)
-
-        # 结构顺序：先摘要，再保留消息，最后是边界之后的消息。
-        summary_idx = next(i for i, c in enumerate(contents) if "SUMMARY OF OLD STUFF" in c)
-        keep_idx = contents.index("KEPT recent question")
-        post_idx = contents.index("NEW followup")
-        assert summary_idx < keep_idx < post_idx
+        assert result.messages == []
         result.session.close()
 
-    def test_resume_uses_last_boundary_when_multiple(self, tmp_path: Path) -> None:
-        """链式压缩：只有最后一个边界才决定恢复后的状态。"""
+    def test_resume_ignores_multiple_jsonl_boundaries(self, tmp_path: Path) -> None:
+        """JSONL 中有多少压缩边界都不会改变恢复结果。"""
         mgr = SessionManager(str(tmp_path))
         s = mgr.create()
         sid = s.session_id
@@ -510,19 +562,11 @@ class TestCompactBoundaryRoundTrip:
 
         result = mgr.resume(sid)
         assert result is not None
-        contents = [m.content for m in result.messages]
-        assert any("SECOND summary" in c for c in contents)
-        assert "gen2 kept" in contents
-        assert "after second" in contents
-        # 第一代压缩的所有内容都已消失。
-        assert all("FIRST summary" not in c for c in contents)
-        assert "gen1 kept" not in contents
-        assert "between boundaries" not in contents
-        assert all("gen0 raw" not in c for c in contents)
+        assert result.messages == []
         result.session.close()
 
-    def test_resume_no_boundary_full_replay(self, tmp_path: Path) -> None:
-        """向后兼容：没有边界的会话仍然完整重放。"""
+    def test_resume_ignores_plain_jsonl_history(self, tmp_path: Path) -> None:
+        """没有压缩边界的旧 JSONL 同样不会被恢复。"""
         mgr = SessionManager(str(tmp_path))
         s = mgr.create()
         sid = s.session_id
@@ -534,8 +578,7 @@ class TestCompactBoundaryRoundTrip:
 
         result = mgr.resume(sid)
         assert result is not None
-        contents = [m.content for m in result.messages]
-        assert contents == ["q1", "a1", "q2", "a2"]
+        assert result.messages == []
         result.session.close()
 
     def test_append_record_does_not_bump_message_count(self, tmp_path: Path) -> None:
@@ -574,6 +617,8 @@ class TestSessionMeta:
             summary="A test",
             message_count=10,
             total_tokens=5000,
+            input_tokens=4500,
+            output_tokens=500,
         )
         path = tmp_path / "test.meta"
         meta.save(path)
@@ -583,6 +628,28 @@ class TestSessionMeta:
         assert loaded.id == "test_123"
         assert loaded.title == "Test session"
         assert loaded.message_count == 10
+        assert loaded.input_tokens == 4500
+        assert loaded.output_tokens == 500
+
+    def test_load_old_metadata_derives_input_tokens_from_total(
+        self, tmp_path: Path
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        path = tmp_path / "legacy.meta"
+        path.write_text(
+            '{"id":"legacy","total_tokens":42,"created_at":"'
+            + now
+            + '","last_active":"'
+            + now
+            + '"}',
+            encoding="utf-8",
+        )
+
+        loaded = SessionMeta.load(path)
+
+        assert loaded is not None
+        assert loaded.input_tokens == 42
+        assert loaded.output_tokens == 0
 
     def test_load_invalid_returns_none(self, tmp_path: Path) -> None:
         path = tmp_path / "bad.meta"
@@ -666,6 +733,19 @@ class TestMemoryManager:
         assert "docs at example.com" in project_content
         assert "use spaces" not in project_content
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
+    def test_memory_files_are_private(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        manager = MemoryManager(str(tmp_path / "project"))
+
+        manager._write_memories("### 用户偏好\n- use spaces\n")
+
+        assert stat.S_IMODE(manager.user_path.stat().st_mode) == 0o600
+
 # =========================================================================
 # H. 会话注入长期记忆 inject_long_term_memory
 # =========================================================================
@@ -734,3 +814,140 @@ class TestMemoryExtraction:
         assert "项目知识" in MEMORY_EXTRACTION_PROMPT
         assert "参考资料" in MEMORY_EXTRACTION_PROMPT
         assert "不要重复添加" in MEMORY_EXTRACTION_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_assistant_only_claims_are_not_memory_sources(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        manager = MemoryManager(str(tmp_path / "project"))
+        calls: list[str] = []
+
+        class _Client:
+            async def stream(self, conversation, *, system):
+                del system
+                calls.append(conversation.history[0].content)
+                if False:
+                    yield None
+
+        conversation = ConversationManager(
+            history=[Message(role="assistant", content="项目使用 PostgreSQL")]
+        )
+
+        await manager.extract(
+            _Client(), conversation, "openai", session_id="session-a"
+        )
+
+        assert calls == []
+        assert manager.load() == ""
+
+    @pytest.mark.asyncio
+    async def test_extraction_cursor_is_scoped_by_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mewcode.tools.base import StreamEnd, TextDelta
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        manager = MemoryManager(str(tmp_path / "project"))
+        prompts: list[str] = []
+
+        class _Client:
+            async def stream(self, conversation, *, system):
+                del system
+                prompts.append(conversation.history[0].content)
+                yield TextDelta('{"items": []}')
+                yield StreamEnd("end_turn", 0, 0)
+
+        await manager.extract(
+            _Client(),
+            ConversationManager(history=[Message(role="user", content="first")]),
+            "openai",
+            session_id="session-a",
+        )
+        await manager.extract(
+            _Client(),
+            ConversationManager(history=[Message(role="user", content="second")]),
+            "openai",
+            session_id="session-b",
+        )
+
+        assert len(prompts) == 2
+        assert "second" in prompts[1]
+
+    @pytest.mark.asyncio
+    async def test_extraction_tracks_new_messages_after_history_shrinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mewcode.tools.base import StreamEnd, TextDelta
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        manager = MemoryManager(str(tmp_path / "project"))
+        prompts: list[str] = []
+
+        class _Client:
+            async def stream(self, conversation, *, system):
+                del system
+                prompts.append(conversation.history[0].content)
+                yield TextDelta('{"items": []}')
+                yield StreamEnd("end_turn", 0, 0)
+
+        conversation = ConversationManager()
+        for index in range(20):
+            conversation.add_user_message(f"old message {index}")
+        retained = conversation.history[-1]
+
+        await manager.extract(
+            _Client(), conversation, "openai", session_id="shrunk-session"
+        )
+
+        conversation.replace_history([retained])
+        conversation.add_user_message("新的偏好：回答时先说结论")
+        await manager.extract(
+            _Client(), conversation, "openai", session_id="shrunk-session"
+        )
+
+        assert len(prompts) == 2
+        assert "新的偏好：回答时先说结论" in prompts[1]
+        assert "old message 19" not in prompts[1]
+
+    @pytest.mark.asyncio
+    async def test_extraction_requires_an_exact_user_source_quote(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mewcode.tools.base import StreamEnd, TextDelta
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        manager = MemoryManager(str(tmp_path / "project"))
+
+        class _Client:
+            async def stream(self, conversation, *, system):
+                del conversation, system
+                yield TextDelta(
+                    '{"items": ['
+                    '{"category":"用户偏好","content":"使用空格缩进",'
+                    '"source_index":0,"source_quote":"我偏好使用空格缩进"},'
+                    '{"category":"项目知识","content":"项目使用 PostgreSQL",'
+                    '"source_index":0,"source_quote":"项目使用 PostgreSQL"}'
+                    "]}"
+                )
+                yield StreamEnd("end_turn", 0, 0)
+
+        await manager.extract(
+            _Client(),
+            ConversationManager(
+                history=[Message(role="user", content="我偏好使用空格缩进")]
+            ),
+            "openai",
+            session_id="session-a",
+        )
+
+        assert "使用空格缩进" in manager.user_path.read_text(encoding="utf-8")
+        assert not manager.project_path.exists()

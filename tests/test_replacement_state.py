@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from mewcode.context.manager import (
     AGGREGATE_CHAR_LIMIT,
@@ -23,6 +26,7 @@ from mewcode.context.manager import (
     reconstruct_replacement_state,
 )
 from mewcode.conversation import ConversationManager, Message, ToolResultBlock
+
 
 def _one_msg_conv(*results: ToolResultBlock) -> ConversationManager:
     conv = ConversationManager()
@@ -66,6 +70,7 @@ def test_apply_does_not_mutate_conv(tmp_path: Path) -> None:
     api_conv, _ = apply_tool_result_budget(conv, tmp_path, state)
 
     # 原始 conv 必须保持不变（方案 B 的不变量）
+    assert id(conv.history) == orig_history_id
     assert conv.history[0].tool_results[0].content == orig_content
     # api_conv 是另一个 ConversationManager，底层由另一个列表支撑
     assert api_conv is not conv
@@ -234,3 +239,16 @@ def test_append_and_load_records_roundtrip(tmp_path: Path) -> None:
     for line in lines:
         obj = json.loads(line)
         assert set(obj.keys()) >= {"kind", "tool_use_id", "replacement"}
+
+
+def test_replacement_records_are_private_on_posix(tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits are not available on Windows")
+
+    append_replacement_records(
+        tmp_path,
+        [ContentReplacementRecord(tool_use_id="secret", replacement="value")],
+    )
+
+    mode = (tmp_path / REPLACEMENT_RECORDS_FILENAME).stat().st_mode & 0o777
+    assert mode == 0o600

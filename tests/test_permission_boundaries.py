@@ -6,10 +6,11 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.messages import AIMessage
 from pydantic import BaseModel
 
-from mewcode.agent import Agent, _PreparedToolCall
 from mewcode.config import ConfigError, UntrustedProjectError, load_config
+from mewcode.langgraph_runtime.tools import MewCodeToolPreparationMiddleware
 from mewcode.permissions import (
     DangerousCommandDetector,
     Decision,
@@ -26,8 +27,9 @@ from mewcode.project_trust import (
 from mewcode.shell_analysis import ShellDialect
 from mewcode.skills.loader import SkillDef
 from mewcode.tools import ToolRegistry
-from mewcode.tools.base import Tool, ToolCallComplete, ToolExecutionContext, ToolResult
-from mewcode.tools.bash import Bash, Params as BashParams
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.bash import Bash
+from mewcode.tools.bash import Params as BashParams
 from mewcode.tools.load_skill import (
     LoadSkill,
     LoadSkillParams,
@@ -58,7 +60,8 @@ class _CanonicalTool(Tool):
     params_model = _CanonicalParams
     category = "read"
 
-    async def execute(self, params: _CanonicalParams) -> ToolResult:
+    async def execute(self, params: BaseModel) -> ToolResult:
+        assert isinstance(params, _CanonicalParams)
         return ToolResult(str(params.count))
 
 
@@ -71,7 +74,6 @@ async def test_tool_arguments_are_canonicalized_before_hooks_and_permission_chec
     class RecordingHooks:
         async def run_pre_tool_hooks(self, ctx):
             seen["hook"] = ctx.tool_args
-            return None
 
         def drain_notifications(self):
             return []
@@ -85,26 +87,35 @@ async def test_tool_arguments_are_canonicalized_before_hooks_and_permission_chec
 
     registry = ToolRegistry()
     registry.register(_CanonicalTool())
-    agent = Agent(
-        MagicMock(),
+    middleware = MewCodeToolPreparationMiddleware(
         registry,
-        "anthropic",
-        work_dir=str(tmp_path),
         permission_checker=RecordingChecker(),  # type: ignore[arg-type]
         hook_engine=RecordingHooks(),  # type: ignore[arg-type]
     )
 
-    outputs = [
-        item
-        async for item in agent._prepare_tool_call(
-            ToolCallComplete("t1", "Canonical", {"count": "7"})
-        )
-    ]
-    prepared = next(item for item in outputs if isinstance(item, _PreparedToolCall))
+    update = await middleware.aafter_model(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "t1", "name": "Canonical", "args": {"count": "7"}}
+                    ],
+                )
+            ],
+            "tool_events": [],
+            "prepared_calls": {},
+            "interrupt_responses": {},
+        },
+        None,
+    )
+    assert update is not None
+    prepared = update["prepared_calls"]["t1"]
 
     assert seen["hook"] == {"count": 7}
     assert seen["permission"] == {"count": 7}
-    assert prepared.params == _CanonicalParams(count=7)
+    assert prepared["arguments"] == {"count": 7}
+    assert prepared["status"] == "ready"
 
 
 @pytest.mark.asyncio
@@ -116,7 +127,6 @@ async def test_invalid_parameters_stop_before_hooks_and_permission_check(
     class RecordingHooks:
         async def run_pre_tool_hooks(self, ctx):
             called.append("hook")
-            return None
 
         def drain_notifications(self):
             return []
@@ -130,27 +140,38 @@ async def test_invalid_parameters_stop_before_hooks_and_permission_check(
 
     registry = ToolRegistry()
     registry.register(_CanonicalTool())
-    agent = Agent(
-        MagicMock(),
+    middleware = MewCodeToolPreparationMiddleware(
         registry,
-        "anthropic",
-        work_dir=str(tmp_path),
         permission_checker=RecordingChecker(),  # type: ignore[arg-type]
         hook_engine=RecordingHooks(),  # type: ignore[arg-type]
     )
 
-    outputs = [
-        item
-        async for item in agent._prepare_tool_call(
-            ToolCallComplete("t1", "Canonical", {"count": "not-an-int"})
-        )
-    ]
-    prepared = next(item for item in outputs if isinstance(item, _PreparedToolCall))
+    update = await middleware.aafter_model(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "t1",
+                            "name": "Canonical",
+                            "args": {"count": "not-an-int"},
+                        }
+                    ],
+                )
+            ],
+            "tool_events": [],
+            "prepared_calls": {},
+            "interrupt_responses": {},
+        },
+        None,
+    )
+    assert update is not None
+    prepared = update["prepared_calls"]["t1"]
 
     assert called == []
-    assert prepared.terminal_result is not None
-    assert prepared.terminal_result.result.is_error is True
-    assert "Parameter validation error" in prepared.terminal_result.result.output
+    assert prepared["status"] == "rejected"
+    assert "Parameter validation error" in prepared["reason"]
 
 
 @pytest.mark.parametrize(

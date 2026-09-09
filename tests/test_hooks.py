@@ -756,11 +756,12 @@ class TestAgentHookIntegration:
 
     @pytest.mark.asyncio
     async def test_pre_tool_use_reject_skips_tool(self):
-        from mewcode.agent import Agent, ToolResultEvent
         from mewcode.client import LLMClient
         from mewcode.conversation import ConversationManager
+        from mewcode.runtime.events import ToolResultEvent
         from mewcode.tools import create_default_registry
         from mewcode.tools.base import StreamEnd, StreamEvent, TextDelta, ToolCallComplete
+        from runtime_support import Agent
 
         class MockClient(LLMClient):
             def __init__(self):
@@ -813,11 +814,12 @@ class TestAgentHookIntegration:
     @pytest.mark.asyncio
     async def test_parallel_tool_calls_run_pre_and_post_hooks(self, tmp_path):
         """并发工具调用与串行调用遵守相同的 Hook 生命周期。"""
-        from mewcode.agent import Agent, HookEvent
         from mewcode.client import LLMClient
         from mewcode.conversation import ConversationManager
+        from mewcode.runtime.events import HookEvent
         from mewcode.tools import create_default_registry
         from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
+        from runtime_support import Agent
 
         first = tmp_path / "first.txt"
         second = tmp_path / "second.txt"

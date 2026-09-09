@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +37,7 @@ class Message:
     tool_uses: list[ToolUseBlock] = field(default_factory=list)
     tool_results: list[ToolResultBlock] = field(default_factory=list)
     thinking_blocks: list[ThinkingBlock] = field(default_factory=list)
+    message_id: str = field(default_factory=lambda: uuid.uuid4().hex, compare=False)
 
 
 # 估算最后一次 API 用量锚点之后追加的消息 token 开销时使用的字符/token 比率。
@@ -114,14 +116,21 @@ class ConversationManager:
         tail = self.history[self.anchor_count:]
         return self.baseline_tokens + estimate_tokens(tail)
 
-    def add_user_message(self, content: str) -> None:
-        self.history.append(Message(role="user", content=content))
+    def add_user_message(self, content: str, *, message_id: str | None = None) -> None:
+        self.history.append(
+            Message(
+                role="user",
+                content=content,
+                message_id=message_id or uuid.uuid4().hex,
+            )
+        )
 
     def add_assistant_message(
         self,
         content: str,
         tool_uses: list[ToolUseBlock] | None = None,
         thinking_blocks: list[ThinkingBlock] | None = None,
+        message_id: str | None = None,
     ) -> None:
         self.history.append(
             Message(
@@ -129,6 +138,7 @@ class ConversationManager:
                 content=content,
                 tool_uses=tool_uses or [],
                 thinking_blocks=thinking_blocks or [],
+                message_id=message_id or uuid.uuid4().hex,
             )
         )
 
@@ -140,11 +150,20 @@ class ConversationManager:
             )
         )
 
-    def add_tool_results_message(self, tool_results: list[ToolResultBlock]) -> None:
+    def add_tool_results_message(
+        self,
+        tool_results: list[ToolResultBlock],
+        *,
+        message_id: str | None = None,
+    ) -> None:
         self.history.append(
-            Message(role="user", content="", tool_results=tool_results)
+            Message(
+                role="user",
+                content="",
+                tool_results=tool_results,
+                message_id=message_id or uuid.uuid4().hex,
+            )
         )
-
 
     def inject_environment(self, context: str) -> None:
         if not self.env_injected:
@@ -195,7 +214,6 @@ class ConversationManager:
         self.baseline_tokens = 0
         self.anchor_count = 0
         self.last_input_tokens = 0
-
 
     def get_messages(self) -> list[Message]:
         return list(self.history)

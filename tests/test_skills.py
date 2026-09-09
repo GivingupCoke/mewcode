@@ -634,7 +634,6 @@ class TestLoadSkillTool:
 
 class TestAgentSkillIntegration:
     def test_activate_and_clear(self) -> None:
-        from mewcode.agent import Agent
         from mewcode.prompts import build_environment_context
 
         env = build_environment_context(
@@ -657,12 +656,16 @@ class TestAgentSkillIntegration:
         agent = MagicMock()
         agent.active_skills = {}
 
-        from mewcode.agent import Agent
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 
-        real_agent = MagicMock(spec=Agent)
+        real_agent = MagicMock(spec=LangChainRuntimeAgent)
         real_agent.active_skills = {}
-        real_agent.activate_skill = Agent.activate_skill.__get__(real_agent)
-        real_agent.clear_active_skills = Agent.clear_active_skills.__get__(real_agent)
+        real_agent.activate_skill = LangChainRuntimeAgent.activate_skill.__get__(
+            real_agent
+        )
+        real_agent.clear_active_skills = (
+            LangChainRuntimeAgent.clear_active_skills.__get__(real_agent)
+        )
 
         real_agent.activate_skill("test", "SOP")
         assert "test" in real_agent.active_skills

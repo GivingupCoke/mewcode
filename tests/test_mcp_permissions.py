@@ -54,7 +54,10 @@ def test_project_mcp_config_cannot_replace_user_connection(tmp_path: Path) -> No
     try:
         ProjectTrustStore(tmp_path / "trusted.json").trust(project_root)
         with pytest.raises(ConfigError, match="cannot override a user MCP connection"):
-            load_config(project_root=project_root, trust_store=ProjectTrustStore(tmp_path / "trusted.json"))
+            load_config(
+                project_root=project_root,
+                trust_store=ProjectTrustStore(tmp_path / "trusted.json"),
+            )
     finally:
         monkeypatch.undo()
 
@@ -169,14 +172,20 @@ def test_session_allow_is_not_persistent(tmp_path: Path) -> None:
     store = MCPRuleStore(tmp_path / "mcp-rules.yaml")
     first = _policy(store=store)
     first.allow_for_session(_identity())
-    assert first.evaluate(
-        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
-    ).effect == "allow"
+    assert (
+        first.evaluate(
+            _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
+        ).effect
+        == "allow"
+    )
 
     second = _policy(store=MCPRuleStore(tmp_path / "mcp-rules.yaml"))
-    assert second.evaluate(
-        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
-    ).effect == "deny"
+    assert (
+        second.evaluate(
+            _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
+        ).effect
+        == "deny"
+    )
 
 
 def test_persistent_allow_binds_server_fingerprint_without_arguments(
@@ -192,26 +201,30 @@ def test_persistent_allow_binds_server_fingerprint_without_arguments(
     assert "secret-body" not in raw
 
     reloaded = _policy(store=MCPRuleStore(path))
-    assert reloaded.evaluate(
-        _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
-    ).effect == "allow"
+    assert (
+        reloaded.evaluate(
+            _identity(), MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
+        ).effect
+        == "allow"
+    )
     changed_server = MCPToolIdentity(
         server="github",
         tool="create_issue",
         server_fingerprint="sha256:different-server",
         tool_definition_fingerprint="sha256:test-definition",
     )
-    assert reloaded.evaluate(
-        changed_server, MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
-    ).effect == "deny"
+    assert (
+        reloaded.evaluate(
+            changed_server, MCPToolHints(), MCPToolAssessment(), PermissionMode.DONT_ASK
+        ).effect
+        == "deny"
+    )
 
 
 def test_persistent_allow_reports_write_failure(tmp_path: Path) -> None:
     blocking_parent = tmp_path / "not-a-directory"
     blocking_parent.write_text("blocked", encoding="utf-8")
-    policy = _policy(
-        store=MCPRuleStore(blocking_parent / "mcp-rules.yaml")
-    )
+    policy = _policy(store=MCPRuleStore(blocking_parent / "mcp-rules.yaml"))
     assert policy.allow_always(_identity()) is False
 
 
@@ -320,9 +333,12 @@ def test_mcp_server_trust_store_binds_name_and_connection_fingerprint(
     assert store.is_trusted(identity) is False
     assert store.append_trust(identity) is True
     assert MCPServerTrustStore(path).is_trusted(identity) is True
-    assert MCPServerTrustStore(path).is_trusted(
-        MCPServerIdentity("github", "sha256:changed")
-    ) is False
+    assert (
+        MCPServerTrustStore(path).is_trusted(
+            MCPServerIdentity("github", "sha256:changed")
+        )
+        is False
+    )
     raw = path.read_text(encoding="utf-8")
     assert "github" in raw
     assert "sha256:first" in raw
@@ -341,9 +357,12 @@ def test_mcp_server_trust_store_fails_closed_for_corrupt_content(
     path = tmp_path / "mcp-trust.yaml"
     path.write_text("rules: [not-a-mapping", encoding="utf-8")
 
-    assert MCPServerTrustStore(path).is_trusted(
-        MCPServerIdentity("github", "sha256:first")
-    ) is False
+    assert (
+        MCPServerTrustStore(path).is_trusted(
+            MCPServerIdentity("github", "sha256:first")
+        )
+        is False
+    )
 
 
 def test_mcp_server_trust_state_is_tri_state_and_explicit_false_wins(
@@ -357,9 +376,7 @@ def test_mcp_server_trust_state_is_tri_state_and_explicit_false_wins(
     identity = MCPServerIdentity("github", "sha256:first")
     trust_store = MCPServerTrustStore(tmp_path / "mcp-trust.yaml")
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=None)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=None)}),
         server_trust_store=trust_store,
     )
 
@@ -368,9 +385,7 @@ def test_mcp_server_trust_state_is_tri_state_and_explicit_false_wins(
     assert policy.server_trust_state(identity) == "allow"
 
     denied = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=False)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=False)}),
         server_trust_store=trust_store,
     )
     assert denied.server_trust_state(identity) == "deny"
@@ -383,15 +398,11 @@ def test_unconfirmed_mcp_server_is_denied_in_every_permission_mode(
     from mewcode.permissions.mcp_policy import MCPServerTrustStore
 
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=None)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=None)}),
         server_trust_store=MCPServerTrustStore(tmp_path / "mcp-trust.yaml"),
     )
 
-    decision = policy.evaluate(
-        _identity(), MCPToolHints(), MCPToolAssessment(), mode
-    )
+    decision = policy.evaluate(_identity(), MCPToolHints(), MCPToolAssessment(), mode)
 
     assert decision.effect == "deny"
     assert "not trusted" in decision.reason
@@ -413,9 +424,7 @@ async def test_mcp_manager_prompts_before_first_connection_and_persists_trust(
     config = MCPServerConfig(name="github", command="github-mcp")
     trust_store = MCPServerTrustStore(tmp_path / "mcp-trust.yaml")
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=None)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=None)}),
         server_trust_store=trust_store,
     )
     manager = MCPManager(policy)
@@ -434,9 +443,12 @@ async def test_mcp_manager_prompts_before_first_connection_and_persists_trust(
         "github", config, mcp_server_fingerprint(config)
     )
     client.connect.assert_awaited_once()
-    assert trust_store.is_trusted(
-        MCPServerIdentity("github", mcp_server_fingerprint(config))
-    ) is True
+    assert (
+        trust_store.is_trusted(
+            MCPServerIdentity("github", mcp_server_fingerprint(config))
+        )
+        is True
+    )
 
     second_manager = MCPManager(policy)
     second_manager.load_configs([config])
@@ -459,9 +471,7 @@ async def test_mcp_manager_refuses_unknown_trust_without_interactive_callback(
 
     config = MCPServerConfig(name="github", command="github-mcp")
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=None)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=None)}),
         server_trust_store=MCPServerTrustStore(tmp_path / "mcp-trust.yaml"),
     )
     manager = MCPManager(policy)
@@ -484,9 +494,7 @@ async def test_mcp_manager_rejection_does_not_start_server(tmp_path: Path) -> No
 
     config = MCPServerConfig(name="github", command="github-mcp")
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=None)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=None)}),
         server_trust_store=MCPServerTrustStore(tmp_path / "mcp-trust.yaml"),
     )
     manager = MCPManager(policy)
@@ -512,9 +520,7 @@ async def test_mcp_manager_trust_prompt_error_fails_closed(tmp_path: Path) -> No
 
     config = MCPServerConfig(name="github", command="github-mcp")
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=None)}
-        ),
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=None)}),
         server_trust_store=MCPServerTrustStore(tmp_path / "mcp-trust.yaml"),
     )
     manager = MCPManager(policy)
@@ -539,9 +545,7 @@ async def test_mcp_manager_explicit_trust_skips_first_connection_prompt() -> Non
 
     config = MCPServerConfig(name="github", command="github-mcp")
     policy = MCPToolPolicy(
-        MCPPolicyConfig(
-            servers={"github": MCPServerPolicyConfig(trusted=True)}
-        )
+        MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=True)})
     )
     manager = MCPManager(policy)
     manager.load_configs([config])
@@ -567,9 +571,7 @@ async def test_mcp_manager_explicit_distrust_never_starts_server() -> None:
 
     manager = MCPManager(
         MCPToolPolicy(
-            MCPPolicyConfig(
-                servers={"github": MCPServerPolicyConfig(trusted=False)}
-            )
+            MCPPolicyConfig(servers={"github": MCPServerPolicyConfig(trusted=False)})
         )
     )
     manager.load_configs([MCPServerConfig(name="github", command="github-mcp")])
@@ -630,9 +632,7 @@ async def test_mcp_manager_get_client_requires_trust_and_reconnects(
         assert await manager.get_client("github") is None
     client_class.assert_not_called()
 
-    policy.trust_server(
-        MCPServerIdentity("github", mcp_server_fingerprint(config))
-    )
+    policy.trust_server(MCPServerIdentity("github", mcp_server_fingerprint(config)))
     first = MagicMock()
     first.connect = AsyncMock()
     first.close = AsyncMock()
@@ -746,17 +746,18 @@ async def test_app_mcp_trust_prompt_returns_user_selection() -> None:
         command="npx",
         args=["-y", "@modelcontextprotocol/server-filesystem", "."],
     )
-    assert MewCodeApp._describe_mcp_connection(
-        MCPServerConfig(name="github", url="https://example.com/mcp")
-    ) == "HTTP https://example.com/mcp"
+    assert (
+        MewCodeApp._describe_mcp_connection(
+            MCPServerConfig(name="github", url="https://example.com/mcp")
+        )
+        == "HTTP https://example.com/mcp"
+    )
 
     async with app.run_test() as pilot:
         app.query_one("#chat-area").display = True
         app.query_one("#input-area").display = True
         response = asyncio.create_task(
-            app._request_mcp_server_trust(
-                "filesystem", config, "sha256:filesystem"
-            )
+            app._request_mcp_server_trust("filesystem", config, "sha256:filesystem")
         )
         await pilot.pause()
 
@@ -936,8 +937,7 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
         encoding="utf-8",
     )
     project_config.write_text(
-        "mcp:\n"
-        "  default_policy: balanced\n",
+        "mcp:\n  default_policy: balanced\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
@@ -985,8 +985,7 @@ def test_unified_mcp_rejects_malformed_topology(
         "  - name: test\n"
         "    protocol: openai\n"
         "    base_url: http://localhost\n"
-        "    model: test\n"
-        + mcp_yaml,
+        "    model: test\n" + mcp_yaml,
         encoding="utf-8",
     )
 
@@ -1003,19 +1002,19 @@ def test_unified_mcp_rejects_malformed_topology(
         ("        tools: []\n", "tools must be a mapping"),
         (
             "        tools:\n          search_issues: []\n",
-                "search_issues.*allow \\| ask \\| deny",
+            "search_issues.*allow \\| ask \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            unexpected: true\n",
-                "search_issues.*allow \\| ask \\| deny",
+            "search_issues.*allow \\| ask \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            effect: maybe\n",
-                "allow \\| ask \\| deny",
+            "allow \\| ask \\| deny",
         ),
         (
             "        tools:\n          search_issues:\n            approval: sometimes\n",
-                "allow \\| ask \\| deny",
+            "allow \\| ask \\| deny",
         ),
     ],
 )
@@ -1033,8 +1032,7 @@ def test_unified_mcp_rejects_malformed_authorization(
         "  servers:\n"
         "    github:\n"
         "      command: github-mcp\n"
-        "      authorization:\n"
-        + authorization_yaml,
+        "      authorization:\n" + authorization_yaml,
         encoding="utf-8",
     )
 
@@ -1185,12 +1183,13 @@ async def test_agent_records_scoped_mcp_approval(
 ) -> None:
     from mcp import types as mcp_types
 
-    from mewcode.agent import Agent, PermissionRequest, PermissionResponse
     from mewcode.client import LLMClient
     from mewcode.conversation import ConversationManager
     from mewcode.mcp.tool_wrapper import MCPToolWrapper
+    from mewcode.runtime.events import PermissionRequest, PermissionResponse
     from mewcode.tools import ToolRegistry
     from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
+    from runtime_support import Agent
 
     class FakeClient(LLMClient):
         def __init__(self) -> None:
@@ -1246,15 +1245,20 @@ async def test_agent_records_scoped_mcp_approval(
         if isinstance(event, PermissionRequest):
             saw_request = True
             assert event.allow_session is True
-            event.future.set_result(getattr(PermissionResponse, response))
+            agent.submit_interrupt_response(
+                event.request_id, getattr(PermissionResponse, response)
+            )
 
     assert saw_request is True
-    assert policy.evaluate(
-        wrapper.mcp_identity,
-        MCPToolHints(),
-        wrapper.mcp_assessment,
-        PermissionMode.DONT_ASK,
-    ).effect == "allow"
+    assert (
+        policy.evaluate(
+            wrapper.mcp_identity,
+            MCPToolHints(),
+            wrapper.mcp_assessment,
+            PermissionMode.DONT_ASK,
+        ).effect
+        == "allow"
+    )
     assert store_path.exists() is persistent
 
 
@@ -1284,6 +1288,9 @@ async def test_skill_fork_inherits_parent_permission_checker() -> None:
             if False:
                 yield None
 
+        async def close(self) -> None:
+            pass
+
     skill = SkillDef(
         name="forked",
         description="fork",
@@ -1291,7 +1298,7 @@ async def test_skill_fork_inherits_parent_permission_checker() -> None:
         mode="fork",
     )
     executor = SkillExecutor(parent, MagicMock(), "anthropic")
-    with patch("mewcode.agent.Agent", FakeAgent):
+    with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
         await executor.execute_fork(skill, "")
 
     parent_checker.derive.assert_called_once()

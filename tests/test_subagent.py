@@ -14,8 +14,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
-from mewcode.agents.parser import AgentDef, AgentParseError, parse_agent_file, parse_frontmatter
+from mewcode.agents.parser import (
+    AgentDef,
+    AgentParseError,
+    parse_agent_file,
+    parse_frontmatter,
+)
 from mewcode.agents.loader import AgentLoader
 from mewcode.agents.tool_filter import (
     ALL_AGENT_DISALLOWED_TOOLS,
@@ -29,14 +36,23 @@ from mewcode.agents.fork import (
 )
 from mewcode.agents.trace import TraceManager, TraceNode
 from mewcode.agents.task_manager import BackgroundTask, TaskManager
-from mewcode.agents.notification import format_task_notification, inject_task_notifications
-from mewcode.conversation import ConversationManager, Message, ToolResultBlock, ToolUseBlock
+from mewcode.agents.notification import (
+    format_task_notification,
+    inject_task_notifications,
+)
+from mewcode.conversation import (
+    ConversationManager,
+    Message,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolResult
 
 # =====================================================================
 # 辅助函数
 # =====================================================================
+
 
 class DummyTool(Tool):
     params_model = MagicMock
@@ -54,11 +70,13 @@ class DummyTool(Tool):
     async def execute(self, params):
         return ToolResult(output=f"{self.name} executed")
 
+
 def make_registry(*tool_names: str) -> ToolRegistry:
     reg = ToolRegistry()
     for name in tool_names:
         reg.register(DummyTool(name))
     return reg
+
 
 def make_agent_md(
     name: str = "test-agent",
@@ -72,9 +90,11 @@ def make_agent_md(
     frontmatter = "\n".join(lines)
     return f"---\n{frontmatter}\n---\n\n{body}"
 
+
 # =====================================================================
 # 1. Agent 定义解析
 # =====================================================================
+
 
 class TestAgentParser:
     def test_parse_valid_agent(self, tmp_path: Path):
@@ -173,7 +193,9 @@ class TestAgentParser:
     def test_valid_permission_modes(self, tmp_path: Path):
         for mode in ("default", "acceptEdits", "dontAsk"):
             f = tmp_path / f"{mode}.md"
-            f.write_text(f"---\nname: t\ndescription: t\npermissionMode: {mode}\n---\nbody")
+            f.write_text(
+                f"---\nname: t\ndescription: t\npermissionMode: {mode}\n---\nbody"
+            )
             agent_def = parse_agent_file(f)
             assert agent_def.permission_mode == mode
 
@@ -184,9 +206,11 @@ class TestAgentParser:
             agent_def = parse_agent_file(f)
             assert agent_def.model == model
 
+
 # =====================================================================
 # 2. Agent 加载器
 # =====================================================================
+
 
 class TestAgentLoader:
     def test_load_builtins(self, tmp_path: Path):
@@ -255,9 +279,7 @@ class TestAgentLoader:
         user_agents = tmp_path / "user-agents"
         user_agents.mkdir()
         user_agent = user_agents / "explore.md"
-        user_agent.write_text(
-            make_agent_md(name="Explore", description="User Explore")
-        )
+        user_agent.write_text(make_agent_md(name="Explore", description="User Explore"))
         monkeypatch.setattr("mewcode.agents.loader.USER_AGENTS_DIR", str(user_agents))
         loader = AgentLoader(str(tmp_path))
         loader.load_all()
@@ -322,7 +344,9 @@ class TestAgentLoader:
 
         assert loader.get("temporary") is None
 
-    def test_get_reindexes_agent_after_file_and_frontmatter_rename(self, tmp_path: Path):
+    def test_get_reindexes_agent_after_file_and_frontmatter_rename(
+        self, tmp_path: Path
+    ):
         agents_dir = tmp_path / ".mewcode" / "agents"
         agents_dir.mkdir(parents=True)
         old_file = agents_dir / "old.md"
@@ -391,17 +415,16 @@ class TestAgentLoader:
         assert "good" in agents
         assert "bad" not in agents
 
+
 # =====================================================================
 # 3. 工具过滤
 # =====================================================================
 
-class TestToolFilter:
 
+class TestToolFilter:
     def test_global_disallowed(self):
         reg = make_registry("ReadFile", "Agent", "Bash", "AskUserQuestion")
-        definition = AgentDef(
-            agent_type="test", when_to_use="test", source="builtin"
-        )
+        definition = AgentDef(agent_type="test", when_to_use="test", source="builtin")
         filtered = resolve_agent_tools(reg, definition)
         names = {t.name for t in filtered.list_tools()}
         assert "Agent" not in names
@@ -434,10 +457,16 @@ class TestToolFilter:
         assert names == {"ReadFile", "Grep"}
 
     def test_background_whitelist(self):
-        reg = make_registry("ReadFile", "EditFile", "WriteFile", "Bash", "Grep", "Agent", "SomeOtherTool")
-        definition = AgentDef(
-            agent_type="test", when_to_use="test", source="builtin"
+        reg = make_registry(
+            "ReadFile",
+            "EditFile",
+            "WriteFile",
+            "Bash",
+            "Grep",
+            "Agent",
+            "SomeOtherTool",
         )
+        definition = AgentDef(agent_type="test", when_to_use="test", source="builtin")
         filtered = resolve_agent_tools(reg, definition, is_background=True)
         names = {t.name for t in filtered.list_tools()}
         assert "Agent" not in names
@@ -460,9 +489,7 @@ class TestToolFilter:
 
     def test_custom_agent_extra_restrictions(self):
         reg = make_registry("ReadFile", "EnterPlanMode", "ExitPlanMode")
-        definition = AgentDef(
-            agent_type="test", when_to_use="test", source="project"
-        )
+        definition = AgentDef(agent_type="test", when_to_use="test", source="project")
         filtered = resolve_agent_tools(reg, definition)
         names = {t.name for t in filtered.list_tools()}
         assert "EnterPlanMode" not in names
@@ -475,17 +502,17 @@ class TestToolFilter:
         # 会跳过 custom 这一层。由于 Go 版本会把 ALL 克隆进 CUSTOM，
         # 这里只验证内置 agent 仍然能拿到正常的工具。
         reg = make_registry("ReadFile", "Bash", "Grep")
-        definition = AgentDef(
-            agent_type="test", when_to_use="test", source="builtin"
-        )
+        definition = AgentDef(agent_type="test", when_to_use="test", source="builtin")
         filtered = resolve_agent_tools(reg, definition)
         names = {t.name for t in filtered.list_tools()}
         assert "ReadFile" in names
         assert "Bash" in names
 
+
 # =====================================================================
 # 4. Fork 模式
 # =====================================================================
+
 
 class TestForkMode:
     def test_basic_fork(self):
@@ -518,7 +545,13 @@ class TestForkMode:
         conv.add_user_message("Hello")
         conv.add_assistant_message(
             "Let me check",
-            [ToolUseBlock(tool_use_id="tu1", tool_name="ReadFile", arguments={"file_path": "x"})],
+            [
+                ToolUseBlock(
+                    tool_use_id="tu1",
+                    tool_name="ReadFile",
+                    arguments={"file_path": "x"},
+                )
+            ],
         )
 
         forked = build_forked_messages(conv, "task")
@@ -545,9 +578,11 @@ class TestForkMode:
         assert len(conv.history) == 1
         assert len(forked.history) == 3  # 原始消息 + fork 任务 + 额外消息
 
+
 # =====================================================================
 # 5. Trace 管理器
 # =====================================================================
+
 
 class TestTraceManager:
     def test_create_node(self):
@@ -615,9 +650,11 @@ class TestTraceManager:
         tm = TraceManager()
         tm.complete("nope", "failed")
 
+
 # =====================================================================
 # 6. 任务管理器
 # =====================================================================
+
 
 class TestTaskManager:
     @pytest.fixture
@@ -710,9 +747,11 @@ class TestTaskManager:
         tm = TaskManager()
         assert tm.cancel("nope") is False
 
+
 # =====================================================================
 # 7. 通知
 # =====================================================================
+
 
 class TestNotification:
     def test_format_notification(self):
@@ -751,14 +790,24 @@ class TestNotification:
     def test_inject_notifications(self):
         conv = ConversationManager()
         bg1 = BackgroundTask(
-            id="t1", name="a1", agent=MagicMock(), task="t",
-            status="completed", result="r1",
-            start_time=100.0, end_time=105.0,
+            id="t1",
+            name="a1",
+            agent=MagicMock(),
+            task="t",
+            status="completed",
+            result="r1",
+            start_time=100.0,
+            end_time=105.0,
         )
         bg2 = BackgroundTask(
-            id="t2", name="a2", agent=MagicMock(), task="t",
-            status="failed", result="r2",
-            start_time=100.0, end_time=110.0,
+            id="t2",
+            name="a2",
+            agent=MagicMock(),
+            task="t",
+            status="failed",
+            result="r2",
+            start_time=100.0,
+            end_time=110.0,
         )
         inject_task_notifications(conv, [bg1, bg2])
         assert len(conv.history) == 2
@@ -767,29 +816,36 @@ class TestNotification:
         assert "t1" in conv.history[0].content
         assert "t2" in conv.history[1].content
 
+
 # =====================================================================
 # 8. 配置
 # =====================================================================
 
+
 class TestConfig:
     def test_enable_fork_default(self, tmp_path: Path):
         from mewcode.config import load_config
+
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(textwrap.dedent("""\
+        cfg.write_text(
+            textwrap.dedent("""\
         providers:
           - name: test
             protocol: anthropic
             base_url: https://api.example.com
             model: claude-3
-        """))
+        """)
+        )
         config = load_config(cfg)
         assert config.enable_fork is False
         assert config.enable_verification_agent is False
 
     def test_enable_fork_true(self, tmp_path: Path):
         from mewcode.config import load_config
+
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(textwrap.dedent("""\
+        cfg.write_text(
+            textwrap.dedent("""\
         providers:
           - name: test
             protocol: anthropic
@@ -797,30 +853,37 @@ class TestConfig:
             model: claude-3
         enable_fork: true
         enable_verification_agent: true
-        """))
+        """)
+        )
         config = load_config(cfg)
         assert config.enable_fork is True
         assert config.enable_verification_agent is True
+
 
 # =====================================================================
 # 9. 权限模式
 # =====================================================================
 
+
 class TestPermissionMode:
     def test_dont_ask_mode(self):
         from mewcode.permissions.modes import PermissionMode, mode_decide
+
         assert PermissionMode.DONT_ASK.value == "dontAsk"
         assert mode_decide(PermissionMode.DONT_ASK, "read") == "allow"
         assert mode_decide(PermissionMode.DONT_ASK, "write") == "allow"
         assert mode_decide(PermissionMode.DONT_ASK, "command") == "allow"
 
+
 # =====================================================================
 # 10. AgentTool 参数
 # =====================================================================
 
+
 class TestAgentToolParams:
     def test_required_fields(self):
         from mewcode.tools.agent_tool import AgentToolParams
+
         params = AgentToolParams(prompt="do this", description="test")
         assert params.prompt == "do this"
         assert params.subagent_type == "general-purpose"
@@ -875,6 +938,7 @@ class TestAgentToolParams:
 
     def test_optional_fields(self):
         from mewcode.tools.agent_tool import AgentToolParams
+
         params = AgentToolParams(
             prompt="do",
             description="test",
@@ -910,7 +974,6 @@ class TestAgentToolParams:
         role_background: bool,
         run_in_background: bool | None,
     ):
-        from mewcode.context import create_replacement_state
         from mewcode.permissions import PermissionMode
         from mewcode.shell_analysis import ShellDialect
         from mewcode.tools.agent_tool import AgentTool, AgentToolParams
@@ -942,9 +1005,6 @@ class TestAgentToolParams:
         parent.agent_id = "parent"
         parent.trace_id = "trace"
         parent.client = MagicMock()
-        parent.replacement_state = create_replacement_state()
-        parent.replacement_state.seen_ids.add("parent-tool")
-        parent.replacement_state.replacements["parent-tool"] = "parent-value"
         parent._current_conversation = ConversationManager()
         parent._current_conversation.add_user_message("earlier context")
 
@@ -959,7 +1019,6 @@ class TestAgentToolParams:
                 captured["agent"] = self
                 captured["registry"] = kwargs["registry"]
                 captured["instructions_content"] = kwargs["instructions_content"]
-                self.replacement_state = create_replacement_state()
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
@@ -980,7 +1039,7 @@ class TestAgentToolParams:
         )
         tool._select_llm = MagicMock(return_value=MagicMock())
 
-        with patch("mewcode.agent.Agent", FakeAgent):
+        with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
                 AgentToolParams(
                     prompt="inspect the earlier result",
@@ -998,9 +1057,7 @@ class TestAgentToolParams:
         assert result.is_error is False
         assert f"Context: {context_mode}" in result.output
         should_background = (
-            definition.background
-            if run_in_background is None
-            else run_in_background
+            definition.background if run_in_background is None else run_in_background
         )
         if should_background:
             task_manager.launch.assert_called_once()
@@ -1028,23 +1085,9 @@ class TestAgentToolParams:
             assert fork_conversation is None
             assert captured.get("conversation") is None
         assert [tool.name for tool in captured["registry"].list_tools()] == ["ReadFile"]
-        assert captured["agent"].replacement_state is not parent.replacement_state
-        if context_mode == "fork":
-            assert captured["agent"].replacement_state.seen_ids == {"parent-tool"}
-            assert captured["agent"].replacement_state.replacements == {
-                "parent-tool": "parent-value"
-            }
-        else:
-            assert captured["agent"].replacement_state.seen_ids == set()
-            assert captured["agent"].replacement_state.replacements == {}
-        captured["agent"].replacement_state.seen_ids.add("child-tool")
-        captured["agent"].replacement_state.replacements["parent-tool"] = "child-value"
-        assert "child-tool" not in parent.replacement_state.seen_ids
-        assert parent.replacement_state.replacements["parent-tool"] == "parent-value"
 
     @pytest.mark.asyncio
     async def test_fresh_role_runs_inline_even_when_fork_enabled(self, tmp_path: Path):
-        from mewcode.context import create_replacement_state
         from mewcode.permissions import PermissionMode
         from mewcode.shell_analysis import ShellDialect
         from mewcode.tools.agent_tool import AgentTool, AgentToolParams
@@ -1073,7 +1116,6 @@ class TestAgentToolParams:
         parent.agent_id = "parent"
         parent.trace_id = "trace"
         parent.client = MagicMock()
-        parent.replacement_state = create_replacement_state()
         task_manager = MagicMock()
         trace_manager = MagicMock()
         trace_manager.create.return_value = MagicMock(agent_id="child")
@@ -1082,7 +1124,6 @@ class TestAgentToolParams:
         class FakeAgent:
             def __init__(self, **kwargs):
                 captured["agent"] = self
-                self.replacement_state = create_replacement_state()
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
@@ -1102,7 +1143,7 @@ class TestAgentToolParams:
         )
         tool._select_llm = MagicMock(return_value=MagicMock())
 
-        with patch("mewcode.agent.Agent", FakeAgent):
+        with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
                 AgentToolParams(
                     prompt="independent inspection",
@@ -1115,7 +1156,6 @@ class TestAgentToolParams:
         assert result.output.endswith("done")
         task_manager.launch.assert_not_called()
         assert captured["prompt"] == "independent inspection"
-        assert captured["agent"].replacement_state is not parent.replacement_state
 
     @pytest.mark.asyncio
     async def test_worktree_fork_fails_before_creating_worktree(self, tmp_path: Path):
@@ -1162,7 +1202,6 @@ class TestAgentToolParams:
 
     @pytest.mark.asyncio
     async def test_in_process_teammate_fork_keeps_named_role(self, tmp_path: Path):
-        from mewcode.context import create_replacement_state
         from mewcode.permissions import PermissionMode
         from mewcode.shell_analysis import ShellDialect
         from mewcode.teams.models import AgentTeam, BackendType
@@ -1201,9 +1240,6 @@ class TestAgentToolParams:
         parent.agent_id = "parent"
         parent.trace_id = "trace"
         parent.client = MagicMock()
-        parent.replacement_state = create_replacement_state()
-        parent.replacement_state.seen_ids.add("team-parent-tool")
-        parent.replacement_state.replacements["team-parent-tool"] = "parent-value"
         parent._current_conversation = ConversationManager()
         parent._current_conversation.add_user_message("team context")
 
@@ -1216,7 +1252,6 @@ class TestAgentToolParams:
         class FakeAgent:
             def __init__(self, **kwargs):
                 captured["agent"] = self
-                self.replacement_state = create_replacement_state()
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
@@ -1234,7 +1269,7 @@ class TestAgentToolParams:
         )
         tool._select_llm = MagicMock(return_value=MagicMock(model="test-model"))
 
-        with patch("mewcode.agent.Agent", FakeAgent):
+        with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
                 AgentToolParams(
                     prompt="continue the team context",
@@ -1254,23 +1289,11 @@ class TestAgentToolParams:
         fork_conversation = launch_kwargs["fork_conversation"]
         assert "team context" in fork_conversation.history[0].content
         assert "continue the team context" in fork_conversation.history[-1].content
-        fork_text = chr(10).join(message.content for message in fork_conversation.history)
+        fork_text = chr(10).join(
+            message.content for message in fork_conversation.history
+        )
         assert "TEAM_ROLE_INSTRUCTIONS_UNIQUE" in fork_text
         assert "You are running as an agent in a team" in fork_text
-        assert captured["agent"].replacement_state is not parent.replacement_state
-        assert captured["agent"].replacement_state.seen_ids == {"team-parent-tool"}
-        assert captured["agent"].replacement_state.replacements == {
-            "team-parent-tool": "parent-value"
-        }
-        captured["agent"].replacement_state.seen_ids.add("team-child-tool")
-        captured["agent"].replacement_state.replacements["team-parent-tool"] = (
-            "child-value"
-        )
-        assert "team-child-tool" not in parent.replacement_state.seen_ids
-        assert (
-            parent.replacement_state.replacements["team-parent-tool"]
-            == "parent-value"
-        )
         assert team_manager.register_member.call_args.args[1].agent_type == "Explore"
 
     @pytest.mark.asyncio
@@ -1381,7 +1404,7 @@ class TestAgentToolParams:
         )
         tool._select_llm = MagicMock(return_value=MagicMock())
 
-        with patch("mewcode.agent.Agent", FakeAgent):
+        with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
                 AgentToolParams(
                     prompt="inspect",
@@ -1395,13 +1418,16 @@ class TestAgentToolParams:
         assert checker.mode is PermissionMode.PLAN
         assert checker.shell_dialect is ShellDialect.BASH
 
+
 # =====================================================================
 # 11. Agent（run_to_completion 基础功能、agent_id、trace_id）
 # =====================================================================
 
+
 class TestAgentExtensions:
     def test_agent_has_id(self):
-        from mewcode.agent import Agent
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
+
         client = MagicMock()
         registry = ToolRegistry()
         agent = Agent(client=client, registry=registry, protocol="anthropic")
@@ -1411,7 +1437,8 @@ class TestAgentExtensions:
         assert agent.trace_id is None
 
     def test_agent_catalog(self):
-        from mewcode.agent import Agent
+        from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
+
         client = MagicMock()
         registry = ToolRegistry()
         agent = Agent(client=client, registry=registry, protocol="anthropic")
@@ -1501,7 +1528,10 @@ async def test_agent_tool_runtime_isolation_fresh_file_tools(tmp_path: Path):
         captured["agent"] = child_agent
         return "done"
 
-    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=capture_run,
+    ):
         result = await tool.execute(
             AgentToolParams(
                 prompt="inspect independently",
@@ -1711,7 +1741,10 @@ async def test_agent_tool_runtime_isolation_child_hook_engine(tmp_path: Path):
         captured["agent"] = child_agent
         return "done"
 
-    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=capture_run,
+    ):
         result = await tool.execute(
             AgentToolParams(
                 prompt="inspect independently",
@@ -1826,7 +1859,10 @@ async def test_agent_tool_creates_fresh_scope_before_child_run(tmp_path: Path):
         worker.events.append(("run", child.execution_scope_id, None))
         return "done"
 
-    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=capture_run,
+    ):
         result = await tool.execute_authorized(
             AgentToolParams(
                 prompt="inspect independently",
@@ -1903,7 +1939,10 @@ async def test_agent_tool_closes_foreground_scope_on_success_or_error(
             raise RuntimeError("child failed")
         return "done"
 
-    with patch("mewcode.agent.Agent.run_to_completion", new=run_child):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=run_child,
+    ):
         result = await tool.execute_authorized(
             AgentToolParams(
                 prompt="inspect",
@@ -1989,11 +2028,12 @@ def test_agent_tool_params_schema_excludes_execution_scope_id():
 
 @pytest.mark.asyncio
 async def test_agent_file_tools_receive_agent_execution_scope(tmp_path: Path):
-    """Both Agent tool execution paths must bind the agent's stable scope."""
+    """The unified secure tool path binds the agent's stable scope."""
 
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
+    from mewcode.langgraph_runtime.tools import MewCodeSecureToolNode
     from mewcode.permissions import Decision, PermissionMode
-    from mewcode.tools.base import ToolCallComplete, ToolExecutionContext
+    from mewcode.tools.base import ToolExecutionContext
     from mewcode.tools.read_file import ReadFile
 
     class FakeFileWorker:
@@ -2030,19 +2070,32 @@ async def test_agent_file_tools_receive_agent_execution_scope(tmp_path: Path):
         work_dir=str(tmp_path),
         permission_checker=checker,
     )
-    call = ToolCallComplete(
-        tool_id="read-1",
-        tool_name="ReadFile",
-        arguments={"file_path": "tracked.txt"},
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=checker,
+        execution_scope_id=agent.execution_scope_id,
+        execution_scope_initializer=agent._initialize_execution_scope,
     )
 
-    prepared = [item async for item in agent._prepare_tool_call(call)]
-    execution = await agent._execute_authorized_tool(prepared[-1])
-    direct = await agent._execute_tool_noninteractive(call)
+    update = await node(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "read-1",
+                            "name": "ReadFile",
+                            "args": {"file_path": "tracked.txt"},
+                        }
+                    ],
+                )
+            ]
+        }
+    )
 
-    assert execution.result.is_error is False
-    assert direct.is_error is False
-    assert len(worker.contexts) == 2
+    assert update["messages"][0].status == "success"
+    assert len(worker.contexts) == 1
     assert all(
         context.execution_scope_id == agent.execution_scope_id
         for context in worker.contexts
@@ -2054,7 +2107,7 @@ async def test_agent_file_tools_receive_agent_execution_scope(tmp_path: Path):
 async def test_agent_tool_child_history_view_is_scoped_and_isolated(
     tmp_path: Path, context_mode: str
 ):
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
     from mewcode.filehistory import FileHistory, ScopedFileHistory
     from mewcode.tools.agent_tool import AgentTool, AgentToolParams
     from mewcode.tools.edit_file import EditFile
@@ -2116,7 +2169,10 @@ async def test_agent_tool_child_history_view_is_scoped_and_isolated(
         context_mode=context_mode,
         **({"run_in_background": True} if context_mode == "fork" else {}),
     )
-    with patch("mewcode.agent.Agent.run_to_completion", new=capture_run):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=capture_run,
+    ):
         result = await tool.execute(params)
 
     assert result.is_error is False
@@ -2132,11 +2188,12 @@ async def test_agent_tool_child_history_view_is_scoped_and_isolated(
     assert child.file_history is not parent.file_history
     assert child.registry.get("WriteFile").file_history is child.file_history
     assert child.registry.get("EditFile").file_history is child.file_history
-    expected_parent_messages = [10, 99] if context_mode == "fresh" else [10]
     assert [
         snapshot.message_index for snapshot in parent.file_history.get_snapshots()
-    ] == expected_parent_messages
-    assert [snapshot.message_index for snapshot in child.file_history.get_snapshots()] == [99]
+    ] == [10]
+    assert [
+        snapshot.message_index for snapshot in child.file_history.get_snapshots()
+    ] == [99]
 
 
 @pytest.mark.asyncio
@@ -2171,7 +2228,10 @@ async def test_agent_tool_foreground_close_passes_terminal_status(
         subagent_type="Explore",
     )
     context = ToolExecutionContext(working_directory=str(tmp_path))
-    with patch("mewcode.agent.Agent.run_to_completion", new=run_child):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=run_child,
+    ):
         if outcome == "cancel":
             with pytest.raises(asyncio.CancelledError):
                 await tool.execute_authorized(params, context)
@@ -2260,9 +2320,7 @@ class _RemoteSnapshotWorker:
         self.events.append(("scope.close", scope_id, None))
 
     async def request(self, method, params, context):
-        self.events.append(
-            (method, params.get("scope_id"), context.execution_scope_id)
-        )
+        self.events.append((method, params.get("scope_id"), context.execution_scope_id))
         if method == "history.get_snapshots":
             return []
         return None
@@ -2277,8 +2335,22 @@ class _FinalTextClient:
         yield StreamEnd("end_turn", input_tokens=1, output_tokens=1)
 
 
+class _FinalTextModel:
+    def bind(self, **kwargs):
+        del kwargs
+        return self
+
+    def bind_tools(self, tools, **kwargs):
+        del tools, kwargs
+        return self
+
+    async def ainvoke(self, messages, **kwargs):
+        del messages, kwargs
+        return AIMessage(content="done")
+
+
 def _make_remote_snapshot_agent(tmp_path: Path, *, fail_create: bool = False):
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
     from mewcode.file_worker.history import RemoteFileHistory
     from mewcode.permissions import (
         DangerousCommandDetector,
@@ -2299,11 +2371,13 @@ def _make_remote_snapshot_agent(tmp_path: Path, *, fail_create: bool = False):
     registry = ToolRegistry()
     registry.register(ReadFile(file_worker=worker))
     agent = Agent(
+        model=_FinalTextModel(),
         client=_FinalTextClient(),
         registry=registry,
         protocol="anthropic",
         work_dir=str(tmp_path),
         permission_checker=checker,
+        checkpointer=InMemorySaver(),
     )
     root_history = RemoteFileHistory(worker, checker._execution_context)
     agent.file_history = root_history.for_scope(agent.execution_scope_id)
@@ -2427,7 +2501,7 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
 ):
     """A worktree child must own empty file state and a worktree-root history."""
 
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
     from mewcode.filehistory import FileHistory
     from mewcode.permissions import PermissionMode
     from mewcode.shell_analysis import ShellDialect
@@ -2452,8 +2526,12 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
 
     parent_registry = ToolRegistry()
     parent_registry.register(ReadFile(file_state_cache=parent_state))
-    parent_registry.register(WriteFile(file_state_cache=parent_state, file_history=parent_history))
-    parent_registry.register(EditFile(file_state_cache=parent_state, file_history=parent_history))
+    parent_registry.register(
+        WriteFile(file_state_cache=parent_state, file_history=parent_history)
+    )
+    parent_registry.register(
+        EditFile(file_state_cache=parent_state, file_history=parent_history)
+    )
     parent = Agent(
         client=MagicMock(),
         registry=parent_registry,
@@ -2502,7 +2580,9 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
         target = worktree_root / "child.txt"
         target.write_text("before", encoding="utf-8")
         context = ToolExecutionContext(working_directory=str(worktree_root))
-        read = await child_read.execute_authorized(ReadParams(file_path="child.txt"), context)
+        read = await child_read.execute_authorized(
+            ReadParams(file_path="child.txt"), context
+        )
         edit = await child_edit.execute_authorized(
             EditParams(file_path="child.txt", old_string="before", new_string="after"),
             context,
@@ -2520,7 +2600,10 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
         worktree_manager=worktree_manager,
     )
     tool._select_llm = MagicMock(return_value=MagicMock())
-    with patch("mewcode.agent.Agent.run_to_completion", new=run_child):
+    with patch(
+        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
+        new=run_child,
+    ):
         result = await tool.execute(
             AgentToolParams(
                 prompt="edit child file",
@@ -2538,13 +2621,21 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
     assert child_read is not parent_registry.get("ReadFile")
     assert child_write is not parent_registry.get("WriteFile")
     assert child_edit is not parent_registry.get("EditFile")
-    assert child_read._state_cache is child_write._state_cache is child_edit._state_cache
+    assert (
+        child_read._state_cache is child_write._state_cache is child_edit._state_cache
+    )
     assert child_read._state_cache is not parent_state
     assert str(parent_file.resolve()) not in child_read._state_cache._cache
-    assert str(worktree_root.joinpath("child.txt").resolve()) in child_read._state_cache._cache
-    assert child_read._state_cache._cache[
+    assert (
         str(worktree_root.joinpath("child.txt").resolve())
-    ] == worktree_root.joinpath("child.txt").stat().st_mtime_ns
+        in child_read._state_cache._cache
+    )
+    assert (
+        child_read._state_cache._cache[
+            str(worktree_root.joinpath("child.txt").resolve())
+        ]
+        == worktree_root.joinpath("child.txt").stat().st_mtime_ns
+    )
     assert worktree_root.joinpath("child.txt").read_text(encoding="utf-8") == "after"
     assert child.file_history is not parent.file_history
     assert child.file_history._coordinator.workspace_root == worktree_root.resolve()
@@ -2558,7 +2649,7 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
 ):
     """An in-process teammate still runs in its physical worktree boundary."""
 
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
     from mewcode.filehistory import FileHistory
     from mewcode.permissions import PermissionMode
     from mewcode.shell_analysis import ShellDialect
@@ -2584,8 +2675,12 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
 
     parent_registry = ToolRegistry()
     parent_registry.register(ReadFile(file_state_cache=parent_state))
-    parent_registry.register(WriteFile(file_state_cache=parent_state, file_history=parent_history))
-    parent_registry.register(EditFile(file_state_cache=parent_state, file_history=parent_history))
+    parent_registry.register(
+        WriteFile(file_state_cache=parent_state, file_history=parent_history)
+    )
+    parent_registry.register(
+        EditFile(file_state_cache=parent_state, file_history=parent_history)
+    )
     parent = Agent(
         client=MagicMock(),
         registry=parent_registry,
@@ -2659,7 +2754,9 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
     assert child_read is not parent_registry.get("ReadFile")
     assert child_write is not parent_registry.get("WriteFile")
     assert child_edit is not parent_registry.get("EditFile")
-    assert child_read._state_cache is child_write._state_cache is child_edit._state_cache
+    assert (
+        child_read._state_cache is child_write._state_cache is child_edit._state_cache
+    )
     assert child_read._state_cache is not parent_state
     assert child_read._state_cache._cache == {}
     assert child.file_history is not parent.file_history
@@ -2668,7 +2765,9 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
     target = worktree_root / "teammate.txt"
     target.write_text("before", encoding="utf-8")
     context = ToolExecutionContext(working_directory=str(worktree_root))
-    read = await child_read.execute_authorized(ReadParams(file_path="teammate.txt"), context)
+    read = await child_read.execute_authorized(
+        ReadParams(file_path="teammate.txt"), context
+    )
     edit = await child_edit.execute_authorized(
         EditParams(file_path="teammate.txt", old_string="before", new_string="after"),
         context,

@@ -127,7 +127,7 @@ def test_permission_modes_map_to_distinct_runtime_boundaries(tmp_path: Path) -> 
 def test_agent_boundary_changes_notify_long_lived_processes(tmp_path: Path) -> None:
     from unittest.mock import MagicMock
 
-    from mewcode.agent import Agent
+    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 
     manager = SandboxManager(
         tmp_path,
@@ -136,17 +136,17 @@ def test_agent_boundary_changes_notify_long_lived_processes(tmp_path: Path) -> N
     )
     manager.initialize()
     try:
-        agent = object.__new__(Agent)
+        agent = object.__new__(LangChainRuntimeAgent)
         agent.work_dir = str(tmp_path)
         agent.permission_mode = PermissionMode.DEFAULT
         agent.permission_checker = MagicMock(sandbox_manager=manager)
         agent.hook_engine = None
         agent.execution_boundary_changed = MagicMock()
 
-        agent.set_permission_mode(PermissionMode.PLAN)
+        LangChainRuntimeAgent.set_permission_mode(agent, PermissionMode.PLAN)
         new_root = tmp_path / "worktree"
         new_root.mkdir()
-        agent.set_work_dir(str(new_root))
+        LangChainRuntimeAgent.set_work_dir(agent, str(new_root))
 
         assert agent.execution_boundary_changed.call_count == 2
         agent.execution_boundary_changed.assert_called_with(
