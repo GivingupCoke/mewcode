@@ -75,7 +75,7 @@ class ExitWorktreeTool(Tool):
 
         if action == "remove" and not discard:
             changes = count_worktree_changes(
-                session.worktree_path, session.original_head_commit
+                session.worktree_path, session.worktree_head_commit
             )
             if changes.uncommitted > 0 or changes.new_commits > 0:
                 parts = []

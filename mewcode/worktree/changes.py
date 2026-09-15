@@ -32,6 +32,23 @@ class Changes:
     new_commits: int = 0
 
 
+def is_commit_ancestor(
+    wt_path: str,
+    ancestor: str,
+    descendant: str = "HEAD",
+) -> bool:
+    if not ancestor or not descendant:
+        return False
+    try:
+        result = _run_git(
+            ["merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=wt_path,
+        )
+        return result.returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def count_worktree_changes(wt_path: str, head_commit: str) -> Changes:
     changes = Changes()
     try:
@@ -43,12 +60,18 @@ def count_worktree_changes(wt_path: str, head_commit: str) -> Changes:
     except (subprocess.SubprocessError, OSError):
         changes.uncommitted = 1
 
+    if not is_commit_ancestor(wt_path, head_commit):
+        changes.new_commits = 1
+        return changes
+
     try:
         rev_list = _run_git(
             ["rev-list", "--count", f"{head_commit}..HEAD"], cwd=wt_path
         )
         if rev_list.returncode == 0:
             changes.new_commits = int(rev_list.stdout.strip())
+        else:
+            changes.new_commits = 1
     except (subprocess.SubprocessError, OSError, ValueError):
         changes.new_commits = 1
 

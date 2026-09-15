@@ -150,6 +150,7 @@ def _is_safe_git(args: list[str]) -> bool:
         return False
 
     no_optional_locks = False
+    fsmonitor_disabled = False
     while args:
         if args[0] == "--no-optional-locks":
             no_optional_locks = True
@@ -157,6 +158,7 @@ def _is_safe_git(args: list[str]) -> bool:
         elif args[:2] == ["-c", "core.fsmonitor=false"]:
             # This exact override disables a repository-selected executable.
             # No other config override is accepted by the read-only shortcut.
+            fsmonitor_disabled = True
             args = args[2:]
         else:
             break
@@ -168,7 +170,7 @@ def _is_safe_git(args: list[str]) -> bool:
         return False
     if subcommand == "status":
         # status 可以刷新 index；显式禁用 optional locks 才可自动放行。
-        return no_optional_locks
+        return no_optional_locks and fsmonitor_disabled
     if subcommand in {"diff", "log", "show", "blame"}:
         # 同时禁止外部 diff 驱动和 textconv 过滤器执行任意程序。
         return _contains_all(rest, frozenset({"--no-ext-diff", "--no-textconv"}))

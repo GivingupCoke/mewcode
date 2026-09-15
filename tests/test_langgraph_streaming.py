@@ -130,7 +130,7 @@ def test_conversation_round_trip_preserves_message_ids() -> None:
     ]
 
 
-def test_consecutive_langchain_tool_messages_stay_in_one_result_batch() -> None:
+def test_consecutive_langchain_tool_messages_remain_independent_results() -> None:
     conversation, _ = langchain_messages_to_conversation(
         [
             AIMessage(
@@ -145,10 +145,12 @@ def test_consecutive_langchain_tool_messages_stay_in_one_result_batch() -> None:
         ]
     )
 
-    assert len(conversation.history) == 2
+    assert len(conversation.history) == 3
     assert [
-        result.tool_use_id for result in conversation.history[1].tool_results
+        message.tool_results[0].tool_use_id
+        for message in conversation.history[1:]
     ] == ["call-1", "call-2"]
+    assert all(len(message.tool_results) == 1 for message in conversation.history[1:])
 
 
 class _FakeGraph:

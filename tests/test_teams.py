@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import multiprocessing
 import os
 import shutil
 import tempfile
@@ -48,6 +49,10 @@ from mewcode.agents.tool_filter import (
 )
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolResult
+
+
+def _create_shared_task_in_process(path: str, title: str) -> None:
+    SharedTaskStore(path).create(title=title)
 
 # =====================================================================
 # 辅助工具
@@ -186,6 +191,50 @@ class TestModels:
 # =====================================================================
 
 class TestSharedTaskStore:
+    def test_processes_do_not_overwrite_each_other(self, tmp_dir):
+        path = str(Path(tmp_dir) / "tasks.json")
+        SharedTaskStore(path).init_empty()
+        context = multiprocessing.get_context("spawn")
+        processes = [
+            context.Process(target=_create_shared_task_in_process, args=(path, title))
+            for title in ("First", "Second")
+        ]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=10)
+            assert process.exitcode == 0
+
+        tasks = SharedTaskStore(path).list_tasks()
+        assert {task.title for task in tasks} == {"First", "Second"}
+
+    def test_independent_instances_do_not_overwrite_new_tasks(self, tmp_dir):
+        path = Path(tmp_dir) / "tasks.json"
+        store1 = SharedTaskStore(path)
+        store2 = SharedTaskStore(path)
+        store1.init_empty()
+
+        first = store1.create(title="First")
+        second = store2.create(title="Second")
+
+        assert first.id == "1"
+        assert second.id == "2"
+        assert {task.title for task in store1.list_tasks()} == {"First", "Second"}
+
+    def test_independent_instances_preserve_updates_to_different_tasks(self, tmp_dir):
+        path = Path(tmp_dir) / "tasks.json"
+        store1 = SharedTaskStore(path)
+        store1.init_empty()
+        store1.create(title="First")
+        store1.create(title="Second")
+        store2 = SharedTaskStore(path)
+
+        store1.update("1", status="completed")
+        store2.update("2", status="in_progress")
+
+        tasks = {task.id: task.status for task in store1.list_tasks()}
+        assert tasks == {"1": "completed", "2": "in_progress"}
+
     def test_create_and_get(self, tmp_dir):
         store = SharedTaskStore(Path(tmp_dir) / "tasks.json")
         store.init_empty()
@@ -337,6 +386,59 @@ class TestAgentNameRegistry:
         r1 = AgentNameRegistry.instance()
         r2 = AgentNameRegistry.instance()
         assert r1 is r2
+
+
+class TestTeamRecipientResolution:
+    def test_resolves_lead_and_members_within_current_team(self):
+        from mewcode.teams.manager import TeamManager
+
+        manager = TeamManager()
+        team = AgentTeam(name="alpha", lead_agent_id="alpha-lead")
+        team.add_member(TeammateInfo(
+            name="worker", agent_id="alpha-worker", agent_type="worker",
+            model="", worktree_path="", backend_type="in-process",
+        ))
+        manager._teams["alpha"] = team
+
+        assert manager.resolve_recipient("alpha", "lead") == "alpha-lead"
+        assert manager.resolve_recipient("alpha", "alpha-lead") == "alpha-lead"
+        assert manager.resolve_recipient("alpha", "worker") == "alpha-worker"
+        assert manager.resolve_recipient("alpha", "alpha-worker") == "alpha-worker"
+        assert manager.resolve_recipient("alpha", "other-team-agent") is None
+
+    @pytest.mark.asyncio
+    async def test_send_message_lead_alias_ignores_global_registry(self, tmp_dir):
+        from mewcode.teams.manager import TeamManager
+        from mewcode.tools.send_message import SendMessageParams, SendMessageTool
+
+        manager = TeamManager()
+        team = AgentTeam(name="alpha", lead_agent_id="alpha-lead")
+        team.add_member(TeammateInfo(
+            name="worker", agent_id="alpha-worker", agent_type="worker",
+            model="", worktree_path="", backend_type="in-process",
+        ))
+        mailbox = Mailbox(tmp_dir)
+        manager._teams["alpha"] = team
+        manager._mailboxes["alpha"] = mailbox
+        AgentNameRegistry.instance().register("lead", "other-team-lead")
+        tool = SendMessageTool(
+            manager,
+            team_name="alpha",
+            from_agent_id="alpha-worker",
+            from_agent_name="worker",
+        )
+
+        result = await tool.execute(SendMessageParams(
+            to="lead",
+            message="finished",
+            summary="work finished",
+        ))
+
+        assert result.is_error is False
+        assert [message.content for message in mailbox.consume("alpha-lead")] == [
+            "finished"
+        ]
+        assert mailbox.consume("other-team-lead") == []
 
 # =====================================================================
 # 5. Backend Detection（后端探测）

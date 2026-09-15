@@ -53,6 +53,8 @@ class TaskManager:
         self._tasks: dict[str, BackgroundTask] = {}
         self._notify_queue: asyncio.Queue[str] = asyncio.Queue()
         self._async_tasks: dict[str, asyncio.Task[None]] = {}
+        self._cleanup_tasks: dict[str, asyncio.Task[None]] = {}
+        self._finalized_ids: set[str] = set()
         self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
 
     @staticmethod
@@ -65,7 +67,15 @@ class TaskManager:
                 close_signature = inspect.signature(close_agent)
             except (TypeError, ValueError):
                 close_signature = None
-            if close_signature is None or "status" in close_signature.parameters:
+            accepts_status = (
+                close_signature is None
+                or "status" in close_signature.parameters
+                or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in close_signature.parameters.values()
+                )
+            )
+            if accepts_status:
                 try:
                     result = close_agent(status=status)
                     if inspect.isawaitable(result):
@@ -127,9 +137,46 @@ class TaskManager:
         async_task = managed.asyncio_task
         assert async_task is not None
         self._async_tasks[task_id] = async_task
+        async_task.add_done_callback(
+            lambda task: self._on_managed_task_done(task_id, task)
+        )
 
         bg.cancel = lambda: self.task_supervisor.cancel(task_id)
         return task_id
+
+    def _on_managed_task_done(
+        self, task_id: str, task: asyncio.Task[None]
+    ) -> None:
+        if not task.cancelled() or task_id in self._finalized_ids:
+            return
+        cleanup = asyncio.create_task(
+            self._finalize_task(task_id, fallback_status="cancelled"),
+            name=f"mewcode:finalize-subagent:{task_id}",
+        )
+        self._cleanup_tasks[task_id] = cleanup
+        cleanup.add_done_callback(
+            lambda _finished: self._cleanup_tasks.pop(task_id, None)
+        )
+
+    async def _finalize_task(
+        self, task_id: str, *, fallback_status: str | None = None
+    ) -> None:
+        if task_id in self._finalized_ids:
+            return
+        bg = self._tasks.get(task_id)
+        if bg is None:
+            return
+        self._finalized_ids.add(task_id)
+        if fallback_status is not None and bg.status == "running":
+            bg.status = fallback_status
+            if fallback_status == "cancelled":
+                bg.result = "Task was cancelled"
+        await self._close_agent_scope(bg.agent, bg.status)
+        bg.end_time = time.monotonic()
+        bg.progress.input_tokens = bg.agent.total_input_tokens
+        bg.progress.output_tokens = bg.agent.total_output_tokens
+        self._async_tasks.pop(task_id, None)
+        await self._notify_queue.put(task_id)
 
 
     async def _run_background(
@@ -148,16 +195,17 @@ class TaskManager:
             bg.status = "completed"
 
             if bg.agent.team_name and bg.agent._team_manager:
+                team = bg.agent._team_manager.get_team(bg.agent.team_name)
                 mailbox = bg.agent._team_manager.get_mailbox(bg.agent.team_name)
-                if mailbox:
+                if team is not None and mailbox:
                     from mewcode.teams.mailbox import create_message
                     msg = create_message(
                         from_agent=bg.name,
-                        to_agent="lead",
+                        to_agent=team.lead_agent_id,
                         content=f"[idle] {bg.name}: completed initial task",
                         summary=f"{bg.name} idle",
                     )
-                    mailbox.write("lead", msg)
+                    mailbox.write(team.lead_agent_id, msg)
 
                     for _ in range(60):
                         await asyncio.sleep(1)
@@ -171,11 +219,11 @@ class TaskManager:
                         bg.result = result
                         msg = create_message(
                             from_agent=bg.name,
-                            to_agent="lead",
+                            to_agent=team.lead_agent_id,
                             content=f"[idle] {bg.name}: completed follow-up",
                             summary=f"{bg.name} idle",
                         )
-                        mailbox.write("lead", msg)
+                        mailbox.write(team.lead_agent_id, msg)
 
         except asyncio.CancelledError:
             bg.status = "cancelled"
@@ -187,12 +235,7 @@ class TaskManager:
             bg.result = f"Error: {e}"
             raise
         finally:
-            await self._close_agent_scope(bg.agent, bg.status)
-            bg.end_time = time.monotonic()
-            bg.progress.input_tokens = bg.agent.total_input_tokens
-            bg.progress.output_tokens = bg.agent.total_output_tokens
-            self._async_tasks.pop(task_id, None)
-            await self._notify_queue.put(task_id)
+            await self._finalize_task(task_id)
 
 
     def adopt_running(
@@ -222,6 +265,9 @@ class TaskManager:
         async_task = managed.asyncio_task
         assert async_task is not None
         self._async_tasks[task_id] = async_task
+        async_task.add_done_callback(
+            lambda task: self._on_managed_task_done(task_id, task)
+        )
         bg.cancel = lambda: self.task_supervisor.cancel(task_id)
         return task_id
 
@@ -237,6 +283,7 @@ class TaskManager:
             bg.status = "completed"
         except asyncio.CancelledError:
             bg.status = "cancelled"
+            bg.result = "Task was cancelled"
             raise
         except Exception as e:
             log.error("Background task %s failed: %s", task_id, e)
@@ -244,12 +291,7 @@ class TaskManager:
             bg.result = f"Error: {e}"
             raise
         finally:
-            await self._close_agent_scope(bg.agent, bg.status)
-            bg.end_time = time.monotonic()
-            bg.progress.input_tokens = bg.agent.total_input_tokens
-            bg.progress.output_tokens = bg.agent.total_output_tokens
-            self._async_tasks.pop(task_id, None)
-            await self._notify_queue.put(task_id)
+            await self._finalize_task(task_id)
 
     def get(self, task_id: str) -> BackgroundTask | None:
         return self._tasks.get(task_id)
@@ -265,21 +307,37 @@ class TaskManager:
 
     async def shutdown(self, *, timeout: float = 3.0) -> list[str]:
         """Cancel and await all sub-agent tasks owned by this manager."""
+        deadline = time.monotonic() + max(timeout, 0.0)
         active = list(self._async_tasks.items())
-        if not active:
-            return []
         for task_id, _ in active:
             self.task_supervisor.cancel(task_id)
-        done, pending = await asyncio.wait(
-            [task for _, task in active], timeout=max(timeout, 0.0)
-        )
-        for task in done:
-            try:
-                task.result()
-            except asyncio.CancelledError:
-                pass
-        pending_set = set(pending)
-        return [task_id for task_id, task in active if task in pending_set]
+        pending_ids: list[str] = []
+        if active:
+            done, pending = await asyncio.wait(
+                [task for _, task in active], timeout=max(timeout, 0.0)
+            )
+            for task in done:
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    pass
+            pending_set = set(pending)
+            pending_ids.extend(
+                task_id for task_id, task in active if task in pending_set
+            )
+
+        await asyncio.sleep(0)
+        cleanup = list(self._cleanup_tasks.items())
+        if cleanup:
+            _, pending = await asyncio.wait(
+                [task for _, task in cleanup],
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+            pending_set = set(pending)
+            pending_ids.extend(
+                task_id for task_id, task in cleanup if task in pending_set
+            )
+        return list(dict.fromkeys(pending_ids))
 
     def poll_completed(self) -> list[BackgroundTask]:
         completed: list[BackgroundTask] = []

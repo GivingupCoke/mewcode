@@ -21,7 +21,6 @@ from mewcode.conversation import (
     ToolResultBlock,
     estimate_tokens,
 )
-from mewcode.serialization import build_messages
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -277,6 +276,7 @@ def _copy_message_with_results(
         tool_uses=list(msg.tool_uses),
         tool_results=new_tool_results,
         thinking_blocks=list(msg.thinking_blocks),
+        message_id=msg.message_id,
     )
 
 
@@ -328,7 +328,7 @@ def _snip_stale_messages(
     return out
 
 
-def apply_tool_result_budget(
+def _apply_tool_result_budget_grouped(
     conversation: ConversationManager,
     session_dir: Path,
     state: ContentReplacementState,
@@ -447,6 +447,95 @@ def apply_tool_result_budget(
     new_conv.anchor_count = conversation.anchor_count
 
     return new_conv, new_records
+
+
+def _group_consecutive_tool_result_messages(
+    conversation: ConversationManager,
+) -> tuple[ConversationManager, bool]:
+    grouped_history: list[Message] = []
+    changed = False
+    index = 0
+    while index < len(conversation.history):
+        message = conversation.history[index]
+        if not message.tool_results:
+            grouped_history.append(message)
+            index += 1
+            continue
+
+        batch = [message]
+        index += 1
+        while (
+            index < len(conversation.history)
+            and conversation.history[index].tool_results
+        ):
+            batch.append(conversation.history[index])
+            index += 1
+        if len(batch) == 1:
+            grouped_history.append(message)
+            continue
+
+        changed = True
+        grouped_history.append(
+            Message(
+                role="user",
+                content="",
+                tool_results=[
+                    result
+                    for batch_message in batch
+                    for result in batch_message.tool_results
+                ],
+                message_id=batch[0].message_id,
+            )
+        )
+
+    grouped = ConversationManager(history=grouped_history)
+    grouped.env_injected = conversation.env_injected
+    grouped.ltm_injected = conversation.ltm_injected
+    grouped.last_input_tokens = conversation.last_input_tokens
+    grouped.baseline_tokens = conversation.baseline_tokens
+    grouped.anchor_count = conversation.anchor_count
+    return grouped, changed
+
+
+def apply_tool_result_budget(
+    conversation: ConversationManager,
+    session_dir: Path,
+    state: ContentReplacementState,
+) -> tuple[ConversationManager, list[ContentReplacementRecord]]:
+    """Budget each consecutive tool-result batch without changing message boundaries."""
+
+    grouped, changed = _group_consecutive_tool_result_messages(conversation)
+    if not changed:
+        return _apply_tool_result_budget_grouped(conversation, session_dir, state)
+
+    budgeted, records = _apply_tool_result_budget_grouped(
+        grouped, session_dir, state
+    )
+    budgeted_results = {
+        result.tool_use_id: result
+        for message in budgeted.history
+        for result in message.tool_results
+    }
+    new_history: list[Message] = []
+    for message in conversation.history:
+        if not message.tool_results:
+            new_history.append(message)
+            continue
+        new_results = [
+            budgeted_results[result.tool_use_id]
+            for result in message.tool_results
+            if result.tool_use_id in budgeted_results
+        ]
+        if new_results:
+            new_history.append(_copy_message_with_results(message, new_results))
+
+    budgeted_with_boundaries = ConversationManager(history=new_history)
+    budgeted_with_boundaries.env_injected = conversation.env_injected
+    budgeted_with_boundaries.ltm_injected = conversation.ltm_injected
+    budgeted_with_boundaries.last_input_tokens = conversation.last_input_tokens
+    budgeted_with_boundaries.baseline_tokens = conversation.baseline_tokens
+    budgeted_with_boundaries.anchor_count = conversation.anchor_count
+    return budgeted_with_boundaries, records
 
 
 # ---------------------------------------------------------------------------
@@ -800,6 +889,7 @@ async def auto_compact(
     recovery: RecoveryState | None = None,
     tool_schemas: list[Mapping[str, Any]] | None = None,
     transcript_path: str = "",
+    focus: str = "",
 ) -> CompactEvent | str | None:
     threshold = compute_compact_threshold(context_window, manual=manual)
 
@@ -827,19 +917,18 @@ async def auto_compact(
     if keep_start <= 0 or _prefix_too_small_to_compact(to_summarize):
         return None
 
-    messages_for_summary = build_messages(list(to_summarize), protocol)
-
-    summary_messages: list[dict[str, Any]] = [
-        {"role": "user", "content": SUMMARY_PROMPT},
-    ]
-    summary_messages.extend(messages_for_summary)
-    summary_messages.append(
-        {"role": "user", "content": "请根据以上对话生成结构化摘要。记住：不要调用任何工具。"}
-    )
+    summary_prompt = SUMMARY_PROMPT
+    normalized_focus = focus.strip()
+    if normalized_focus:
+        summary_prompt += (
+            "\n\n用户为本次手动压缩指定了以下保留重点。"
+            "请在保留上述必需部分的同时，优先保留与该重点相关的细节：\n"
+            + normalized_focus
+        )
 
     summary_conv = ConversationManager()
     summary_conv.history = [
-        Message(role="user", content=SUMMARY_PROMPT),
+        Message(role="user", content=summary_prompt),
     ]
     # 只摘要前缀；保留的尾部在下面重建时原样拼回。
     for msg in to_summarize:
@@ -850,18 +939,25 @@ async def auto_compact(
 
     max_retries = 3
     llm_output: str | None = None
+    llm_stop_reason: str | None = None
+    llm_stream_finished = False
 
     for attempt in range(max_retries):
         try:
             from mewcode.tools.base import StreamEnd, TextDelta
 
             collected_text = ""
-            async for event in client.stream(summary_conv, system=SUMMARY_PROMPT):
+            stop_reason: str | None = None
+            stream_finished = False
+            async for event in client.stream(summary_conv, system=summary_prompt):
                 if isinstance(event, TextDelta):
                     collected_text += event.text
                 elif isinstance(event, StreamEnd):
-                    pass
+                    stop_reason = event.stop_reason
+                    stream_finished = True
             llm_output = collected_text
+            llm_stop_reason = stop_reason
+            llm_stream_finished = stream_finished
             break
 
         except Exception as e:
@@ -885,7 +981,26 @@ async def auto_compact(
             breaker.record_failure()
         return "摘要生成失败：多次重试后仍超出上下文限制"
 
-    summary = extract_summary(llm_output)
+    summary = extract_summary(llm_output).strip()
+    truncated_reasons = {"max_tokens", "max_output_tokens", "length"}
+    complete_reasons = {"end_turn", "stop", "completed"}
+    if not llm_stream_finished:
+        if breaker is not None:
+            breaker.record_failure()
+        return "摘要生成失败：响应未正常结束，原历史已保留"
+    if llm_stop_reason in truncated_reasons:
+        if breaker is not None:
+            breaker.record_failure()
+        return "摘要生成失败：输出被截断，原历史已保留"
+    if not summary:
+        if breaker is not None:
+            breaker.record_failure()
+        return "摘要生成失败：摘要为空，原历史已保留"
+    if llm_stop_reason not in complete_reasons:
+        if breaker is not None:
+            breaker.record_failure()
+        return "摘要生成失败：响应未完整结束，原历史已保留"
+
     attachment = build_recovery_attachment(recovery, tool_schemas)
     # 重建 = 摘要(user) + 尾部原文。
     new_messages = build_compact_messages(

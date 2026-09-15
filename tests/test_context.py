@@ -205,6 +205,33 @@ class TestApplyToolResultBudget:
         orig_total = sum(len(tr.content) for tr in conv.history[0].tool_results)
         assert orig_total == 5 * (AGGREGATE_CHAR_LIMIT // 4)
 
+    def test_aggregate_limit_preserves_independent_result_messages(
+        self, tmp_path: Path
+    ) -> None:
+        conv = ConversationManager()
+        for index in range(5):
+            conv.add_tool_results_message(
+                [
+                    ToolResultBlock(
+                        tool_use_id=f"toolu_independent_{index}",
+                        content="x" * (AGGREGATE_CHAR_LIMIT // 4),
+                    )
+                ],
+                message_id=f"result-message-{index}",
+            )
+        state = create_replacement_state()
+
+        api_conv, _ = apply_tool_result_budget(conv, tmp_path, state)
+
+        assert len(api_conv.history) == 5
+        assert all(len(message.tool_results) == 1 for message in api_conv.history)
+        assert [message.message_id for message in api_conv.history] == [
+            f"result-message-{index}" for index in range(5)
+        ]
+        assert sum(
+            len(message.tool_results[0].content) for message in api_conv.history
+        ) <= AGGREGATE_CHAR_LIMIT
+
     def test_already_persisted_skipped(self, tmp_path: Path) -> None:
         conv = ConversationManager()
         persisted_content = f"{PERSISTED_TAG}\nalready persisted\n</persisted-output>"
@@ -564,6 +591,21 @@ class _SummaryClient:
         yield StreamEnd(stop_reason="end_turn", input_tokens=10, output_tokens=10)
 
 
+class _IncompleteSummaryClient:
+    def __init__(self, text: str, stop_reason: str | None) -> None:
+        self.text = text
+        self.stop_reason = stop_reason
+
+    async def stream(self, conversation, system=""):
+        from mewcode.tools.base import StreamEnd, TextDelta
+
+        del conversation, system
+        if self.text:
+            yield TextDelta(text=self.text)
+        if self.stop_reason is not None:
+            yield StreamEnd(stop_reason=self.stop_reason)
+
+
 def _make_long_conversation(n_tail: int = 6, tail_tokens: int = 4000) -> ConversationManager:
     conv = ConversationManager()
     # 值得做摘要的旧前缀（远高于 MIN_SUMMARIZE_PREFIX_TOKENS）。
@@ -580,6 +622,56 @@ def _make_long_conversation(n_tail: int = 6, tail_tokens: int = 4000) -> Convers
 
 @pytest.mark.asyncio
 class TestAutoCompactKeepRecent:
+    @pytest.mark.parametrize(
+        ("client", "expected_error"),
+        [
+            (_IncompleteSummaryClient("", "end_turn"), "摘要为空"),
+            (
+                _IncompleteSummaryClient(
+                    "<summary>INCOMPLETE SUMMARY", "max_tokens"
+                ),
+                "输出被截断",
+            ),
+            (
+                _IncompleteSummaryClient("<summary>NO STREAM END</summary>", None),
+                "响应未正常结束",
+            ),
+        ],
+    )
+    async def test_incomplete_summary_preserves_original_history(
+        self,
+        tmp_path: Path,
+        client: _IncompleteSummaryClient,
+        expected_error: str,
+    ) -> None:
+        conv = _make_long_conversation()
+        conv.record_usage_anchor(input_tokens=200_000)
+        original_history = list(conv.history)
+        original_usage = (
+            conv.baseline_tokens,
+            conv.anchor_count,
+            conv.last_input_tokens,
+        )
+        breaker = CompactCircuitBreaker()
+
+        result = await auto_compact(
+            conv,
+            client,
+            context_window=200_000,
+            session_dir=tmp_path,
+            breaker=breaker,
+        )
+
+        assert isinstance(result, str)
+        assert expected_error in result
+        assert conv.history == original_history
+        assert (
+            conv.baseline_tokens,
+            conv.anchor_count,
+            conv.last_input_tokens,
+        ) == original_usage
+        assert breaker.consecutive_failures == 1
+
     async def test_recent_messages_kept_verbatim(self, tmp_path: Path) -> None:
         conv = _make_long_conversation()
         # 快照记录保留窗口选中了哪些尾部消息，让断言跟随算法本身，
@@ -624,6 +716,27 @@ class TestAutoCompactKeepRecent:
         assert client.summarized_history is not None
         summarized_contents = {m.content for m in client.summarized_history}
         assert not (kept_contents & summarized_contents)
+
+    async def test_manual_focus_is_included_in_summary_prompt(
+        self, tmp_path: Path
+    ) -> None:
+        conv = _make_long_conversation()
+        client = _SummaryClient()
+
+        result = await auto_compact(
+            conv,
+            client,
+            context_window=200_000,
+            session_dir=tmp_path,
+            manual=True,
+            focus="重点保留权限系统设计",
+        )
+
+        from mewcode.context.manager import CompactEvent
+
+        assert isinstance(result, CompactEvent)
+        assert client.summarized_history is not None
+        assert "重点保留权限系统设计" in client.summarized_history[0].content
 
     async def test_tool_pair_not_split(self, tmp_path: Path) -> None:
         conv = ConversationManager()

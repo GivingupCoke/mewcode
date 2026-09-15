@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 
 from mewcode.cache import FileCache
 from mewcode.config import WorktreeConfig, load_config
+from mewcode.tools.exit_worktree import ExitWorktreeParams, ExitWorktreeTool
 from mewcode.worktree.changes import count_worktree_changes, has_worktree_changes
 from mewcode.worktree.integration import build_worktree_notice, generate_worktree_name
 from mewcode.worktree.manager import WorktreeError, WorktreeManager
@@ -176,6 +178,7 @@ class TestSessionPersistence:
         assert loaded is not None
         assert loaded.worktree_name == "my-feature"
         assert loaded.original_cwd == "/original"
+        assert loaded.worktree_head_commit == ""
 
     def test_save_none_clears(self, tmp_path):
         session = WorktreeSession(
@@ -226,6 +229,18 @@ def _init_git_repo(path: Path) -> None:
     subprocess.run(["git", "add", "."], cwd=str(path), capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(path), capture_output=True)
 
+
+def _commit_file(repo: str, filename: str, content: str, message: str) -> None:
+    (Path(repo) / filename).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", filename], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", message],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
 @pytest.fixture
 def git_repo(tmp_path):
     repo = tmp_path / "repo"
@@ -251,6 +266,27 @@ class TestWorktreeManager:
         assert Path(wt.path).exists()
         assert (Path(wt.path) / "README.md").exists()
 
+    async def test_create_preserves_user_hooks_path(self, manager, git_repo):
+        custom_hooks = git_repo / "custom-hooks"
+        custom_hooks.mkdir()
+        subprocess.run(
+            ["git", "config", "core.hooksPath", "custom-hooks"],
+            cwd=git_repo,
+            check=True,
+        )
+
+        wt = await manager.create("preserve-hooks")
+
+        for working_directory in (git_repo, Path(wt.path)):
+            configured = subprocess.run(
+                ["git", "config", "--get", "core.hooksPath"],
+                cwd=working_directory,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert configured.stdout.strip() == "custom-hooks"
+
     async def test_create_invalid_slug(self, manager):
         with pytest.raises(WorktreeError, match="must not contain"):
             await manager.create("../escape")
@@ -265,18 +301,144 @@ class TestWorktreeManager:
         assert wt.branch == "worktree-team+alice"
         assert Path(wt.path).exists()
 
-    async def test_fast_recovery(self, manager):
+    async def test_create_existing_branch_preserves_head(self, manager):
+        wt = await manager.create("existing-head")
+        _commit_file(wt.path, "result.txt", "result", "preserved result")
+        existing_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=wt.path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        # Simulate a crash that left the branch but not the worktree directory.
+        shutil.rmtree(wt.path)
+        subprocess.run(["git", "worktree", "prune"], cwd=manager.repo_root, check=True)
+        manager.active.clear()
+
+        recreated = await manager.create("existing-head", base_branch="HEAD")
+
+        branch_head = subprocess.run(
+            ["git", "rev-parse", recreated.branch],
+            cwd=manager.repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert branch_head == existing_head
+        assert (Path(recreated.path) / "result.txt").read_text(encoding="utf-8") == "result"
+
+    async def test_create_existing_branch_rejects_conflicting_base(
+        self, manager, git_repo
+    ):
+        wt = await manager.create("conflicting-base")
+        _commit_file(wt.path, "result.txt", "result", "branch result")
+        existing_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=wt.path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        shutil.rmtree(wt.path)
+        subprocess.run(["git", "worktree", "prune"], cwd=manager.repo_root, check=True)
+
+        # Advance the requested base so it is no longer an ancestor of the branch.
+        _commit_file(str(git_repo), "main.txt", "main", "main result")
+        manager.active.clear()
+
+        with pytest.raises(WorktreeError, match="not based on requested base"):
+            await manager.create("conflicting-base", base_branch="HEAD")
+
+        branch_head = subprocess.run(
+            ["git", "rev-parse", "worktree-conflicting-base"],
+            cwd=manager.repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert branch_head == existing_head
+        assert not Path(manager.worktree_dir, "conflicting-base").exists()
+
+    async def test_fast_recovery_rejects_conflicting_base(
+        self, manager, git_repo
+    ):
+        wt = await manager.create("recovery-conflict")
+        _commit_file(str(git_repo), "main.txt", "main", "main result")
+        manager.active.clear()
+
+        with pytest.raises(WorktreeError, match="not based on requested base"):
+            await manager.create("recovery-conflict", base_branch="HEAD")
+
+        assert Path(wt.path).exists()
+
+    async def test_create_missing_branch_uses_requested_base(self, manager, git_repo):
+        initial_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=git_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        subprocess.run(["git", "branch", "release-base"], cwd=git_repo, check=True)
+        _commit_file(str(git_repo), "main.txt", "main", "main result")
+
+        wt = await manager.create("new-from-base", base_branch="release-base")
+
+        branch_head = subprocess.run(
+            ["git", "rev-parse", wt.branch],
+            cwd=manager.repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert branch_head == initial_head
+        assert not (Path(wt.path) / "main.txt").exists()
+
+    async def test_fast_recovery_marks_baseline_unknown(self, manager):
         wt1 = await manager.create("recover")
         path = wt1.path
         manager.active.clear()
         wt2 = await manager.create("recover")
         assert wt2.path == path
-        assert wt2.head_commit == wt1.head_commit
+        assert wt2.head_commit == ""
+
+    async def test_fast_recovery_after_keep_does_not_delete_existing_commit(
+        self, manager
+    ):
+        wt = await manager.create("recover-kept-commit")
+        await manager.enter("recover-kept-commit")
+        _commit_file(wt.path, "result.txt", "result", "preserved result")
+        await manager.exit("recover-kept-commit", action="keep")
+        assert load_worktree_session(Path(manager.repo_root) / ".mewcode") is None
+
+        restarted = WorktreeManager(manager.repo_root, symlink_directories=[])
+        recovered = await restarted.create("recover-kept-commit")
+        await restarted.enter(recovered.name)
+
+        with pytest.raises(WorktreeError, match="has changes"):
+            await restarted.exit(recovered.name, action="remove")
+        assert Path(wt.path).exists()
+
+    async def test_fast_recovery_with_unknown_baseline_skips_auto_cleanup(
+        self, manager
+    ):
+        wt = await manager.create("recover-auto-cleanup")
+        _commit_file(wt.path, "result.txt", "result", "preserved result")
+
+        restarted = WorktreeManager(manager.repo_root, symlink_directories=[])
+        recovered = await restarted.create("recover-auto-cleanup")
+        cleanup = await restarted.auto_cleanup(recovered.name, recovered.head_commit)
+
+        assert cleanup.kept is True
+        assert Path(wt.path).exists()
 
     async def test_enter_and_session(self, manager):
-        await manager.create("enter-test")
+        wt = await manager.create("enter-test")
         session = await manager.enter("enter-test")
         assert session.worktree_name == "enter-test"
+        assert session.worktree_head_commit == wt.head_commit
         assert manager.current_session is not None
 
     async def test_enter_clears_cache(self, manager):
@@ -298,6 +460,45 @@ class TestWorktreeManager:
         await manager.exit("exit-rm", action="remove", discard_changes=True)
         assert "exit-rm" not in manager.active
 
+    async def test_exit_remove_failure_preserves_session_and_active_state(
+        self, manager, monkeypatch
+    ):
+        wt = await manager.create("exit-remove-failure")
+        session = await manager.enter("exit-remove-failure")
+        original_run_git = manager._run_git
+
+        def fail_worktree_remove(args, cwd=None):
+            if args[:2] == ["worktree", "remove"]:
+                return subprocess.CompletedProcess(
+                    args=["git", *args],
+                    returncode=1,
+                    stdout="",
+                    stderr="simulated removal failure",
+                )
+            return original_run_git(args, cwd)
+
+        monkeypatch.setattr(manager, "_run_git", fail_worktree_remove)
+
+        with pytest.raises(WorktreeError, match="simulated removal failure"):
+            await manager.exit(
+                "exit-remove-failure",
+                action="remove",
+                discard_changes=True,
+            )
+
+        assert Path(wt.path).exists()
+        assert manager.active[wt.name] is wt
+        assert manager.current_session is session
+        assert load_worktree_session(Path(manager.repo_root) / ".mewcode") == session
+
+        tool = ExitWorktreeTool(manager)
+        result = await tool.execute(
+            ExitWorktreeParams(action="remove", discard_changes=True)
+        )
+        assert result.is_error is True
+        assert "simulated removal failure" in result.output
+        assert manager.current_session is session
+
     async def test_exit_remove_with_changes_blocked(self, manager, git_repo):
         wt = await manager.create("exit-protect")
         (Path(wt.path) / "new_file.txt").write_text("changes")
@@ -318,12 +519,136 @@ class TestWorktreeManager:
         with pytest.raises(WorktreeError, match="not found"):
             await manager.enter("nope")
 
+    async def test_restore_preserves_original_worktree_baseline(self, manager):
+        wt = await manager.create("restore-baseline")
+        await manager.enter("restore-baseline")
+        (Path(wt.path) / "committed.txt").write_text("result", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=wt.path, check=True)
+        subprocess.run(
+            [
+                "git", "-c", "user.name=Test", "-c", "user.email=t@t",
+                "commit", "-m", "result",
+            ],
+            cwd=wt.path,
+            check=True,
+            capture_output=True,
+        )
+        restored_manager = WorktreeManager(manager.repo_root, symlink_directories=[])
+        restored_manager.restore_session()
+        assert restored_manager.active["restore-baseline"].head_commit == wt.head_commit
+
+    async def test_restore_legacy_session_preserves_commits_and_migrates_baseline(
+        self, manager
+    ):
+        wt = await manager.create("legacy-restore")
+        await manager.enter("legacy-restore")
+        (Path(wt.path) / "committed.txt").write_text("result", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=wt.path, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "legacy result"],
+            cwd=wt.path,
+            check=True,
+            capture_output=True,
+        )
+        session_path = Path(manager.repo_root) / ".mewcode" / "worktree_session.json"
+        legacy_session = json.loads(session_path.read_text(encoding="utf-8"))
+        legacy_session.pop("worktree_head_commit")
+        session_path.write_text(json.dumps(legacy_session), encoding="utf-8")
+
+        restored_manager = WorktreeManager(manager.repo_root, symlink_directories=[])
+        restored_manager.restore_session()
+
+        with pytest.raises(WorktreeError, match="has changes"):
+            await restored_manager.exit("legacy-restore", action="remove")
+        assert Path(wt.path).exists()
+        assert restored_manager.active["legacy-restore"].head_commit == wt.head_commit
+        migrated_session = json.loads(session_path.read_text(encoding="utf-8"))
+        assert migrated_session["worktree_head_commit"] == wt.head_commit
+
+    async def test_restore_legacy_session_keeps_unknown_baseline(
+        self, manager, git_repo
+    ):
+        wt = await manager.create("legacy-unknown")
+        (git_repo / "later.txt").write_text("later", encoding="utf-8")
+        subprocess.run(["git", "add", "later.txt"], cwd=git_repo, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "later main commit"],
+            cwd=git_repo,
+            check=True,
+            capture_output=True,
+        )
+        await manager.enter("legacy-unknown")
+        session_path = Path(manager.repo_root) / ".mewcode" / "worktree_session.json"
+        legacy_session = json.loads(session_path.read_text(encoding="utf-8"))
+        legacy_session.pop("worktree_head_commit")
+        session_path.write_text(json.dumps(legacy_session), encoding="utf-8")
+
+        restored_manager = WorktreeManager(manager.repo_root, symlink_directories=[])
+        restored_manager.restore_session()
+
+        assert restored_manager.active["legacy-unknown"].head_commit == ""
+        with pytest.raises(WorktreeError, match="has changes"):
+            await restored_manager.exit("legacy-unknown", action="remove")
+        assert Path(wt.path).exists()
+
+    async def test_exit_tool_uses_worktree_creation_baseline(self, manager, git_repo):
+        wt = await manager.create("exit-custom-base")
+        (git_repo / "later.txt").write_text("later", encoding="utf-8")
+        subprocess.run(["git", "add", "later.txt"], cwd=git_repo, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "later main commit"],
+            cwd=git_repo,
+            check=True,
+            capture_output=True,
+        )
+        await manager.enter("exit-custom-base")
+        tool = ExitWorktreeTool(manager)
+
+        result = await tool.execute(ExitWorktreeParams(action="remove"))
+
+        assert result.is_error is False
+        assert not Path(wt.path).exists()
+
 # =========================================================================
 # F. 变更检测与自动清理
 # =========================================================================
 
 @pytest.mark.asyncio
 class TestChangeDetection:
+    @pytest.mark.parametrize("head_commit", ["", "not-a-commit"])
+    async def test_unknown_or_invalid_baseline_is_treated_as_changed(
+        self, manager, head_commit
+    ):
+        wt = await manager.create("unknown-baseline")
+
+        changes = count_worktree_changes(wt.path, head_commit)
+
+        assert changes.new_commits > 0
+
+    async def test_non_ancestor_baseline_is_treated_as_changed(
+        self, manager, git_repo
+    ):
+        wt = await manager.create("non-ancestor-baseline")
+        (git_repo / "later.txt").write_text("later", encoding="utf-8")
+        subprocess.run(["git", "add", "later.txt"], cwd=git_repo, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "later main commit"],
+            cwd=git_repo,
+            check=True,
+            capture_output=True,
+        )
+        descendant = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=git_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        changes = count_worktree_changes(wt.path, descendant)
+
+        assert changes.new_commits > 0
+
     async def test_clean_worktree(self, manager):
         wt = await manager.create("clean-wt")
         assert not has_worktree_changes(wt.path, wt.head_commit)
@@ -360,6 +685,32 @@ class TestChangeDetection:
         assert result.kept
         assert result.path == wt.path
         assert "auto-dirty" in manager.active
+
+    async def test_auto_cleanup_remove_failure_keeps_worktree(
+        self, manager, monkeypatch
+    ):
+        wt = await manager.create("auto-remove-failure")
+        original_run_git = manager._run_git
+
+        def fail_worktree_remove(args, cwd=None):
+            if args[:2] == ["worktree", "remove"]:
+                return subprocess.CompletedProcess(
+                    args=["git", *args],
+                    returncode=1,
+                    stdout="",
+                    stderr="simulated cleanup failure",
+                )
+            return original_run_git(args, cwd)
+
+        monkeypatch.setattr(manager, "_run_git", fail_worktree_remove)
+
+        result = await manager.auto_cleanup(wt.name, wt.head_commit)
+
+        assert result.kept is True
+        assert result.path == wt.path
+        assert result.branch == wt.branch
+        assert manager.active[wt.name] is wt
+        assert Path(wt.path).exists()
 
 # =========================================================================
 # D4. read_worktree_head_sha

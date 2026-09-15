@@ -6,25 +6,35 @@
 """Skill 系统的测试 —— 包括 parser、loader、executor 以及 LoadSkill 工具。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import textwrap
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from mewcode.permissions import PermissionMode
+from mewcode.runtime.events import (
+    AskUserEvent,
+    ErrorEvent,
+    PermissionRequest,
+    PermissionResponse,
+    PlanApprovalRequest,
+    StreamText,
+)
+from mewcode.skills.executor import (
+    SkillDependencyError,
+    SkillExecutor,
+    filter_tool_registry,
+)
+from mewcode.skills.loader import SkillLoader
 from mewcode.skills.parser import (
     SkillDef,
     SkillParseError,
     parse_frontmatter,
     parse_skill_file,
     substitute_arguments,
-)
-from mewcode.skills.loader import SkillLoader
-from mewcode.skills.executor import (
-    SkillDependencyError,
-    SkillExecutor,
-    filter_tool_registry,
 )
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolResult
@@ -429,6 +439,182 @@ class TestSkillLoader:
         loader.load_all()
         skills = loader.reload()
         assert "commit" in skills
+
+
+class TestSkillExecutorForkLifecycle:
+    @staticmethod
+    def _parent() -> tuple[MagicMock, MagicMock, object, object]:
+        parent = MagicMock()
+        parent.registry = ToolRegistry()
+        parent.permission_checker = MagicMock()
+        parent.permission_checker.derive.return_value = MagicMock()
+        parent.permission_mode = PermissionMode.DEFAULT
+        parent.model = MagicMock()
+        parent.work_dir = "/tmp/mewcode-skill-test"
+        parent.max_iterations = 3
+        parent.context_window = 1000
+        parent.recovery_state = None
+        parent._conversation = None
+        parent_hook_engine = MagicMock()
+        child_hook_engine = MagicMock()
+        parent_hook_engine.derive_for_agent.return_value = child_hook_engine
+        parent.hook_engine = parent_hook_engine
+        parent_task_supervisor = object()
+        parent.task_supervisor = parent_task_supervisor
+        skill = SkillDef(
+            name="forked",
+            description="fork",
+            prompt_body="inspect",
+            mode="fork",
+            context="none",
+        )
+        return parent, skill, child_hook_engine, parent_task_supervisor
+
+    @pytest.mark.asyncio
+    async def test_fork_inherits_hook_and_task_supervisor(self) -> None:
+        parent, skill, child_hook_engine, parent_task_supervisor = self._parent()
+        created: list[object] = []
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                created.append(self)
+                self.kwargs = kwargs
+
+            async def run(self, _conversation):
+                yield StreamText("done")
+
+            async def close(self, status="completed"):
+                self.close_status = status
+
+        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        with patch(
+            "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
+        ):
+            assert await executor.execute_fork(skill, "") == "done"
+
+        child = created[0]
+        parent.hook_engine.derive_for_agent.assert_called_once_with(
+            working_directory=parent.work_dir
+        )
+        assert child.kwargs["hook_engine"] is child_hook_engine
+        assert child.kwargs["task_supervisor"] is parent_task_supervisor
+        assert child.close_status == "completed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event, expected",
+        [
+            (
+                PermissionRequest("permission", "WriteFile", "write", {}),
+                PermissionResponse.DENY,
+            ),
+            (AskUserEvent("question", [{"name": "answer"}]), {}),
+            (
+                PlanApprovalRequest("plan", "/tmp/plan.md", "plan"),
+                {"approved": False},
+            ),
+        ],
+    )
+    async def test_fork_interrupts_are_resolved_fail_closed(
+        self, event, expected
+    ) -> None:
+        parent, skill, _, _ = self._parent()
+        submitted: list[tuple[str, object]] = []
+
+        class FakeAgent:
+            permission_mode = PermissionMode.DEFAULT
+
+            def __init__(self, **_kwargs):
+                pass
+
+            async def run(self, _conversation):
+                yield event
+
+            def submit_interrupt_response(self, request_id, response):
+                submitted.append((request_id, response))
+
+            async def close(self, status="completed"):
+                self.close_status = status
+
+        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        with patch(
+            "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
+        ):
+            await executor.execute_fork(skill, "")
+
+        assert submitted == [(event.request_id, expected)]
+
+    @pytest.mark.asyncio
+    async def test_fork_closes_as_cancelled(self) -> None:
+        parent, skill, _, _ = self._parent()
+        created: list[object] = []
+
+        class FakeAgent:
+            def __init__(self, **_kwargs):
+                created.append(self)
+
+            async def run(self, _conversation):
+                raise asyncio.CancelledError
+                yield  # pragma: no cover
+
+            async def close(self, status="completed"):
+                self.close_status = status
+
+        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        with patch(
+            "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
+        ), pytest.raises(asyncio.CancelledError):
+            await executor.execute_fork(skill, "")
+
+        assert created[0].close_status == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_fork_closes_as_failed_on_error(self) -> None:
+        parent, skill, _, _ = self._parent()
+        created: list[object] = []
+
+        class FakeAgent:
+            def __init__(self, **_kwargs):
+                created.append(self)
+
+            async def run(self, _conversation):
+                raise RuntimeError("fork failed")
+                yield  # pragma: no cover
+
+            async def close(self, status="completed"):
+                self.close_status = status
+
+        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        with patch(
+            "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
+        ), pytest.raises(RuntimeError, match="fork failed"):
+            await executor.execute_fork(skill, "")
+
+        assert created[0].close_status == "failed"
+
+    @pytest.mark.asyncio
+    async def test_error_event_marks_fork_failed(self) -> None:
+        parent, skill, _, _ = self._parent()
+        created: list[object] = []
+
+        class FakeAgent:
+            def __init__(self, **_kwargs):
+                created.append(self)
+
+            async def run(self, _conversation):
+                yield ErrorEvent("fork failed")
+
+            async def close(self, status="completed"):
+                self.close_status = status
+
+        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        with patch(
+            "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
+        ):
+            result = await executor.execute_fork(skill, "")
+
+        assert "fork failed" in result
+        assert created[0].close_status == "failed"
 
 # ---------------------------------------------------------------------------
 # Executor：filter_tool_registry

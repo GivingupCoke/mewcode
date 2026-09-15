@@ -6,8 +6,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from jsonschema import ValidationError as JSONSchemaValidationError
+from jsonschema.validators import validator_for
 from mcp import types as mcp_types
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, ConfigDict, create_model, model_validator
 
 from mewcode.mcp.client import MCPClient
 from mewcode.permissions.mcp_policy import (
@@ -37,27 +39,31 @@ def _build_params_model(
     properties = input_schema.get("properties", {})
     required = set(input_schema.get("required", []))
 
+    validator_class = validator_for(input_schema)
+    validator_class.check_schema(input_schema)
+    schema_validator = validator_class(input_schema)
+
+    @model_validator(mode="after")
+    def validate_json_schema(model: BaseModel) -> BaseModel:
+        try:
+            schema_validator.validate(model.model_dump(exclude_unset=True))
+        except JSONSchemaValidationError as exc:
+            raise ValueError(exc.message) from exc
+        return model
+
     field_definitions: dict[str, Any] = {}
-    for name, prop in properties.items():
-        py_type = _json_type_to_python(prop.get("type", "string"))
+    for name in properties:
         if name in required:
-            field_definitions[name] = (py_type, ...)
+            field_definitions[name] = (Any, ...)
         else:
-            field_definitions[name] = (py_type | None, None)
+            field_definitions[name] = (Any, None)
 
-    return create_model(f"{tool_name}Params", **field_definitions)
-
-
-def _json_type_to_python(json_type: str) -> type:
-    mapping: dict[str, type] = {
-        "string": str,
-        "integer": int,
-        "number": float,
-        "boolean": bool,
-        "object": dict,
-        "array": list,
-    }
-    return mapping.get(json_type, str)
+    return create_model(
+        f"{tool_name}Params",
+        __config__=ConfigDict(extra="allow", json_schema_extra=input_schema),
+        __validators__={"validate_json_schema": validate_json_schema},
+        **field_definitions,
+    )
 
 
 def _extract_text(content: list[Any]) -> str:
@@ -160,7 +166,7 @@ class MCPToolWrapper(Tool):
 
         try:
             result = await self._client.call_tool(
-                self._tool_def.name, params.model_dump(exclude_none=True)
+                self._tool_def.name, params.model_dump(exclude_unset=True)
             )
         except Exception as e:
             self._client._alive = False

@@ -6,8 +6,10 @@
 """Slash Command 框架测试——registry、parser、补全、handler。"""
 from __future__ import annotations
 
+import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -294,6 +296,28 @@ class TestHelpHandler:
         await handle_help(ctx)
         assert "未知命令" in ui.messages[0]
 
+
+class TestCompactHandler:
+    @pytest.mark.asyncio
+    async def test_passes_requested_focus_to_runtime(self) -> None:
+        from mewcode.commands.handlers.compact import handle_compact
+        from mewcode.runtime.events import ErrorEvent
+
+        ui = MockUI()
+        conversation = ConversationManager()
+        agent = SimpleNamespace(
+            manual_compact=AsyncMock(return_value=ErrorEvent("expected test result"))
+        )
+        ctx = _make_context(args="  保留权限系统设计  ", ui=ui)
+        ctx.agent = agent
+        ctx.conversation = conversation
+
+        await handle_compact(ctx)
+
+        agent.manual_compact.assert_awaited_once_with(
+            conversation, "保留权限系统设计"
+        )
+
 class TestPlanDoHandlers:
 
     @pytest.mark.asyncio
@@ -431,6 +455,7 @@ class TestSessionHandler:
         sm.list.return_value = []
         ctx = _make_context(args="list", ui=ui)
         ctx.session_manager = sm
+        ctx.agent = MagicMock()
         await handle_session(ctx)
         assert "没有已保存的会话" in ui.messages[0]
 
@@ -441,6 +466,7 @@ class TestSessionHandler:
         ui = MockUI()
         ctx = _make_context(args="foobar", ui=ui)
         ctx.session_manager = MagicMock()
+        ctx.agent = MagicMock()
         await handle_session(ctx)
         assert "用法" in ui.messages[0]
 
@@ -516,7 +542,17 @@ class TestRegisterAllCommands:
         assert registry.find("d").name == "do"
         assert registry.find("s").name == "status"
         assert registry.find("?").name == "help"
-class TestSessionHandler:
+
+
+def test_test_command_classes_have_unique_top_level_names() -> None:
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    class_names = [
+        node.name for node in tree.body if isinstance(node, ast.ClassDef)
+    ]
+    assert len(class_names) == len(set(class_names))
+
+
+class TestSessionResumeHandler:
     @pytest.mark.asyncio
     async def test_resume_old_session_injects_time_gap_warning(self) -> None:
         from mewcode.commands.handlers.session import handle_session

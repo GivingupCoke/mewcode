@@ -649,11 +649,6 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
             "project configuration cannot declare 'providers'; configure providers "
             "and API keys only in ~/.mewcode/config.yaml"
         )
-    if project_layer and "max_iterations" in raw:
-        raise ConfigError(
-            "project configuration cannot declare 'max_iterations'; configure it "
-            "only in ~/.mewcode/config.yaml"
-        )
     if not project_layer and "provider_models" in raw:
         raise ConfigError(
             "'provider_models' is only allowed in project configuration"

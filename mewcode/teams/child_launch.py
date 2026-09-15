@@ -212,10 +212,6 @@ def prepare_team_child_launch(
                 policy,
                 workspace_roots=(worktree,),
                 additional_writable_paths=(writable_team_dir,),
-                # The host agent needs provider access. Tool subprocesses remain
-                # inside this filesystem/process boundary; the current Linux
-                # backend cannot nest another complete bubblewrap sandbox.
-                network_access=True,
             )
             final_argv = tuple(
                 str(part)

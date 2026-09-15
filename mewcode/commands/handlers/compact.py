@@ -22,7 +22,7 @@ async def handle_compact(ctx: CommandContext) -> None:
     from mewcode.runtime.events import CompactNotification, ErrorEvent
 
 
-    result = await ctx.agent.manual_compact(ctx.conversation)
+    result = await ctx.agent.manual_compact(ctx.conversation, ctx.args.strip())
     if isinstance(result, CompactNotification):
         ctx.ui.add_system_message(result.message)
     elif isinstance(result, ErrorEvent):

@@ -28,7 +28,6 @@ def perform_post_creation_setup(
     wt = Path(wt_path)
 
     _copy_local_configs(root, wt)
-    _setup_git_hooks(root, wt)
     _create_symlinks(root, wt, symlink_directories or [])
     _copy_ignored_files(root, wt)
 
@@ -43,32 +42,6 @@ def _copy_local_configs(root: Path, wt: Path) -> None:
                 log.debug("Copied %s to worktree", name)
             except OSError as e:
                 log.warning("Failed to copy %s: %s", name, e)
-
-
-def _setup_git_hooks(root: Path, wt: Path) -> None:
-    hooks_path: str | None = None
-
-    husky_dir = root / ".husky"
-    if husky_dir.is_dir():
-        hooks_path = str(husky_dir)
-    else:
-        git_hooks = root / ".git" / "hooks"
-        if git_hooks.is_dir():
-            hooks_path = str(git_hooks)
-
-    if hooks_path is None:
-        return
-
-    try:
-        subprocess.run(
-            ["git", "config", "core.hooksPath", hooks_path],
-            cwd=str(wt),
-            capture_output=True,
-            timeout=10,
-        )
-        log.debug("Set core.hooksPath to %s in worktree", hooks_path)
-    except (subprocess.SubprocessError, OSError) as e:
-        log.warning("Failed to set hooks path: %s", e)
 
 
 def _create_symlinks(root: Path, wt: Path, directories: list[str]) -> None:

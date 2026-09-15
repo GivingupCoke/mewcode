@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -622,6 +625,63 @@ def test_line_entrypoint_is_reachable_and_prompt_toolkit_is_declared() -> None:
     pyproject = (project_root / "pyproject.toml").read_text(encoding="utf-8")
     assert hasattr(entrypoint, "_run_line_terminal")
     assert "prompt-toolkit" in pyproject
+
+
+def test_agent_notifications_are_owned_by_the_lead_agent() -> None:
+    from mewcode.__main__ import _configure_agent_notifications
+
+    completed = SimpleNamespace(id="task-1", status="completed", result="done")
+    task_manager = MagicMock()
+    task_manager.poll_completed.return_value = [completed]
+    team_manager = MagicMock()
+    team_manager.drain_lead_mailbox.return_value = ["team update"]
+    lead = SimpleNamespace(notification_fn=None)
+
+    _configure_agent_notifications(
+        lead,
+        task_manager,
+        team_manager,
+        consume_lead_mailbox=True,
+    )
+
+    assert lead.notification_fn() == [
+        "<task-notification>\n<task_id>task-1</task_id>\n"
+        "<status>completed</status>\n<result>done</result>\n"
+        "</task-notification>",
+        "team update",
+    ]
+    team_manager.drain_lead_mailbox.assert_called_once_with()
+
+
+def test_independent_teammate_does_not_consume_lead_mailbox() -> None:
+    from mewcode.__main__ import _configure_agent_notifications
+
+    task_manager = MagicMock()
+    task_manager.poll_completed.return_value = []
+    team_manager = MagicMock()
+    child = SimpleNamespace(notification_fn=None)
+
+    _configure_agent_notifications(
+        child,
+        task_manager,
+        team_manager,
+        consume_lead_mailbox=False,
+    )
+
+    assert child.notification_fn() == []
+    team_manager.drain_lead_mailbox.assert_not_called()
+
+
+def test_line_terminal_entrypoint_wires_one_background_task_supervisor() -> None:
+    import mewcode.__main__ as entrypoint
+
+    source = inspect.getsource(entrypoint._run_line_terminal)
+
+    assert "task_manager = TaskManager(task_supervisor)" in source
+    assert "task_supervisor=task_supervisor" in source
+    assert '"task_supervisor": task_supervisor' in source
+    assert "task_manager.task_supervisor.shutdown" not in source
+    assert "agent.task_supervisor.shutdown" not in source
 
 
 def test_terminal_newline_compatibility_registers_kitty_sequence_without_overwriting_existing_sequence() -> None:

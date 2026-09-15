@@ -154,7 +154,7 @@ class TestSafeCommandClassification:
         [
             "ls -la",
             "grep -n TODO README.md",
-            "git --no-optional-locks status --short",
+            "git -c core.fsmonitor=false --no-optional-locks status --short",
             "git branch",
             "git branch --list feature/*",
             "git tag --list v*",

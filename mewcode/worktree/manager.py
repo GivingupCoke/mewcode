@@ -21,6 +21,7 @@ from mewcode.worktree.changes import (
     Changes,
     count_worktree_changes,
     has_worktree_changes,
+    is_commit_ancestor,
 )
 from mewcode.worktree.models import Worktree, WorktreeSession
 from mewcode.worktree.session import load_worktree_session, save_worktree_session
@@ -133,6 +134,12 @@ class WorktreeManager:
             flat_slug = flatten_slug(name)
             wt_path = os.path.join(self.worktree_dir, flat_slug)
             branch_name = f"worktree-{flat_slug}"
+            branch_exists = self._run_git(
+                ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"]
+            ).returncode == 0
+
+            if branch_exists:
+                self._ensure_existing_branch_compatible(branch_name, base_branch)
 
             head_sha = self.read_worktree_head_sha(wt_path)
             if head_sha is not None:
@@ -142,17 +149,19 @@ class WorktreeManager:
                     path=wt_path,
                     branch=branch_name,
                     based_on=base_branch,
-                    head_commit=head_sha,
+                    head_commit="",
                 )
                 self.active[name] = wt
                 return wt
 
             os.makedirs(self.worktree_dir, exist_ok=True)
 
-            result = self._run_git([
-                "worktree", "add",
-                "-B", branch_name, wt_path, base_branch,
-            ])
+            if branch_exists:
+                git_args = ["worktree", "add", wt_path, branch_name]
+            else:
+                git_args = ["worktree", "add", "-b", branch_name, wt_path, base_branch]
+
+            result = self._run_git(git_args)
             if result.returncode != 0:
                 raise WorktreeError(
                     f"git worktree add failed: {result.stderr.strip()}"
@@ -194,6 +203,7 @@ class WorktreeManager:
             worktree_name=name,
             original_branch=original_branch,
             original_head_commit=original_head,
+            worktree_head_commit=wt.head_commit,
         )
         self.current_session = session
         if self.file_cache is not None:
@@ -225,11 +235,11 @@ class WorktreeManager:
                     "Set discard_changes=True to force removal."
                 )
 
-        self.current_session = None
-        save_worktree_session(self._mewcode_dir, None)
-
         if action == "remove":
             await self._remove_worktree(name, wt)
+
+        self.current_session = None
+        save_worktree_session(self._mewcode_dir, None)
 
     # ------------------------------------------------------------------
     # 删除 worktree（内部方法）
@@ -238,7 +248,8 @@ class WorktreeManager:
     async def _remove_worktree(self, name: str, wt: Worktree) -> None:
         result = self._run_git(["worktree", "remove", "--force", wt.path])
         if result.returncode != 0:
-            log.warning("git worktree remove failed: %s", result.stderr.strip())
+            detail = result.stderr.strip() or f"exit code {result.returncode}"
+            raise WorktreeError(f"git worktree remove failed: {detail}")
 
         await asyncio.sleep(0.1)
 
@@ -261,7 +272,11 @@ class WorktreeManager:
         if has_worktree_changes(wt.path, head_commit):
             return CleanupResult(kept=True, path=wt.path, branch=wt.branch)
 
-        await self._remove_worktree(name, wt)
+        try:
+            await self._remove_worktree(name, wt)
+        except WorktreeError as e:
+            log.warning("Preserving worktree after cleanup failure: %s", e)
+            return CleanupResult(kept=True, path=wt.path, branch=wt.branch)
         return CleanupResult(kept=False)
 
     # ------------------------------------------------------------------
@@ -289,12 +304,22 @@ class WorktreeManager:
             save_worktree_session(self._mewcode_dir, None)
             return None
 
+        baseline = session.worktree_head_commit
+        if not baseline and is_commit_ancestor(
+            wt_path,
+            session.original_head_commit,
+            head_sha,
+        ):
+            baseline = session.original_head_commit
+            session.worktree_head_commit = baseline
+            save_worktree_session(self._mewcode_dir, session)
+
         wt = Worktree(
             name=session.worktree_name,
             path=wt_path,
             branch=f"worktree-{flatten_slug(session.worktree_name)}",
             based_on="unknown",
-            head_commit=head_sha,
+            head_commit=baseline,
         )
         self.active[session.worktree_name] = wt
         self.current_session = session
@@ -303,6 +328,29 @@ class WorktreeManager:
     # ------------------------------------------------------------------
     # 辅助方法
     # ------------------------------------------------------------------
+
+    def _resolve_commit(self, ref: str) -> str:
+        result = self._run_git(
+            ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or f"exit code {result.returncode}"
+            raise WorktreeError(f"invalid git base {ref!r}: {detail}")
+        return result.stdout.strip()
+
+    def _ensure_existing_branch_compatible(
+        self, branch_name: str, base_branch: str
+    ) -> None:
+        base_commit = self._resolve_commit(base_branch)
+        branch_commit = self._resolve_commit(branch_name)
+        ancestry = self._run_git(
+            ["merge-base", "--is-ancestor", base_commit, branch_commit]
+        )
+        if ancestry.returncode != 0:
+            raise WorktreeError(
+                f"existing branch {branch_name!r} is not based on "
+                f"requested base {base_branch!r}; refusing to reset it"
+            )
 
 
     def _get_current_branch(self) -> str:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -125,6 +126,16 @@ class TeamManager:
             return mailbox
         return None
 
+    def resolve_recipient(self, team_name: str, name_or_id: str) -> str | None:
+        """Resolve a recipient without consulting identities from other teams."""
+        team = self.get_team(team_name)
+        if team is None:
+            return None
+        if name_or_id in {"lead", team.lead_agent_id}:
+            return team.lead_agent_id
+        member = team.get_member(name_or_id)
+        return member.agent_id if member is not None else None
+
     def register_member(
         self,
         team_name: str,
@@ -177,6 +188,17 @@ class TeamManager:
         if active:
             names = ", ".join(m.name for m in active)
             raise TeamError(f"Cannot delete team: active members: {names}")
+
+        dirty = [
+            m.name
+            for m in team.members
+            if m.worktree_path and not self._worktree_is_clean(m.worktree_path)
+        ]
+        if dirty:
+            raise TeamError(
+                "Cannot delete team: worktrees have uncommitted changes: "
+                + ", ".join(dirty)
+            )
 
         for member in list(team.members):
             AgentNameRegistry.instance().unregister(member.name)
@@ -266,21 +288,49 @@ class TeamManager:
         except Exception as e:
             log.warning("Failed to kill pane %s: %s", pane_id, e)
 
-    def _cleanup_worktree(self, worktree_path: str) -> None:
-        import subprocess
+    @staticmethod
+    def _worktree_is_clean(worktree_path: str) -> bool:
         try:
-            subprocess.run(
-                ["git", "worktree", "remove", worktree_path, "--force"],
-                capture_output=True, timeout=10,
+            result = subprocess.run(
+                [
+                    "git", "-c", "core.fsmonitor=false", "--no-optional-locks",
+                    "status", "--porcelain",
+                ],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
             )
+            return result.returncode == 0 and not result.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _cleanup_worktree(self, worktree_path: str) -> bool:
+        if not self._worktree_is_clean(worktree_path):
+            log.warning(
+                "Preserving worktree with uncommitted changes: %s", worktree_path
+            )
+            return False
+        try:
+            result = subprocess.run(
+                ["git", "worktree", "remove", worktree_path],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if result.returncode != 0:
+                log.warning(
+                    "git worktree remove failed for %s: %s",
+                    worktree_path,
+                    result.stderr.strip(),
+                )
+                return False
+            return True
         except Exception as e:
             log.warning("git worktree remove failed for %s: %s", worktree_path, e)
-            import shutil
-            try:
-                if Path(worktree_path).exists():
-                    shutil.rmtree(worktree_path, ignore_errors=True)
-            except Exception:
-                pass
+            return False
 
     def _remove_dir(self, path: Path) -> None:
         import shutil

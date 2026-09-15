@@ -226,6 +226,92 @@ class TestMCPToolWrapper:
         assert schema["name"] == "mcp__srv__search"
         assert schema["input_schema"] == input_schema
 
+    @pytest.mark.parametrize(
+        ("property_schema", "valid_values", "invalid_value"),
+        [
+            (
+                {"type": ["string", "null"]},
+                ["hello", None],
+                123,
+            ),
+            (
+                {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                [123, None],
+                "123",
+            ),
+            (
+                {"type": "string", "enum": ["open", "closed"]},
+                ["open", "closed"],
+                "other",
+            ),
+            (
+                {"type": "array", "items": {"type": "integer"}},
+                [[1, 2, 3]],
+                [1, "two"],
+            ),
+        ],
+    )
+    def test_params_model_preserves_json_schema_validation(
+        self,
+        property_schema: dict,
+        valid_values: list,
+        invalid_value: object,
+    ) -> None:
+        from mcp import types as mcp_types
+        from pydantic import ValidationError
+
+        from mewcode.mcp.tool_wrapper import MCPToolWrapper
+
+        wrapper = MCPToolWrapper(
+            "srv",
+            mcp_types.Tool(
+                name="run",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"value": property_schema},
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+            ),
+            MagicMock(),
+        )
+
+        for value in valid_values:
+            assert wrapper.params_model.model_validate({"value": value})
+        with pytest.raises(ValidationError):
+            wrapper.params_model.model_validate({"value": invalid_value})
+
+    @pytest.mark.asyncio
+    async def test_explicit_null_is_forwarded_to_mcp_server(self) -> None:
+        from mcp import types as mcp_types
+
+        from mewcode.mcp.tool_wrapper import MCPToolWrapper
+
+        client = MagicMock()
+        client.is_alive = True
+        client.call_tool = AsyncMock(
+            return_value=mcp_types.CallToolResult(content=[])
+        )
+        wrapper = MCPToolWrapper(
+            "srv",
+            mcp_types.Tool(
+                name="run",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": ["string", "null"]},
+                        "optional": {"type": "string"},
+                    },
+                    "required": ["value"],
+                },
+            ),
+            client,
+        )
+
+        await wrapper.execute(wrapper.params_model.model_validate({"value": None}))
+
+        client.call_tool.assert_awaited_once_with("run", {"value": None})
+
 
 def test_stdio_mcp_parameters_use_the_sandbox_backend(tmp_path: Path) -> None:
     from mewcode.mcp.client import MCPClient

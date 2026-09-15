@@ -72,35 +72,20 @@ def langchain_messages_to_conversation(
 
     conversation = ConversationManager()
     system_parts: list[str] = []
-    pending_tool_results: list[ToolResultBlock] = []
-    pending_tool_result_message_id: str | None = None
-
-    def flush_tool_results() -> None:
-        nonlocal pending_tool_result_message_id
-        if pending_tool_results:
-            conversation.add_tool_results_message(
-                list(pending_tool_results),
-                message_id=pending_tool_result_message_id,
-            )
-            pending_tool_results.clear()
-            pending_tool_result_message_id = None
-
     for message in messages:
         if isinstance(message, ToolMessage):
-            if pending_tool_result_message_id is None:
-                stored_id = message.additional_kwargs.get("mewcode_message_id")
-                if isinstance(stored_id, str) and stored_id:
-                    pending_tool_result_message_id = stored_id
-            pending_tool_results.append(
-                ToolResultBlock(
-                    tool_use_id=str(message.tool_call_id),
-                    content=_content_as_text(message.content),
-                    is_error=message.status == "error",
-                )
+            conversation.add_tool_results_message(
+                [
+                    ToolResultBlock(
+                        tool_use_id=str(message.tool_call_id),
+                        content=_content_as_text(message.content),
+                        is_error=message.status == "error",
+                    )
+                ],
+                message_id=_tool_result_message_id(message),
             )
             continue
 
-        flush_tool_results()
         if isinstance(message, SystemMessage):
             system_parts.append(_content_as_text(message.content))
         elif isinstance(message, HumanMessage):
@@ -110,7 +95,6 @@ def langchain_messages_to_conversation(
             )
         elif isinstance(message, AIMessage):
             _append_ai_message(conversation, message)
-    flush_tool_results()
     return conversation, "\n\n".join(system_parts)
 
 
@@ -143,15 +127,33 @@ def _assistant_message(message: Message) -> AIMessage:
 
 
 def _tool_result_messages(message: Message) -> list[ToolMessage]:
-    return [
-        ToolMessage(
-            content=result.content,
-            tool_call_id=result.tool_use_id,
-            status="error" if result.is_error else "success",
-            additional_kwargs={"mewcode_message_id": message.message_id},
+    multiple_results = len(message.tool_results) > 1
+    messages: list[ToolMessage] = []
+    for result in message.tool_results:
+        message_id = (
+            f"{message.message_id}:{result.tool_use_id}"
+            if multiple_results
+            else message.message_id
         )
-        for result in message.tool_results
-    ]
+        messages.append(
+            ToolMessage(
+                content=result.content,
+                tool_call_id=result.tool_use_id,
+                status="error" if result.is_error else "success",
+                id=message_id,
+                additional_kwargs={"mewcode_message_id": message_id},
+            )
+        )
+    return messages
+
+
+def _tool_result_message_id(message: ToolMessage) -> str:
+    stored_id = message.additional_kwargs.get("mewcode_message_id")
+    if isinstance(stored_id, str) and stored_id:
+        return stored_id
+    if isinstance(message.id, str) and message.id:
+        return message.id
+    return f"tool-result:{message.tool_call_id}"
 
 
 @dataclass
@@ -503,25 +505,24 @@ def _apply_update(
             conversation.replace_history(list(replacement.history))
             continue
 
-        pending_results: list[ToolResultBlock] = []
         tool_messages: dict[str, ToolMessage] = {}
         for message in messages:
             if isinstance(message, ToolMessage):
                 tool_messages[str(message.tool_call_id)] = message
-                pending_results.append(
-                    ToolResultBlock(
-                        tool_use_id=message.tool_call_id,
-                        content=_content_as_text(message.content),
-                        is_error=message.status == "error",
-                    )
+                conversation.add_tool_results_message(
+                    [
+                        ToolResultBlock(
+                            tool_use_id=str(message.tool_call_id),
+                            content=_content_as_text(message.content),
+                            is_error=message.status == "error",
+                        )
+                    ],
+                    message_id=_tool_result_message_id(message),
                 )
             elif (
                 isinstance(message, HumanMessage)
                 and message.additional_kwargs.get(RUNTIME_NOTIFICATION_MESSAGE_KEY)
             ):
-                if pending_results:
-                    conversation.add_tool_results_message(pending_results)
-                    pending_results = []
                 conversation.add_user_message(
                     _content_as_text(message.content), message_id=message.id
                 )
@@ -529,12 +530,7 @@ def _apply_update(
                 message,
                 AIMessageChunk,
             ):
-                if pending_results:
-                    conversation.add_tool_results_message(pending_results)
-                    pending_results = []
                 _append_ai_message(conversation, message)
-        if pending_results:
-            conversation.add_tool_results_message(pending_results)
 
         raw_tool_events = update.get("tool_events", [])
         if not isinstance(raw_tool_events, list):

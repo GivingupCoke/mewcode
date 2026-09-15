@@ -92,7 +92,6 @@ class SendMessageTool(Tool):
             )
 
         from mewcode.teams.mailbox import create_message
-        from mewcode.teams.registry import AgentNameRegistry
 
         team = self._team_manager.get_team(self._team_name)
         if team is None:
@@ -111,8 +110,6 @@ class SendMessageTool(Tool):
             metadata=p.metadata,
         )
 
-        registry = AgentNameRegistry.instance()
-
         if p.to == "*":
             member_ids = [
                 m.agent_id for m in team.members
@@ -124,7 +121,7 @@ class SendMessageTool(Tool):
             self._wake_pane_members(team, member_ids)
             return ToolResult(output=f"Message broadcast to {len(member_ids)} teammates.")
 
-        target_id = registry.resolve(p.to)
+        target_id = self._team_manager.resolve_recipient(self._team_name, p.to)
         if target_id is None:
             return ToolResult(
                 output=f"Cannot resolve recipient '{p.to}'. Check the name or agent ID.",

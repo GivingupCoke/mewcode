@@ -32,18 +32,20 @@ class _RecordingBackend:
 
 
 class _FakeSandboxManager:
-    def __init__(self, root: Path, backend: _RecordingBackend) -> None:
+    def __init__(self, root: Path, backend: _RecordingBackend, *, network_access: bool = False) -> None:
         self.root = root.resolve()
         self.backend = backend
         self.session_tmp = (root / "session").resolve()
         self.session_tmp.mkdir(parents=True)
         self.policies: list[SandboxPolicy] = []
+        self.network_access = network_access
 
     def policy_for(self, mode, *, workspace_root=None):
         workspace = Path(workspace_root or self.root).resolve()
         policy = SandboxPolicy(
             workspace_roots=(workspace,),
             session_tmp=self.session_tmp,
+            network_access=self.network_access,
         ).with_mode(
             {
                 PermissionMode.PLAN: SandboxMode.READ_ONLY,
@@ -60,13 +62,14 @@ def _prepare(
     backend: _RecordingBackend,
     parent_mode: PermissionMode = PermissionMode.DEFAULT,
     requested_mode: PermissionMode = PermissionMode.DONT_ASK,
+    network_access: bool = False,
 ):
     worktree = tmp_path / "worktree"
     team_dir = tmp_path / "home" / ".mewcode" / "teams" / "alpha"
     project = tmp_path / "project"
     for path in (worktree, team_dir, project):
         path.mkdir(parents=True)
-    manager = _FakeSandboxManager(tmp_path, backend)
+    manager = _FakeSandboxManager(tmp_path, backend, network_access=network_access)
     launch = prepare_team_child_launch(
         sandbox_manager=manager,
         parent_mode=parent_mode,
@@ -149,9 +152,19 @@ def test_non_bypass_pane_launch_is_wrapped_and_uses_exact_writable_team_dir(
     assert raw["env"]["TMPDIR"] == str(manager.session_tmp)
     assert raw["env"]["OPENAI_API_KEY"] == "sk-test-secret"
     assert "UNRELATED_SECRET" not in raw["env"]
-    assert policy.network_access is True
+    assert policy.network_access is False
     assert launch.spec_path.parent == manager.session_tmp
     assert launch.ready_path.parent == manager.session_tmp
+
+
+def test_pane_launch_inherits_explicit_parent_network_access(tmp_path: Path) -> None:
+    launch, manager, _worktree, _team_dir = _prepare(
+        tmp_path,
+        backend=_RecordingBackend(enforced=True),
+        network_access=True,
+    )
+
+    assert manager.policies[0].network_access is True
 
 
 def test_pane_shell_command_contains_no_prompt_credentials_or_identity_text(

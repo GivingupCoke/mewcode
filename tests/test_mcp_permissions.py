@@ -1274,6 +1274,8 @@ async def test_skill_fork_inherits_parent_permission_checker() -> None:
     parent = MagicMock()
     parent.registry = ToolRegistry()
     parent.permission_checker = parent_checker
+    parent.hook_engine = None
+    parent.task_supervisor = None
     parent.work_dir = "."
     parent.max_iterations = 3
     parent.context_window = 1000
@@ -1288,8 +1290,8 @@ async def test_skill_fork_inherits_parent_permission_checker() -> None:
             if False:
                 yield None
 
-        async def close(self) -> None:
-            pass
+        async def close(self, status: str = "completed") -> None:
+            del status
 
     skill = SkillDef(
         name="forked",

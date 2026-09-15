@@ -90,6 +90,39 @@ class TestBackgroundTaskSupervisor:
         await supervisor.wait(first.id)
 
     @pytest.mark.asyncio
+    async def test_immediate_cancel_cleans_up_before_task_starts(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        started = False
+
+        async def work() -> None:
+            nonlocal started
+            started = True
+
+        record = supervisor.start(
+            work,
+            kind=TaskKind.SYSTEM,
+            name="cancel-before-start",
+            key="immediate-cancel",
+        )
+
+        assert supervisor.cancel(record.id)
+        await supervisor.wait(record.id)
+
+        assert started is False
+        assert record.status is TaskStatus.CANCELLED
+        assert record.finished_at is not None
+        assert supervisor.active_count == 0
+
+        replacement = supervisor.start(
+            work,
+            kind=TaskKind.SYSTEM,
+            name="replacement",
+            key="immediate-cancel",
+        )
+        await supervisor.wait(replacement.id)
+        assert replacement.status is TaskStatus.COMPLETED
+
+    @pytest.mark.asyncio
     async def test_shutdown_cancels_and_waits_for_running_tasks(self) -> None:
         supervisor = BackgroundTaskSupervisor()
         started = asyncio.Event()
@@ -225,6 +258,59 @@ class TestBackgroundTaskIntegration:
         assert manager.get(task_id).status == "cancelled"
         assert supervisor.get(task_id).status is TaskStatus.CANCELLED
         assert supervisor.active_count == 0
+
+    @pytest.mark.asyncio
+    async def test_task_manager_immediate_cancel_finalizes_business_task(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        agent = MagicMock()
+        agent.total_input_tokens = 0
+        agent.total_output_tokens = 0
+        agent.team_name = ""
+        agent._team_manager = None
+        agent.close = AsyncMock()
+        agent.run_to_completion = AsyncMock(return_value="should not run")
+        manager = TaskManager(task_supervisor=supervisor)
+
+        task_id = manager.launch(agent, "cancel immediately", name="worker")
+        assert manager.cancel(task_id)
+        await supervisor.wait(task_id)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        task = manager.get(task_id)
+        assert task is not None
+        assert task.status == "cancelled"
+        assert task.result == "Task was cancelled"
+        assert [item.id for item in manager.poll_completed()] == [task_id]
+        agent.close.assert_awaited_once_with(status="cancelled")
+
+    @pytest.mark.asyncio
+    async def test_team_task_completion_targets_real_lead_agent_id(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        mailbox = MagicMock()
+        team = MagicMock(lead_agent_id="lead-agent-42")
+        team_manager = MagicMock()
+        team_manager.get_team.return_value = team
+        team_manager.get_mailbox.return_value = mailbox
+        agent = MagicMock()
+        agent.agent_id = "worker-agent-7"
+        agent.team_name = "team-one"
+        agent._team_manager = team_manager
+        agent.total_input_tokens = 0
+        agent.total_output_tokens = 0
+        agent.close = AsyncMock()
+        agent.run_to_completion = AsyncMock(return_value="done")
+        manager = TaskManager(task_supervisor=supervisor)
+
+        task_id = manager.launch(agent, "finish work", name="worker")
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if mailbox.write.called:
+                break
+
+        assert mailbox.write.call_args.args[0] == "lead-agent-42"
+        assert supervisor.cancel(task_id)
+        await supervisor.wait(task_id)
 
     @pytest.mark.asyncio
     async def test_agent_memory_extraction_uses_snapshot_and_unique_task(

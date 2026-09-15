@@ -19,9 +19,12 @@ from mewcode.shell_analysis import (
     analyze_shell_command,
     shell_environment,
 )
+from mewcode.sandbox import SandboxMode, SandboxPolicy
+from mewcode.tools.base import ToolExecutionContext
 from mewcode.tools.bash import Bash
 from mewcode.tools.glob import Glob
 from mewcode.tools.grep import Grep
+from mewcode.tools.grep import Params as GrepParams
 from mewcode.tools.read_file import ReadFile
 
 
@@ -42,6 +45,31 @@ def make_checker(
 
 
 class TestDedicatedToolPaths:
+    @pytest.mark.asyncio
+    async def test_grep_skips_sensitive_files_and_external_symlinks(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "visible.txt").write_text("needle visible", encoding="utf-8")
+        (project / ".env").write_text("needle secret", encoding="utf-8")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("needle outside", encoding="utf-8")
+        (project / "linked.txt").symlink_to(outside)
+        policy = SandboxPolicy(
+            workspace_roots=(project,),
+            session_tmp=tmp_path / "session",
+            mode=SandboxMode.READ_ONLY,
+        )
+        context = ToolExecutionContext.from_environment(
+            {}, working_directory=str(project), sandbox_policy=policy
+        )
+
+        result = await Grep().execute_authorized(GrepParams(pattern="needle"), context)
+
+        assert "visible.txt" in result.output
+        assert "secret" not in result.output
+        assert "outside" not in result.output
     @pytest.mark.parametrize(
         ("tool", "arguments"),
         [
@@ -858,6 +886,14 @@ class TestPermissionModeUpperBounds:
 
 
 class TestHardenedGitReadOnlyPolicy:
+    def test_status_without_fsmonitor_override_is_not_auto_allowed(
+        self, tmp_path: Path
+    ) -> None:
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": "git --no-optional-locks status --short"}
+        )
+        assert decision.effect == "ask"
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -878,7 +914,7 @@ class TestHardenedGitReadOnlyPolicy:
     @pytest.mark.parametrize(
         "command",
         [
-            "git --no-optional-locks status --short",
+            "git -c core.fsmonitor=false --no-optional-locks status --short",
             "git diff --no-ext-diff --no-textconv --stat",
             "git log --no-ext-diff --no-textconv -1",
         ],

@@ -24,15 +24,28 @@ from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
 from mewcode.sandbox import SandboxManager, SandboxUnavailableError
 
 
-def main() -> None:
-    # 先确保 .mewcode/ 目录存在，否则下面写 debug.log 会因目录不存在而崩溃
-    Path(".mewcode").mkdir(parents=True, exist_ok=True)
+def _configure_project_logging(project_dir: Path) -> None:
+    log_dir = project_dir / ".mewcode"
+    if log_dir.is_symlink():
+        raise OSError(f"refusing symlinked log directory: {log_dir}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "debug.log"
+    if log_path.is_symlink():
+        raise OSError(f"refusing symlinked log file: {log_path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(log_path, flags, 0o600)
+    stream = os.fdopen(fd, "a", encoding="utf-8")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(message)s",
-        filename=".mewcode/debug.log",
-        filemode="w",
+        stream=stream,
+        force=True,
     )
+
+
+def main() -> None:
 
     parser = argparse.ArgumentParser(prog="mewcode", description="MewCode AI coding assistant")
     parser.add_argument(
@@ -81,6 +94,12 @@ def main() -> None:
         config = load_config(project_root=project_root, trust_store=trust_store)
     except (ConfigError, UntrustedProjectError) as e:
         print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        _configure_project_logging(Path.cwd())
+    except OSError as e:
+        print(f"Error: cannot safely open project log: {e}", file=sys.stderr)
         sys.exit(1)
 
     mode_str = (
@@ -277,6 +296,30 @@ def _install_execution_boundary_sync(
     return tracker
 
 
+def _configure_agent_notifications(
+    agent,
+    task_manager,
+    team_manager,
+    *,
+    consume_lead_mailbox: bool,
+):
+    """Bind task notifications and, for the lead only, team mailbox delivery."""
+
+    def drain_notifications() -> list[str]:
+        notes = [
+            f"<task-notification>\n<task_id>{task.id}</task_id>\n"
+            f"<status>{task.status}</status>\n<result>{task.result}</result>\n"
+            "</task-notification>"
+            for task in task_manager.poll_completed()
+        ]
+        if consume_lead_mailbox:
+            notes.extend(team_manager.drain_lead_mailbox())
+        return notes
+
+    agent.notification_fn = drain_notifications
+    return drain_notifications
+
+
 async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manager, file_worker) -> None:
     """Build the normal Agent execution chain behind the append-only frontend."""
     from mewcode.line_terminal import LineTerminalRunner
@@ -311,6 +354,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         PermissionChecker,
         RuleEngine,
     )
+    from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
     from mewcode.skills import SkillExecutor, SkillLoader
     from mewcode.teams.manager import TeamManager
     from mewcode.tools import create_default_registry
@@ -323,6 +367,10 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
     from mewcode.worktree import WorktreeManager
+
+    task_supervisor = BackgroundTaskSupervisor()
+    if hook_engine is not None:
+        hook_engine.set_task_supervisor(task_supervisor)
 
     client = create_client(provider)
     await resolve_context_window(provider)
@@ -382,6 +430,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         permission_checker=checker, context_window=provider.get_context_window(),
         instructions_content=load_instructions(work_dir), hook_engine=hook_engine,
         memory_manager=memory_manager, session_id=session.session_id,
+        task_supervisor=task_supervisor,
         max_iterations=config.max_iterations,
     )
     await cleanup_expired_sessions(session_manager, agent)
@@ -425,7 +474,8 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         agent.set_work_dir(restored.worktree_path)
     registry.register(EnterWorktreeTool(worktree_manager=wt_manager, on_work_dir_changed=agent.set_work_dir))
     registry.register(ExitWorktreeTool(worktree_manager=wt_manager, on_work_dir_changed=agent.set_work_dir))
-    task_manager, trace_manager = TaskManager(), TraceManager()
+    task_manager = TaskManager(task_supervisor)
+    trace_manager = TraceManager()
     loader = AgentLoader(work_dir, enable_verification=config.enable_verification_agent)
     loader.load_all()
     team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
@@ -437,6 +487,12 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
                                      enable_coordinator_mode=config.enable_coordinator_mode))
     registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
     agent._team_manager = team_manager
+    _configure_agent_notifications(
+        agent,
+        task_manager,
+        team_manager,
+        consume_lead_mailbox=True,
+    )
     from mewcode.tools.synthetic_output import SyntheticOutputTool
     registry.register(SyntheticOutputTool())
     agent_catalog = loader.list_agents()
@@ -501,21 +557,30 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             config={
                 "skill_loader": skill_loader,
                 "skill_executor": skill_executor,
+                "task_supervisor": task_supervisor,
             },
             project_path=work_dir,
             model=provider.model,
             permission_mode=permission_mode.value,
         ).run()
     finally:
+        pending_tasks = await task_manager.shutdown()
+        pending_tasks.extend(
+            task.id for task in await task_supervisor.shutdown()
+        )
+        if pending_tasks:
+            logging.getLogger(__name__).warning(
+                "Preserving team state because %d background task(s) did not stop",
+                len(pending_tasks),
+            )
         await agent.close()
         for team_name in list(team_manager._teams):
             try:
-                team = team_manager._teams[team_name]
-                for member in team.members:
-                    team.set_member_active(member.name, False)
                 team_manager.delete_team(team_name)
-            except Exception:
-                pass
+            except Exception as e:
+                logging.getLogger(__name__).warning(
+                    "Preserving team '%s' during shutdown: %s", team_name, e
+                )
         session.close()
         if boundary_sync is not None:
             await boundary_sync.close()
@@ -733,21 +798,12 @@ async def _run_prompt(
         temporary.write_text("ready\n", encoding="utf-8")
         os.replace(temporary, ready)
 
-    def drain_notifications() -> list[str]:
-        notes: list[str] = []
-        for t in task_manager.poll_completed():
-            notes.append(
-                f"<task-notification>\n<task_id>{t.id}</task_id>\n"
-                f"<status>{t.status}</status>\n<result>{t.result}</result>\n"
-                f"</task-notification>"
-            )
-        notes.extend(team_manager.drain_lead_mailbox())
-        return notes
-
-    def drain_mailbox_only() -> list[str]:
-        return team_manager.drain_lead_mailbox()
-
-    agent.notification_fn = drain_mailbox_only
+    drain_notifications = _configure_agent_notifications(
+        agent,
+        task_manager,
+        team_manager,
+        consume_lead_mailbox=child_context is None,
+    )
 
     conv = ConversationManager()
     try:

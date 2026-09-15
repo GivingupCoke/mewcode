@@ -6,7 +6,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 
@@ -14,6 +19,7 @@ from mewcode.agents.task_manager import TaskManager
 from mewcode.context import CompactBoundary, CompactEvent
 from mewcode.context.manager import AGGREGATE_CHAR_LIMIT
 from mewcode.conversation import ConversationManager, Message
+from mewcode.hooks import HookEngine
 from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 from mewcode.permissions import (
     DangerousCommandDetector,
@@ -838,6 +844,48 @@ async def test_skill_activation_updates_prompt_during_current_graph_run() -> Non
 
 
 @pytest.mark.asyncio
+async def test_pending_hook_prompt_reaches_next_model_call_exactly_once() -> None:
+    sentinel = "TURN_END_HOOK_PROMPT_SENTINEL"
+
+    class _CapturePromptModel(_Model):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system_prompts: list[str] = []
+
+        async def ainvoke(self, messages, **kwargs):
+            del kwargs
+            self.invocations += 1
+            self.system_prompts.append(
+                "\n".join(
+                    str(message.content)
+                    for message in messages
+                    if isinstance(message, SystemMessage)
+                )
+            )
+            return AIMessage(content="done")
+
+    hooks = HookEngine(authorization_required=False)
+    hooks._prompt_messages.append(sentinel)
+    model = _CapturePromptModel()
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        hook_engine=hooks,
+        checkpointer=InMemorySaver(),
+        session_id="pending-hook-prompt",
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("use the pending hook guidance")
+
+    events = [event async for event in runtime.run(conversation)]
+
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    assert sum(prompt.count(sentinel) for prompt in model.system_prompts) == 1
+    assert hooks.get_prompt_messages() == []
+
+
+@pytest.mark.asyncio
 async def test_usage_before_approval_interrupt_is_counted() -> None:
     class _UsageModel(_Model):
         async def ainvoke(self, messages, **kwargs):
@@ -918,6 +966,123 @@ async def test_sqlite_checkpoint_restores_session_without_jsonl(tmp_path) -> Non
         "persisted answer",
     ]
     assert not list((tmp_path / ".mewcode" / "sessions").glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_restore_conversation_keeps_parallel_tool_results_independent() -> None:
+    runtime = LangChainRuntimeAgent(
+        model=_Model(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="parallel-tool-restore",
+    )
+    checkpoint_messages = [
+        HumanMessage(content="run both tools"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "parallel-1", "name": "Write", "args": {"value": 1}},
+                {"id": "parallel-2", "name": "Write", "args": {"value": 2}},
+            ],
+        ),
+        ToolMessage(content="wrote:1", tool_call_id="parallel-1"),
+        ToolMessage(content="wrote:2", tool_call_id="parallel-2"),
+        AIMessage(content="both tools finished"),
+        HumanMessage(content="request after the tools"),
+    ]
+
+    async def get_state() -> dict[str, list[object]]:
+        return {"messages": checkpoint_messages}
+
+    runtime.get_state = get_state  # type: ignore[method-assign]
+
+    restored = await runtime.restore_conversation()
+
+    tool_result_messages = [message for message in restored.history if message.tool_results]
+    assert len(tool_result_messages) == 2
+    assert [message.tool_results[0].tool_use_id for message in tool_result_messages] == [
+        "parallel-1",
+        "parallel-2",
+    ]
+    assert all(len(message.tool_results) == 1 for message in tool_result_messages)
+    assert restored.history[5].content == "request after the tools"
+
+
+@pytest.mark.asyncio
+async def test_parallel_tool_history_matches_after_restore_and_rewind() -> None:
+    class _ReadTool(_Tool):
+        category = "read"
+
+    class _ParallelModel(_Model):
+        async def ainvoke(self, messages, **kwargs):
+            del kwargs
+            self.invocations += 1
+            if self.invocations == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "parallel-a", "name": "Write", "args": {"value": 1}},
+                        {"id": "parallel-b", "name": "Write", "args": {"value": 2}},
+                    ],
+                )
+            if self.invocations == 2:
+                tool_ids = [
+                    str(message.tool_call_id)
+                    for message in messages
+                    if isinstance(message, ToolMessage)
+                ]
+                assert tool_ids[-2:] == ["parallel-a", "parallel-b"]
+                return AIMessage(content="both tools finished")
+            return AIMessage(content="follow-up finished")
+
+    calls: list[int] = []
+    registry = ToolRegistry()
+    registry.register(_ReadTool(calls))
+    runtime = LangChainRuntimeAgent(
+        model=_ParallelModel(),
+        registry=registry,
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="parallel-tool-history",
+    )
+    live = ConversationManager()
+    live.add_user_message("run both tools")
+    _ = [event async for event in runtime.run(live)]
+    first_turn_length = len(live.history)
+    live.add_user_message("request after the tools")
+    _ = [event async for event in runtime.run(live)]
+
+    restored = await runtime.restore_conversation()
+
+    assert calls == [1, 2]
+    assert [
+        (message.role, message.content, [r.tool_use_id for r in message.tool_results])
+        for message in restored.history
+    ] == [
+        (message.role, message.content, [r.tool_use_id for r in message.tool_results])
+        for message in live.history
+    ]
+    assert [message.message_id for message in restored.history] == [
+        message.message_id for message in live.history
+    ]
+    tool_result_messages = [
+        message for message in restored.history if message.tool_results
+    ]
+    assert len(tool_result_messages) == 2
+    assert all(len(message.tool_results) == 1 for message in tool_result_messages)
+
+    await runtime.rewind_conversation(restored, first_turn_length)
+    rewound = await runtime.restore_conversation()
+
+    assert [
+        (message.role, message.content, [r.tool_use_id for r in message.tool_results])
+        for message in rewound.history
+    ] == [
+        (message.role, message.content, [r.tool_use_id for r in message.tool_results])
+        for message in live.history[:first_turn_length]
+    ]
+    await runtime.close()
 
 
 @pytest.mark.asyncio
@@ -1040,6 +1205,94 @@ async def test_sqlite_restart_recovers_pending_approval_before_new_message(
     assert "new request answered" in [
         message.content for message in restored.history if message.role == "assistant"
     ]
+
+
+async def _save_pending_approval(checkpointer: InMemorySaver, session_id: str) -> None:
+    registry = ToolRegistry()
+    registry.register(_Tool([]))
+    runtime = LangChainRuntimeAgent(
+        model=_Model(),
+        registry=registry,
+        protocol="anthropic",
+        permission_checker=_Checker(),  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+        session_id=session_id,
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("original request")
+    stream = runtime.run(conversation)
+    async for event in stream:
+        if isinstance(event, PermissionRequest):
+            break
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_approval_resume_restores_deferred_user_input() -> None:
+    class _ResumeFailureModel(_Model):
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            raise RuntimeError("resume model failed")
+
+    checkpointer = InMemorySaver()
+    session_id = "failed-resume-keeps-input"
+    await _save_pending_approval(checkpointer, session_id)
+    registry = ToolRegistry()
+    registry.register(_Tool([]))
+    runtime = LangChainRuntimeAgent(
+        model=_ResumeFailureModel(),
+        registry=registry,
+        protocol="anthropic",
+        permission_checker=_Checker(),  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+        session_id=session_id,
+    )
+    restored = await runtime.restore_conversation()
+    restored.add_user_message("new request after restart")
+
+    events = []
+    async for event in runtime.run(restored):
+        events.append(event)
+        if isinstance(event, PermissionRequest):
+            runtime.submit_interrupt_response(event.request_id, PermissionResponse.DENY)
+
+    assert any(isinstance(event, ErrorEvent) for event in events)
+    assert [
+        message.content
+        for message in restored.history
+        if message.role == "user" and not message.tool_results
+    ] == ["original request", "new request after restart"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_approval_resume_restores_deferred_user_input() -> None:
+    checkpointer = InMemorySaver()
+    session_id = "cancelled-resume-keeps-input"
+    await _save_pending_approval(checkpointer, session_id)
+    registry = ToolRegistry()
+    registry.register(_Tool([]))
+    runtime = LangChainRuntimeAgent(
+        model=_Model(),
+        registry=registry,
+        protocol="anthropic",
+        permission_checker=_Checker(),  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+        session_id=session_id,
+    )
+    restored = await runtime.restore_conversation()
+    restored.add_user_message("new request before cancellation")
+
+    stream = runtime.run(restored)
+    async for event in stream:
+        if isinstance(event, PermissionRequest):
+            break
+    await stream.aclose()
+
+    assert [
+        message.content
+        for message in restored.history
+        if message.role == "user" and not message.tool_results
+    ] == ["original request", "new request before cancellation"]
 
 
 def test_inconsistent_checkpoint_is_rejected_without_logging_interrupt_payload(

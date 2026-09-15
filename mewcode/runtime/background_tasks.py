@@ -134,15 +134,38 @@ class BackgroundTaskSupervisor:
                     record.id,
                 )
             finally:
-                record.finished_at = datetime.now(timezone.utc)
-                self._active.pop(record.id, None)
-                if record.key is not None:
-                    self._active_keys.pop(record.key, None)
+                self._finalize(record)
 
         async_task = asyncio.create_task(_run(), name=f"mewcode:{record.name}")
         record._async_task = async_task
         self._active[record.id] = async_task
+        async_task.add_done_callback(
+            lambda task: self._on_task_done(record, task)
+        )
         return record
+
+    def _on_task_done(
+        self, record: ManagedTask, task: asyncio.Task[None]
+    ) -> None:
+        """Finalize bookkeeping even when cancellation precedes coroutine start."""
+        if task.cancelled() and record.status is TaskStatus.RUNNING:
+            record.status = TaskStatus.CANCELLED
+        self._finalize(record)
+
+    def _finalize(self, record: ManagedTask) -> None:
+        """Idempotently mark a record finished and release active indexes."""
+        if record.finished_at is None:
+            record.finished_at = datetime.now(timezone.utc)
+
+        active_task = self._active.get(record.id)
+        if active_task is record._async_task:
+            self._active.pop(record.id, None)
+
+        if (
+            record.key is not None
+            and self._active_keys.get(record.key) == record.id
+        ):
+            self._active_keys.pop(record.key, None)
 
     def _prune_finished_for_new_record(self) -> None:
         remove_count = len(self._records) - self._max_history + 1

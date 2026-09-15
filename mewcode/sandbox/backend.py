@@ -121,9 +121,14 @@ class BubblewrapBackend(SandboxBackend):
                     "--ro-bind",
                     "/",
                     "/",
+                    "--dev-bind",
+                    "/dev/null",
+                    "/dev/null",
                     "--unshare-net",
                     "--",
-                    "/bin/true",
+                    "/bin/sh",
+                    "-c",
+                    "test -c /dev/null && : >/dev/null",
                 ),
                 capture_output=True,
                 timeout=5,
@@ -168,6 +173,7 @@ class BubblewrapBackend(SandboxBackend):
 
         # 先把主机根目录只读挂载，再只对精确授权根提升为可写。
         command.extend(("--ro-bind", "/", "/"))
+        command.extend(("--dev-bind", "/dev/null", "/dev/null"))
         for root in policy.writable_roots:
             if root.exists():
                 value = str(root)

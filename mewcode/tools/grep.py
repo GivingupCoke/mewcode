@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
+from mewcode.permissions.sandbox import PathAccessPolicy
+from mewcode.sandbox.policy import SandboxMode
 from mewcode.tools.base import SKIP_DIRS, Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -67,6 +69,8 @@ class Grep(Tool):
                 continue
             if any(part in SKIP_DIRS for part in file_path.parts):
                 continue
+            if context is not None and not self._may_read(file_path, context):
+                continue
             try:
                 text = file_path.read_text(encoding="utf-8", errors="ignore")
             except (OSError, UnicodeDecodeError):
@@ -79,3 +83,25 @@ class Grep(Tool):
         if not results:
             return ToolResult(output="No matches found.")
         return ToolResult(output="\n".join(results))
+
+    @staticmethod
+    def _may_read(file_path: Path, context: ToolExecutionContext) -> bool:
+        policy = context.sandbox_policy
+        if policy is None or policy.mode is SandboxMode.FULL_ACCESS:
+            return True
+        try:
+            resolved = file_path.resolve(strict=True)
+        except OSError:
+            return False
+        if not any(
+            resolved == root or resolved.is_relative_to(root)
+            for root in policy.workspace_roots
+        ):
+            return False
+        if any(
+            resolved == denied or resolved.is_relative_to(denied)
+            for denied in policy.deny_read
+        ):
+            return False
+        project_root = policy.workspace_roots[0]
+        return not PathAccessPolicy(str(project_root)).is_sensitive(str(resolved))

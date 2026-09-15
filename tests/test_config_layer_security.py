@@ -160,7 +160,25 @@ def test_main_agent_max_iterations_must_be_a_positive_integer(value: object) -> 
         )
 
 
-def test_project_cannot_override_user_max_iterations(
+def test_project_can_lower_user_max_iterations_and_override_worktree_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [_user_provider("primary", "user-model")],
+        {
+            "max_iterations": 3,
+            "worktree": {"stale_cutoff_hours": 2},
+        },
+    )
+
+    assert config.max_iterations == 3
+    assert config.worktree.stale_cutoff_hours == 2
+    assert config.worktree.stale_cleanup_interval == 3600
+
+
+def test_project_cannot_raise_user_max_iterations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with pytest.raises(ConfigError, match="max_iterations"):
@@ -170,6 +188,28 @@ def test_project_cannot_override_user_max_iterations(
             [_user_provider("primary", "user-model")],
             {"max_iterations": 500},
         )
+
+
+def test_project_local_max_iterations_overrides_shared_within_user_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [_user_provider("primary", "user-model")],
+        {
+            "max_iterations": 3,
+            "worktree": {"stale_cutoff_hours": 2},
+        },
+        local_config={
+            "max_iterations": 5,
+            "worktree": {"stale_cleanup_interval": 120},
+        },
+    )
+
+    assert config.max_iterations == 5
+    assert config.worktree.stale_cutoff_hours == 2
+    assert config.worktree.stale_cleanup_interval == 120
 
 
 @pytest.mark.parametrize(

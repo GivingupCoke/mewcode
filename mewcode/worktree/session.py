@@ -35,6 +35,7 @@ def save_worktree_session(
         "worktree_name": session.worktree_name,
         "original_branch": session.original_branch,
         "original_head_commit": session.original_head_commit,
+        "worktree_head_commit": session.worktree_head_commit,
         "session_id": session.session_id,
         "hook_based": session.hook_based,
     }
@@ -55,10 +56,10 @@ def load_worktree_session(mewcode_dir: Path) -> WorktreeSession | None:
             worktree_name=data["worktree_name"],
             original_branch=data["original_branch"],
             original_head_commit=data["original_head_commit"],
+            worktree_head_commit=data.get("worktree_head_commit") or "",
             session_id=data.get("session_id", ""),
             hook_based=data.get("hook_based", False),
         )
     except (json.JSONDecodeError, KeyError) as e:
         log.warning("Failed to load worktree session: %s", e)
         return None
-

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -183,6 +184,9 @@ def test_bubblewrap_policy_keeps_host_read_only_and_network_unshared(
 
     assert command[:2] == ("/usr/bin/bwrap", "--die-with-parent")
     assert "--unshare-net" in command
+    assert ("--dev-bind", "/dev/null", "/dev/null") == tuple(
+        command[command.index("--dev-bind") : command.index("--dev-bind") + 3]
+    )
     assert ("--ro-bind", "/", "/") == tuple(command[command.index("--ro-bind") : command.index("--ro-bind") + 3])
     workspace_index = command.index(str(workspace))
     assert command[workspace_index - 1] == "--bind"
@@ -214,6 +218,31 @@ def test_bubblewrap_full_access_returns_the_original_command(
     )
 
     assert command == ("/bin/sh", "-lc", "echo changed > .mewcode/mcp.yaml")
+
+
+@pytest.mark.skipif(
+    platform.system() != "Linux" or shutil.which("bwrap") is None,
+    reason="Bubblewrap is unavailable",
+)
+def test_real_bubblewrap_supports_git_status_and_diff(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    policy = SandboxPolicy(
+        workspace_roots=(repo,),
+        session_tmp=tmp_path / "session",
+        mode=SandboxMode.READ_ONLY,
+    )
+    backend = BubblewrapBackend(shutil.which("bwrap"))
+
+    for argv in (("git", "status", "--short"), ("git", "diff", "--stat")):
+        result = subprocess.run(
+            backend.build_command(argv, policy=policy, cwd=repo),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
 
 
 def test_bubblewrap_folds_protected_directories_before_plan_bind(

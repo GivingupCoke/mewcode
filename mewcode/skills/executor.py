@@ -4,10 +4,21 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any
 
 from mewcode.conversation import ConversationManager, Message
+from mewcode.permissions import PermissionMode
+from mewcode.runtime.events import (
+    AskUserEvent,
+    ErrorEvent,
+    LoopComplete,
+    PermissionRequest,
+    PermissionResponse,
+    PlanApprovalRequest,
+    StreamText,
+)
 from mewcode.skills.parser import SkillDef, substitute_arguments
 from mewcode.tools import ToolRegistry
 
@@ -97,8 +108,15 @@ class SkillExecutor:
             return f"Skill execution failed: {e}"
 
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
-        from mewcode.runtime.events import ErrorEvent, LoopComplete, StreamText
 
+        parent_hook_engine = getattr(self.agent, "hook_engine", None)
+        child_hook_engine = (
+            parent_hook_engine.derive_for_agent(
+                working_directory=self.agent.work_dir
+            )
+            if parent_hook_engine is not None
+            else None
+        )
         fork_agent = LangChainRuntimeAgent(
             model=self.agent.model,
             client=self.client,
@@ -112,19 +130,53 @@ class SkillExecutor:
                 else None
             ),
             context_window=self.agent.context_window,
+            hook_engine=child_hook_engine,
+            task_supervisor=getattr(self.agent, "task_supervisor", None),
         )
 
         result_parts: list[str] = []
-        async for event in fork_agent.run(fork_conv):
-            if isinstance(event, StreamText):
-                result_parts.append(event.text)
-            elif isinstance(event, ErrorEvent):
-                result_parts.append(f"\n[Error: {event.message}]")
-            elif isinstance(event, LoopComplete):
-                break
-
-        await fork_agent.close()
+        status = "completed"
+        try:
+            async for event in fork_agent.run(fork_conv):
+                if isinstance(event, StreamText):
+                    result_parts.append(event.text)
+                elif isinstance(event, ErrorEvent):
+                    status = "failed"
+                    result_parts.append(f"\n[Error: {event.message}]")
+                elif isinstance(
+                    event, (PermissionRequest, AskUserEvent, PlanApprovalRequest)
+                ):
+                    self._resolve_fork_interrupt(fork_agent, event)
+                elif isinstance(event, LoopComplete):
+                    break
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Exception:
+            status = "failed"
+            raise
+        finally:
+            await fork_agent.close(status=status)
         return "".join(result_parts)
+
+    @staticmethod
+    def _resolve_fork_interrupt(agent: RuntimeAgent, event: Any) -> None:
+        """Resolve fork interrupts when no interactive frontend owns the child."""
+
+        if isinstance(event, PermissionRequest):
+            response = (
+                PermissionResponse.ALLOW
+                if getattr(agent, "permission_mode", None)
+                is PermissionMode.DONT_ASK
+                else PermissionResponse.DENY
+            )
+        elif isinstance(event, AskUserEvent):
+            response = {}
+        elif isinstance(event, PlanApprovalRequest):
+            response = {"approved": False}
+        else:
+            return
+        agent.submit_interrupt_response(event.request_id, response)
 
 
     def _build_fork_context(self, mode: str) -> list[Message]:

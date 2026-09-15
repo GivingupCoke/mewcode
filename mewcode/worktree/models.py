@@ -26,6 +26,6 @@ class WorktreeSession:
     worktree_name: str
     original_branch: str
     original_head_commit: str
+    worktree_head_commit: str = ""
     session_id: str = ""
     hook_based: bool = False
-

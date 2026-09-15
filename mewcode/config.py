@@ -185,10 +185,15 @@ class AppConfig:
     enable_fork: bool = False
     enable_verification_agent: bool = False
     worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
+    worktree_fields_explicit: frozenset[str] = field(
+        default_factory=frozenset, repr=False
+    )
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
     provider_models: list[dict[str, str]] = field(default_factory=list, repr=False)
     max_iterations: int = 50
+    max_iterations_explicit: bool = field(default=False, repr=False)
+    max_iterations_ceiling: int | None = field(default=None, repr=False)
 
 
 def _load_single_file(
@@ -302,9 +307,16 @@ def _load_single_file(
         enable_fork=validated["enable_fork"],
         enable_verification_agent=validated["enable_verification_agent"],
         worktree=worktree_cfg,
+        worktree_fields_explicit=frozenset(
+            raw["worktree"] if isinstance(raw.get("worktree"), dict) else ()
+        ),
         teammate_mode=validated["teammate_mode"],
         enable_coordinator_mode=validated["enable_coordinator_mode"],
         max_iterations=validated["max_iterations"],
+        max_iterations_explicit="max_iterations" in raw,
+        max_iterations_ceiling=(
+            None if project_layer else validated["max_iterations"]
+        ),
     )
 
 
@@ -419,6 +431,37 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
         )
         base.sandbox_explicit = True
         base.sandbox_fields_explicit = base.sandbox_fields_explicit | fields
+
+    if override.max_iterations_explicit:
+        ceiling = base.max_iterations_ceiling or base.max_iterations
+        if override.max_iterations > ceiling:
+            raise ConfigError(
+                "project configuration cannot raise max_iterations above the user limit"
+            )
+        base.max_iterations = override.max_iterations
+        base.max_iterations_explicit = True
+        base.max_iterations_ceiling = ceiling
+
+    if override.worktree_fields_explicit:
+        fields = override.worktree_fields_explicit
+        base.worktree = WorktreeConfig(
+            symlink_directories=(
+                override.worktree.symlink_directories
+                if "symlink_directories" in fields
+                else base.worktree.symlink_directories
+            ),
+            stale_cleanup_interval=(
+                override.worktree.stale_cleanup_interval
+                if "stale_cleanup_interval" in fields
+                else base.worktree.stale_cleanup_interval
+            ),
+            stale_cutoff_hours=(
+                override.worktree.stale_cutoff_hours
+                if "stale_cutoff_hours" in fields
+                else base.worktree.stale_cutoff_hours
+            ),
+        )
+        base.worktree_fields_explicit |= fields
 
     if override.mcp_servers:
         by_name = {s.name: i for i, s in enumerate(base.mcp_servers)}

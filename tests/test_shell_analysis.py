@@ -28,8 +28,8 @@ class TestBashAstAnalysis:
     @pytest.mark.parametrize(
         "command",
         [
-            "git --no-optional-locks status | grep clean",
-            "git --no-optional-locks status && git diff --no-ext-diff --no-textconv --stat",
+            "git -c core.fsmonitor=false --no-optional-locks status | grep clean",
+            "git -c core.fsmonitor=false --no-optional-locks status && git diff --no-ext-diff --no-textconv --stat",
             "echo 'a | b'",
         ],
     )
@@ -76,8 +76,8 @@ class TestPowerShellAstAnalysis:
     @pytest.mark.parametrize(
         "command",
         [
-            "git --no-optional-locks status | Select-String clean",
-            "git --no-optional-locks status; git diff --no-ext-diff --no-textconv --stat",
+            "git -c core.fsmonitor=false --no-optional-locks status | Select-String clean",
+            "git -c core.fsmonitor=false --no-optional-locks status; git diff --no-ext-diff --no-textconv --stat",
             "Write-Output 'a | b'",
         ],
     )
@@ -168,7 +168,12 @@ class TestDialectIntegration:
 
         safe = checker.check(
             Bash(ShellDialect.BASH),
-            {"command": "git --no-optional-locks status | grep clean"},
+            {
+                "command": (
+                    "git -c core.fsmonitor=false --no-optional-locks "
+                    "status | grep clean"
+                )
+            },
         )
         unsafe = checker.check(
             Bash(ShellDialect.BASH),

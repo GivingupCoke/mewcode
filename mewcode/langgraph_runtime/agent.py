@@ -152,6 +152,7 @@ class LangChainRuntimeAgent:
         self._graph: Any | None = None
         self._graph_signature: tuple[Any, ...] | None = None
         self._conversation_cursors: dict[int, int] = {}
+        self._deferred_histories: dict[int, list[Any]] = {}
         self._pending_responses: dict[str, asyncio.Future[Any]] = {}
         self._active_permission_checker: Any | None = None
         self._active_permission_mode: PermissionMode | None = None
@@ -240,9 +241,11 @@ class LangChainRuntimeAgent:
             os.chmod(self.checkpoint_path, 0o600)
         return self._checkpointer
 
-    def _system_prompt(self) -> str:
+    def _system_prompt(self, *, consume_hook_prompts: bool = True) -> str:
         hook_prompts = (
-            self.hook_engine.get_prompt_messages() if self.hook_engine else None
+            self.hook_engine.get_prompt_messages()
+            if self.hook_engine and consume_hook_prompts
+            else None
         )
         parts = [
             build_system_prompt(
@@ -292,7 +295,7 @@ class LangChainRuntimeAgent:
                 (tool.name, self.registry.is_enabled(tool.name))
                 for tool in self.registry.list_tools()
             ),
-            self._system_prompt(),
+            self._system_prompt(consume_hook_prompts=False),
             self.execution_scope_id,
             self.max_iterations,
             id(permission_checker),
@@ -351,6 +354,7 @@ class LangChainRuntimeAgent:
             log.exception("LangChain runtime failed")
             yield ErrorEvent(str(exc))
         finally:
+            self._restore_deferred_history(conversation)
             await self._finish_history_request(conversation)
             self._active_permission_checker = None
             self._active_permission_mode = None
@@ -405,8 +409,11 @@ class LangChainRuntimeAgent:
             for call_id in pending
             if call_id not in existing_results
         ]
-        if missing_results:
-            conversation.add_tool_results_message(missing_results)
+        for result in missing_results:
+            conversation.add_tool_results_message(
+                [result],
+                message_id=f"tool-result:{result.tool_use_id}",
+            )
         self._checkpoint_id = None
         self._conversation_cursors[id(conversation)] = len(conversation.history)
 
@@ -430,6 +437,7 @@ class LangChainRuntimeAgent:
             # resumes. Hold them until that interrupted graph run has finished.
             deferred_history = list(pending.history)
             if deferred_history:
+                self._deferred_histories[id(conversation)] = deferred_history
                 conversation.replace_history(list(conversation.history[:cursor]))
             resume_values: dict[str, Any] = {}
             for interrupt_id, payload in pending_interrupts:
@@ -636,6 +644,7 @@ class LangChainRuntimeAgent:
                 output_recoveries = 0
 
             if deferred_history:
+                self._deferred_histories.pop(id(conversation), None)
                 conversation.history.extend(deferred_history)
                 graph_input = {
                     "messages": conversation_to_langchain_messages(
@@ -657,6 +666,13 @@ class LangChainRuntimeAgent:
                 yield event
             yield LoopComplete(turn)
             break
+
+    def _restore_deferred_history(
+        self, conversation: ConversationManager
+    ) -> None:
+        deferred_history = self._deferred_histories.pop(id(conversation), [])
+        if deferred_history:
+            conversation.history.extend(deferred_history)
 
     @staticmethod
     def _normalize_response(response: Any) -> Any:
@@ -838,6 +854,7 @@ class LangChainRuntimeAgent:
         self._loop_count = 0
         self._checkpoint_id = None
         self._conversation_cursors.clear()
+        self._deferred_histories.clear()
         self._current_conversation = None
         self._conversation = None
         self._fork_conversation = None
@@ -880,9 +897,9 @@ class LangChainRuntimeAgent:
 
     async def restore_conversation(self) -> ConversationManager:
         state = await self.get_state()
-        conversation = ConversationManager()
-        for message in state.get("messages", []):
-            self._append_langchain_message(conversation, message)
+        conversation, _ = langchain_messages_to_conversation(
+            state.get("messages", [])
+        )
         self._conversation_cursors[id(conversation)] = len(conversation.history)
         return conversation
 
@@ -909,41 +926,9 @@ class LangChainRuntimeAgent:
         )
         self._checkpoint_id = None
 
-    @staticmethod
-    def _append_langchain_message(
-        conversation: ConversationManager, message: BaseMessage
-    ) -> None:
-        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-
-        from mewcode.conversation import ToolResultBlock
-        from mewcode.langgraph_runtime.streaming import _append_ai_message
-
-        if isinstance(message, HumanMessage):
-            content = message.content
-            conversation.add_user_message(
-                content if isinstance(content, str) else str(content)
-            )
-        elif isinstance(message, AIMessage):
-            _append_ai_message(conversation, message)
-        elif isinstance(message, ToolMessage):
-            conversation.add_tool_results_message(
-                [
-                    ToolResultBlock(
-                        tool_use_id=str(message.tool_call_id),
-                        content=(
-                            message.content
-                            if isinstance(message.content, str)
-                            else str(message.content)
-                        ),
-                        is_error=message.status == "error",
-                    )
-                ]
-            )
-
     async def manual_compact(
         self, conversation: ConversationManager, focus: str = ""
     ) -> CompactNotification | ErrorEvent:
-        del focus
         if self.client is None:
             return ErrorEvent("压缩失败：当前运行时没有摘要模型客户端")
         result = await auto_compact(
@@ -959,6 +944,7 @@ class LangChainRuntimeAgent:
                 list[Mapping[str, Any]],
                 self.registry.get_all_schemas(self.protocol),
             ),
+            focus=focus,
         )
         if not isinstance(result, CompactEvent):
             return ErrorEvent(result or "压缩失败：对话历史为空")
