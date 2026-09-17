@@ -377,6 +377,80 @@ def test_stdio_mcp_sandbox_boundary_is_atomic(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="while the client is connected"):
         client.set_sandbox_boundary(backend, policy)
 
+
+@pytest.mark.asyncio
+async def test_mcp_client_collects_all_tool_pages() -> None:
+    from mcp import types as mcp_types
+
+    from mewcode.mcp.client import MCPClient
+
+    client = MCPClient(MCPServerConfig(name="demo", url="https://example.test/mcp"))
+    session = AsyncMock()
+    session.list_tools.side_effect = [
+        mcp_types.ListToolsResult(
+            tools=[mcp_types.Tool(name="first", inputSchema={"type": "object"})],
+            nextCursor="page-2",
+        ),
+        mcp_types.ListToolsResult(
+            tools=[mcp_types.Tool(name="second", inputSchema={"type": "object"})]
+        ),
+    ]
+    client._session = session
+
+    tools = await client.list_tools()
+
+    assert [tool.name for tool in tools] == ["first", "second"]
+    assert [item.kwargs for item in session.list_tools.await_args_list] == [
+        {"cursor": None},
+        {"cursor": "page-2"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_rejects_repeated_tool_cursor() -> None:
+    from mcp import types as mcp_types
+
+    from mewcode.mcp.client import MCPClient
+
+    client = MCPClient(MCPServerConfig(name="demo", url="https://example.test/mcp"))
+    session = AsyncMock()
+    session.list_tools.side_effect = [
+        mcp_types.ListToolsResult(tools=[], nextCursor="repeat"),
+        mcp_types.ListToolsResult(tools=[], nextCursor="repeat"),
+    ]
+    client._session = session
+
+    with pytest.raises(RuntimeError, match="repeated cursor"):
+        await client.list_tools()
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_tool_discovery_has_total_timeout() -> None:
+    from mcp import types as mcp_types
+
+    from mewcode.mcp.client import MCPClient
+
+    client = MCPClient(
+        MCPServerConfig(name="demo", url="https://example.test/mcp"),
+        tool_discovery_timeout=0.01,
+    )
+    session = AsyncMock()
+    page = 0
+
+    async def return_first_page_then_wait(**_kwargs: Any) -> Any:
+        nonlocal page
+        page += 1
+        if page == 1:
+            return mcp_types.ListToolsResult(tools=[], nextCursor="page-2")
+        await asyncio.sleep(30)
+
+    session.list_tools.side_effect = return_first_page_then_wait
+    client._session = session
+
+    with pytest.raises(TimeoutError):
+        await client.list_tools()
+    assert session.list_tools.await_count == 2
+
 # ===========================================================================
 # _extract_text
 # ===========================================================================

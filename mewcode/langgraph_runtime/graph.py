@@ -8,6 +8,7 @@ from langchain.agents import create_agent
 
 from mewcode.langgraph_runtime.state import MewCodeState
 from mewcode.langgraph_runtime.tools import (
+    CancellationReporter,
     ExecutionScopeInitializer,
     MewCodeApprovalMiddleware,
     MewCodeCompactionMiddleware,
@@ -40,6 +41,7 @@ def build_mewcode_graph(
     tool_result_session_dir: Path | None = None,
     compaction_handler: ModelCompactionHandler | None = None,
     max_model_calls: int = 50,
+    cancellation_reporter: CancellationReporter | None = None,
 ) -> Any:
     """Build MewCode on LangChain's standard LangGraph-backed agent loop."""
 
@@ -73,6 +75,7 @@ def build_mewcode_graph(
         system_prompt_provider=system_prompt_provider,
         execution_contexts=execution_contexts,
         tool_result_session_dir=tool_result_session_dir,
+        cancellation_reporter=cancellation_reporter,
     )
     notifications = MewCodeNotificationMiddleware(notification_provider)
     lifecycle = MewCodeLifecycleMiddleware(hook_engine)

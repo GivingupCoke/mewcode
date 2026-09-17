@@ -15,6 +15,12 @@ from typing import Any
 
 from mewcode.permissions.protected import is_exact_project_hook_config_path
 from mewcode.sandbox.backend import SandboxBackend
+from mewcode.sandbox.executor import (
+    close_process_tree_handle,
+    spawn_process,
+    terminate_process_tree,
+    terminate_process_tree_nowait,
+)
 from mewcode.sandbox.policy import SandboxMode, SandboxPolicy
 from mewcode.tools.base import ToolExecutionContext, ToolResult
 
@@ -154,14 +160,17 @@ class FileWorkerClient:
         *,
         request_timeout: float = 30.0,
         startup_timeout: float = 5.0,
+        close_timeout: float = 5.0,
         max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
     ) -> None:
         self.backend = backend
         self.request_timeout = request_timeout
         self.startup_timeout = startup_timeout
+        self.close_timeout = close_timeout
         self.max_message_bytes = max_message_bytes
         self.start_count = 0
         self._process: asyncio.subprocess.Process | None = None
+        self._process_tree_handle: int | None = None
         self._boundary: _Boundary | None = None
         self._history: _HistoryConfig | None = None
         self._reader_task: asyncio.Task[None] | None = None
@@ -207,7 +216,7 @@ class FileWorkerClient:
         *,
         session_id: str | None = None,
         storage_root: str | Path | None = None,
-    ) -> "FileWorkerClient":
+    ) -> FileWorkerClient:
         """Create an independent worker for a physical worktree.
 
         A worker's boundary is process-wide.  Rebinding this client would
@@ -220,6 +229,7 @@ class FileWorkerClient:
             self.backend,
             request_timeout=self.request_timeout,
             startup_timeout=self.startup_timeout,
+            close_timeout=self.close_timeout,
             max_message_bytes=self.max_message_bytes,
         )
         if self._history is not None:
@@ -339,7 +349,7 @@ class FileWorkerClient:
                 if attempt + 1 >= attempts:
                     raise
                 await self._stop_after_requests()
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 if tool_name not in READ_TOOLS:
                     raise FileWorkerOutcomeUnknownError(
                         "file worker timed out during a write; the operation may have completed"
@@ -362,40 +372,50 @@ class FileWorkerClient:
                 context, request_params["scope_id"]
             )
         boundary = _Boundary.from_context(context, self._history)
-        await self._acquire_boundary(boundary)
+        request_id: int | None = None
+        acquired = False
         try:
-            request_id = self._next_id
-            self._next_id += 1
-            message = {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": method,
-                "params": request_params,
-            }
-            payload = self._encode(message)
-            loop = asyncio.get_running_loop()
-            future: asyncio.Future[Any] = loop.create_future()
-            self._pending[request_id] = future
-            try:
+            await asyncio.wait_for(
+                self._acquire_boundary(boundary), timeout=self.startup_timeout
+            )
+            acquired = True
+            async with asyncio.timeout(self.request_timeout):
+                request_id = self._next_id
+                self._next_id += 1
+                message = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": method,
+                    "params": request_params,
+                }
+                payload = self._encode(message)
+                loop = asyncio.get_running_loop()
+                future: asyncio.Future[Any] = loop.create_future()
+                self._pending[request_id] = future
                 await self._send(payload)
-                return await asyncio.wait_for(future, timeout=self.request_timeout)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+                return await future
+        except (TimeoutError, asyncio.CancelledError):
+            if request_id is not None:
                 self._pending.pop(request_id, None)
                 with contextlib.suppress(Exception):
-                    await self._send(
-                        self._encode(
-                            {
-                                "jsonrpc": "2.0",
-                                "method": "$/cancelRequest",
-                                "params": {"id": request_id},
-                            }
-                        )
+                    await asyncio.wait_for(
+                        self._send(
+                            self._encode(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "$/cancelRequest",
+                                    "params": {"id": request_id},
+                                }
+                            )
+                        ),
+                        timeout=1.0,
                     )
-                raise
-            finally:
-                self._pending.pop(request_id, None)
+            raise
         finally:
-            await self._release_boundary()
+            if request_id is not None:
+                self._pending.pop(request_id, None)
+            if acquired:
+                await self._release_boundary()
 
     @staticmethod
     def _history_params(
@@ -455,10 +475,15 @@ class FileWorkerClient:
     async def rebind(self, context: ToolExecutionContext) -> None:
         """Eagerly invalidate the current process after an execution-boundary change."""
         del context
-        await self._stop_after_requests()
+        async with asyncio.timeout(self.close_timeout):
+            await self._stop_after_requests()
 
     async def close(self) -> None:
-        await self._stop_after_requests()
+        try:
+            async with asyncio.timeout(self.close_timeout):
+                await self._stop_after_requests()
+        except TimeoutError:
+            self.terminate_nowait()
         self._known_scopes.clear()
         self._scope_specs.clear()
 
@@ -467,7 +492,12 @@ class FileWorkerClient:
         process = self._process
         if process is not None and process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
-                process.terminate()
+                terminate_process_tree_nowait(
+                    process,
+                    process_tree_handle=self._process_tree_handle,
+                )
+        close_process_tree_handle(self._process_tree_handle)
+        self._process_tree_handle = None
 
     async def _acquire_boundary(self, boundary: _Boundary) -> None:
         should_start = False
@@ -543,8 +573,8 @@ class FileWorkerClient:
         command = self.backend.build_command(
             argv, policy=launch_policy, cwd=boundary.cwd
         )
-        self._process = await asyncio.create_subprocess_exec(
-            *command,
+        self._process, self._process_tree_handle = await spawn_process(
+            command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -666,20 +696,23 @@ class FileWorkerClient:
 
     async def _stop_locked(self) -> None:
         process = self._process
+        process_tree_handle = self._process_tree_handle
         reader = self._reader_task
         stderr = self._stderr_task
         self._process = None
+        self._process_tree_handle = None
         self._reader_task = None
         self._stderr_task = None
         self._boundary = None
         self._known_scopes.clear()
-        if process is not None and process.returncode is None:
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=1.0)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+        try:
+            if process is not None and process.returncode is None:
+                await terminate_process_tree(
+                    process,
+                    process_tree_handle=process_tree_handle,
+                )
+        finally:
+            close_process_tree_handle(process_tree_handle)
         current = asyncio.current_task()
         for task in (reader, stderr):
             if task is not None and task is not current:

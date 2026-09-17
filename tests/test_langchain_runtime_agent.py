@@ -379,7 +379,10 @@ async def test_cancelled_tool_execution_completes_message_chain_before_next_run(
     ]
     assert len(cancelled_results) == 1
     assert cancelled_results[0].status == "error"
-    assert "interrupted" in str(cancelled_results[0].content).lower()
+    assert "stopped waiting" in str(cancelled_results[0].content).lower()
+    assert "cancellation confirmation: unknown" in str(
+        cancelled_results[0].content
+    ).lower()
 
     conversation.add_user_message("continue")
     events = [event async for event in runtime.run(conversation)]
@@ -389,6 +392,120 @@ async def test_cancelled_tool_execution_completes_message_chain_before_next_run(
     assert "recovered" in "".join(
         event.text for event in events if isinstance(event, StreamText)
     )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_tool_cancellation_reaches_llm_and_ui_notifications() -> None:
+    from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
+
+    started = asyncio.Event()
+
+    class _ConfirmedTool(_Tool):
+        last_cancellation = None
+
+        async def execute(self, params: _Params) -> ToolResult:
+            del params
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.last_cancellation = CancellationResult(
+                    CancellationStatus.CONFIRMED,
+                    task_id="remote-123",
+                    remote=True,
+                )
+                raise
+
+    class _ConfirmedCancellationModel(_Model):
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "remote-call", "name": "Write", "args": {"value": 1}}
+                ],
+            )
+
+    registry = ToolRegistry()
+    registry.register(_ConfirmedTool([]))
+    runtime = LangChainRuntimeAgent(
+        model=_ConfirmedCancellationModel(),
+        registry=registry,
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="confirmed-cancellation",
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("start")
+    async def consume() -> list[object]:
+        return [event async for event in runtime.run(conversation)]
+
+    running = asyncio.create_task(consume())
+
+    await asyncio.wait_for(started.wait(), timeout=1)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    state = await runtime.get_state()
+    result = next(
+        message
+        for message in state["messages"]
+        if isinstance(message, ToolMessage)
+    )
+    assert "cancellation confirmation: confirmed cancelled" in str(
+        result.content
+    ).lower()
+    assert "remote-123" in str(result.content)
+    assert runtime.take_cancellation_notifications() == [
+        (
+            "Write",
+            CancellationResult(
+                CancellationStatus.CONFIRMED,
+                task_id="remote-123",
+                remote=True,
+            ),
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancel_reconciliation_cannot_hold_the_foreground_turn() -> None:
+    started = asyncio.Event()
+    runtime = LangChainRuntimeAgent(
+        model=_Model(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="bounded-cancel-reconciliation",
+    )
+    runtime._cancel_reconciliation_timeout = 0.01
+    conversation = ConversationManager()
+    conversation.add_user_message("start")
+
+    async def blocked_graph(_conversation):
+        started.set()
+        await asyncio.Event().wait()
+        if False:
+            yield None
+
+    async def blocked_reconciliation(_conversation) -> None:
+        await asyncio.Event().wait()
+
+    runtime._run_graph = blocked_graph  # type: ignore[method-assign]
+    runtime._complete_cancelled_tool_calls = (  # type: ignore[method-assign]
+        blocked_reconciliation
+    )
+
+    async def consume() -> list[object]:
+        return [event async for event in runtime.run(conversation)]
+
+    running = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, timeout=0.2)
 
 
 @pytest.mark.asyncio

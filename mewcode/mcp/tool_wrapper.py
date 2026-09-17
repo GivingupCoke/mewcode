@@ -4,6 +4,7 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from jsonschema import ValidationError as JSONSchemaValidationError
@@ -12,6 +13,7 @@ from mcp import types as mcp_types
 from pydantic import BaseModel, ConfigDict, create_model, model_validator
 
 from mewcode.mcp.client import MCPClient
+from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
 from mewcode.permissions.mcp_policy import (
     MCPToolAssessment,
     MCPToolHints,
@@ -20,7 +22,7 @@ from mewcode.permissions.mcp_policy import (
     mcp_server_fingerprint,
     mcp_tool_definition_fingerprint,
 )
-from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 
 def _compat_field(
@@ -145,6 +147,10 @@ class MCPToolWrapper(Tool):
     def mcp_tool_name(self) -> str:
         return self._tool_def.name
 
+    @property
+    def last_cancellation(self) -> CancellationResult | None:
+        return self._client.last_cancellation
+
 
     def get_schema(self) -> dict[str, Any]:
         return {
@@ -155,6 +161,13 @@ class MCPToolWrapper(Tool):
 
 
     async def execute(self, params: BaseModel) -> ToolResult:
+        return await self.execute_authorized(params)
+
+    async def execute_authorized(
+        self,
+        params: BaseModel,
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
         if not self._client.is_alive:
             try:
                 await self._client.connect()
@@ -165,11 +178,45 @@ class MCPToolWrapper(Tool):
                 )
 
         try:
-            result = await self._client.call_tool(
-                self._tool_def.name, params.model_dump(exclude_unset=True)
-            )
+            progress_callback = None
+            if context is not None and context.activity_callback is not None:
+                activity_callback = context.activity_callback
+
+                async def progress_callback(
+                    progress: float,
+                    total: float | None,
+                    message: str | None,
+                ) -> None:
+                    detail = message or (
+                        f"progress {progress:g}/{total:g}"
+                        if total is not None
+                        else f"progress {progress:g}"
+                    )
+                    reported = activity_callback(detail)
+                    if hasattr(reported, "__await__"):
+                        await reported
+
+            arguments = params.model_dump(exclude_unset=True)
+            if progress_callback is None:
+                result = await self._client.call_tool(
+                    self._tool_def.name, arguments
+                )
+            else:
+                result = await self._client.call_tool(
+                    self._tool_def.name,
+                    arguments,
+                    progress_callback=progress_callback,
+                )
+        except asyncio.CancelledError:
+            if self._client.last_cancellation is None:
+                self._client.last_cancellation = CancellationResult(
+                    CancellationStatus.UNKNOWN,
+                    message="The MCP cancellation result was not confirmed",
+                    remote=True,
+                )
+            raise
         except Exception as e:
-            self._client._alive = False
+            self._client.mark_unavailable()
             return ToolResult(
                 output=f"MCP tool call failed: {e}",
                 is_error=True,
@@ -178,3 +225,49 @@ class MCPToolWrapper(Tool):
         text = _extract_text(result.content)
         is_error = _compat_field(result, "is_error", "isError", False)
         return ToolResult(output=text, is_error=bool(is_error))
+
+
+class _RemoteTaskParams(BaseModel):
+    task_id: str
+
+
+class MCPRemoteTaskStatusTool(Tool):
+    category = "read"
+    is_concurrency_safe = False
+
+    def __init__(self, server_name: str, client: MCPClient) -> None:
+        self.name = canonical_mcp_tool_name(server_name, "task_status")
+        self.description = (
+            f"Query a persistent remote task on MCP server '{server_name}'."
+        )
+        self.params_model = _RemoteTaskParams
+        self._client = client
+
+    async def execute(self, params: _RemoteTaskParams) -> ToolResult:
+        result = await self._client.query_remote_task(params.task_id)
+        message = f"Task {result.taskId}: {result.status}"
+        if result.statusMessage:
+            message += f"\n{result.statusMessage}"
+        return ToolResult(message)
+
+
+class MCPRemoteTaskCancelTool(Tool):
+    category = "command"
+    is_concurrency_safe = False
+
+    def __init__(self, server_name: str, client: MCPClient) -> None:
+        self.name = canonical_mcp_tool_name(server_name, "task_cancel")
+        self.description = (
+            f"Request cancellation of a persistent remote task on MCP server "
+            f"'{server_name}'."
+        )
+        self.params_model = _RemoteTaskParams
+        self._client = client
+
+    async def execute(self, params: _RemoteTaskParams) -> ToolResult:
+        outcome = await self._client.cancel_remote_task(params.task_id)
+        return ToolResult(
+            outcome.llm_text(self.name),
+            is_error=outcome.status
+            not in {CancellationStatus.CONFIRMED, CancellationStatus.COMPLETED},
+        )

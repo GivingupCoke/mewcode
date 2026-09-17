@@ -38,6 +38,12 @@ class ToolUseEvent:
 
 
 @dataclass(frozen=True)
+class ToolActivityEvent:
+    tool_id: str
+    message: str = ""
+
+
+@dataclass(frozen=True)
 class ToolResultEvent:
     tool_id: str
     tool_name: str
@@ -117,6 +123,7 @@ RuntimeEvent: TypeAlias = (
     | ThinkingText
     | RetryEvent
     | ToolUseEvent
+    | ToolActivityEvent
     | ToolResultEvent
     | TurnComplete
     | LoopComplete
@@ -143,6 +150,7 @@ __all__ = [
     "RuntimeEvent",
     "StreamText",
     "ThinkingText",
+    "ToolActivityEvent",
     "ToolResultEvent",
     "ToolUseEvent",
     "TurnComplete",

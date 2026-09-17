@@ -4,6 +4,11 @@ from __future__ import annotations
 import os
 import threading
 
+from mewcode.locking import (
+    DEFAULT_LOCK_TIMEOUT,
+    acquire_file_lock,
+    release_file_lock,
+)
 from mewcode.path_security import is_link_like
 
 
@@ -23,7 +28,8 @@ class HistoryLock:
             return None
 
     def __enter__(self):
-        self.thread_lock.acquire()
+        if not self.thread_lock.acquire(timeout=DEFAULT_LOCK_TIMEOUT):
+            raise TimeoutError("timed out acquiring history thread lock")
         try:
             if self.depth == 0:
                 path = self.owner.session_dir / ".history.lock"
@@ -32,15 +38,11 @@ class HistoryLock:
                 fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 self.handle = os.fdopen(fd, "r+b")
                 if os.name == "nt":
-                    import msvcrt
                     if os.fstat(fd).st_size == 0:
                         self.handle.write(b"\0")
                         self.handle.flush()
                     self.handle.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                acquire_file_lock(fd, timeout=DEFAULT_LOCK_TIMEOUT)
                 if self._stamp() != self.stamp:
                     if self._stamp() is None and any(scope.snapshots for scope in self.owner._scopes.values()):
                         self.owner._gc_safe = False
@@ -63,10 +65,7 @@ class HistoryLock:
             if self.depth == 0:
                 self.stamp = self._stamp() if exc_type is None else object()
                 try:
-                    if os.name == "nt":
-                        import msvcrt
-                        self.handle.seek(0)
-                        msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    release_file_lock(self.handle.fileno())
                 finally:
                     self.handle.close()
                     self.handle = None

@@ -4,13 +4,18 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from mewcode.config import MCPServerConfig
 from mewcode.mcp.client import MCPClient
-from mewcode.mcp.tool_wrapper import MCPToolWrapper
+from mewcode.mcp.tool_wrapper import (
+    MCPRemoteTaskCancelTool,
+    MCPRemoteTaskStatusTool,
+    MCPToolWrapper,
+)
 from mewcode.permissions.mcp_policy import (
     MCPServerIdentity,
     MCPToolIdentity,
@@ -18,8 +23,8 @@ from mewcode.permissions.mcp_policy import (
     mcp_server_fingerprint,
     mcp_tool_definition_fingerprint,
 )
-from mewcode.tools import ToolRegistry
 from mewcode.sandbox import SandboxBackend, SandboxPolicy
+from mewcode.tools import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +203,15 @@ class MCPManager:
                     registry.register(wrapper)
                     registered += 1
                     logger.info("Registered MCP tool: %s", wrapper.name)
+                if client.supports_task_tools is True:
+                    for task_tool in (
+                        MCPRemoteTaskStatusTool(name, client),
+                        MCPRemoteTaskCancelTool(name, client),
+                    ):
+                        registry.register(task_tool)
+                        logger.info(
+                            "Registered MCP task control: %s", task_tool.name
+                        )
                 self._status[name] = MCPServerStatus(
                     policy=self._policy.policy_for(name),
                     sandbox=self._sandbox_summary(config),
@@ -241,10 +255,14 @@ class MCPManager:
 
 
     async def shutdown(self) -> None:
-        for name, client in self._clients.items():
+        async def close_one(name: str, client: MCPClient) -> None:
             try:
                 await client.close()
                 logger.info("MCP server '%s' closed", name)
             except Exception:
                 logger.debug("Error closing MCP server '%s'", name, exc_info=True)
+
+        await asyncio.gather(
+            *(close_one(name, client) for name, client in self._clients.items())
+        )
         self._clients.clear()

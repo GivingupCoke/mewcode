@@ -11,6 +11,8 @@ import random
 import re
 import shlex
 import time as _time
+from collections import deque
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -85,12 +87,14 @@ from mewcode.runtime.events import (
     RetryEvent,
     StreamText,
     ThinkingText,
+    ToolActivityEvent,
     ToolResultEvent,
     ToolUseEvent,
     TurnComplete,
     UsageEvent,
 )
-from mewcode.sandbox import SandboxManager
+from mewcode.runtime.process_tasks import ProcessTaskManager
+from mewcode.sandbox import SandboxExecutor, SandboxManager
 from mewcode.skills.executor import SkillExecutor
 from mewcode.skills.loader import SkillLoader
 from mewcode.teammate_tree import TeammateTree
@@ -119,6 +123,14 @@ log = logging.getLogger(__name__)
 _AT_REF_RE = re.compile(r"@([\w./_\-]+(?:\.[\w]+)*)")
 
 _SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".mewcode", "build", ".gradle"}
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    minutes, remaining = divmod(total, 60)
+    if minutes:
+        return f"{minutes:02d}:{remaining:02d}"
+    return f"{remaining} 秒"
 
 
 def scan_files_for_at(prefix: str, work_dir: str, limit: int = 10) -> list[str]:
@@ -388,17 +400,37 @@ class ToolCallBlock(Static, can_focus=True):
         self._elapsed = 0.0
         self._collapsed = True
         self._loading = True
+        self._started_at = _time.monotonic()
+        self._last_activity_at = self._started_at
+        self._activity_timer = None
         self._render_loading()
 
+    def on_mount(self) -> None:
+        self._activity_timer = self.set_interval(1.0, self._render_loading)
+
     def _render_loading(self) -> None:
-        self.update(f"  ● {self._title} …")
+        now = _time.monotonic()
+        elapsed = _format_elapsed(now - self._started_at)
+        idle = _format_elapsed(now - self._last_activity_at)
+        self.update(
+            f"  ● {self._title}\n"
+            f"    运行 {elapsed} · 最近活动 {idle}前 · Esc 取消"
+        )
         self.add_class("tool-block-loading")
+
+    def mark_activity(self, message: str = "") -> None:
+        del message
+        self._last_activity_at = _time.monotonic()
+        if self._loading:
+            self._render_loading()
 
     def set_result(self, output: str, is_error: bool, elapsed: float) -> None:
         self._full_output = output
         self._is_error = is_error
         self._elapsed = elapsed
         self._loading = False
+        if self._activity_timer is not None:
+            self._activity_timer.pause()
         self._collapsed = True
         self.remove_class("tool-block-loading")
         if is_error:
@@ -626,14 +658,17 @@ class MewCodeApp(App):
         self.file_cache = FileCache()
         self.client: LLMClient | None = None
         self.conversation = ConversationManager()
+        process_executor = (
+            self._sandbox_manager.executor
+            if self._sandbox_manager is not None
+            else SandboxExecutor()
+        )
+        self.process_task_manager = ProcessTaskManager(process_executor)
         self.registry: ToolRegistry = create_default_registry(
             file_cache=self.file_cache,
             shell_dialect=self._shell_dialect,
-            process_executor=(
-                self._sandbox_manager.executor
-                if self._sandbox_manager is not None
-                else None
-            ),
+            process_executor=process_executor,
+            process_task_manager=self.process_task_manager,
             file_worker=self._file_worker,
         )
         self.agent: LangChainRuntimeAgent | None = None
@@ -645,12 +680,16 @@ class MewCodeApp(App):
         self._selected_provider: ProviderConfig | None = None
         self._streaming = False
         self._thinking_start: float = 0.0
+        self._last_activity_at: float = 0.0
         self._thinking_verb: str = ""
         self._spinner_idx: int = 0
         self._spinner_timer = None
         self._spinner_label: Static | None = None
         self._mcp_server_info: str = ""
         self._agent_task: asyncio.Task[None] | None = None
+        self._cancelling_agent_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_chat_messages: deque[tuple[str, bool]] = deque()
+        self._active_tool_name = ""
         self._subagent_start_time: float | None = None
         self.session_manager: SessionManager | None = None
         self.session: Session | None = None
@@ -1072,12 +1111,9 @@ class MewCodeApp(App):
         self._show_system_message(text)
 
     def send_user_message(self, text: str) -> None:
-        if self._streaming or self.agent is None:
+        if self.agent is None:
             return
-        self._agent_task = self._start_background_task(
-            lambda: self._send_message(text),
-            name="agent-response",
-        )
+        self._queue_agent_message(text)
 
     def set_plan_mode(self, enabled: bool) -> None:
         if self.agent is None:
@@ -1173,12 +1209,9 @@ class MewCodeApp(App):
         name, args, is_command = parse_command(text)
 
         if not is_command:
-            if self._streaming or self.agent is None:
+            if self.agent is None:
                 return
-            self._agent_task = self._start_background_task(
-                lambda: self._send_message(text),
-                name="agent-response",
-            )
+            self._queue_agent_message(text)
             return
 
         if name == "":
@@ -1214,16 +1247,49 @@ class MewCodeApp(App):
 
     async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         text = event.text.strip()
-        if self._streaming and not text.startswith("/"):
-            if self._agent_task and not self._agent_task.done():
-                self._agent_task.cancel()
-                try:
-                    await self._agent_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            self._finish_streaming()
-            self._show_system_message("(response interrupted)")
         await self._dispatch_command(text)
+
+    def _queue_agent_message(
+        self, text: str, *, is_notification: bool = False
+    ) -> None:
+        active = self._agent_task
+        if (
+            active is not None and not active.done()
+        ) or self._cancelling_agent_tasks:
+            self._pending_chat_messages.append((text, is_notification))
+            return
+        self._start_agent_message(text, is_notification=is_notification)
+
+    def _start_agent_message(
+        self, text: str, *, is_notification: bool = False
+    ) -> None:
+        self._agent_task = self._start_background_task(
+            lambda: self._send_message(text, is_notification=is_notification),
+            name=(
+                "agent-notification-response"
+                if is_notification
+                else "agent-response"
+            ),
+        )
+
+    def _drain_pending_chat_messages(self) -> None:
+        if self.agent is None or self._cancelling_agent_tasks:
+            return
+        active = self._agent_task
+        if active is not None and not active.done():
+            return
+        if not self._pending_chat_messages:
+            return
+        text, is_notification = self._pending_chat_messages.popleft()
+        self._start_agent_message(text, is_notification=is_notification)
+
+    def _cancel_cleanup_finished(self, task: asyncio.Task[Any]) -> None:
+        self._cancelling_agent_tasks.discard(task)
+        try:
+            task.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+        self.call_later(self._drain_pending_chat_messages)
 
     def on_chat_input_tab_complete(self, event: ChatInput.TabComplete) -> None:
         matches = complete(self.command_registry, event.text)
@@ -1307,14 +1373,32 @@ class MewCodeApp(App):
                 block._render_done()
 
     def action_cancel(self) -> None:
+        if self._agent_task and not self._agent_task.done():
+            task = self._agent_task
+            has_live_turn_state = hasattr(self, "_active_tool_name")
+            tool_name = getattr(self, "_active_tool_name", "") or "当前回合"
+            self._agent_task = None
+            cancelling = getattr(self, "_cancelling_agent_tasks", None)
+            if cancelling is not None:
+                cancelling.add(task)
+            add_done_callback = getattr(task, "add_done_callback", None)
+            if cancelling is not None and callable(add_done_callback):
+                add_done_callback(self._cancel_cleanup_finished)
+            task.cancel()
+            if has_live_turn_state:
+                self._finish_streaming()
+            self._clear_pending_interaction_ui()
+            if has_live_turn_state:
+                self._show_system_message(f"{tool_name} · 已停止等待")
+            return
         popup = self.query_one(CompletionPopup)
         if popup.is_visible:
             popup.hide()
             self.query_one("#chat-input", ChatInput).focus()
             return
-        if self._agent_task and not self._agent_task.done():
-            self._agent_task.cancel()
-            self._clear_pending_interaction_ui()
+        if getattr(self, "_managed_exit_confirmation", False):
+            self._managed_exit_confirmation = False
+            self._show_system_message("已返回，托管后台任务继续运行")
 
     def _clear_pending_interaction_ui(self) -> None:
         """Clear every inline interrupt surface after response or cancellation."""
@@ -1446,6 +1530,7 @@ class MewCodeApp(App):
 
         # 在聊天区底部启动持续旋转的加载动画
         self._thinking_start = _time.monotonic()
+        self._last_activity_at = self._thinking_start
         self._thinking_verb = random.choice(THINKING_VERBS)
         self._spinner_idx = 0
         self._spinner_label = Static(
@@ -1467,6 +1552,17 @@ class MewCodeApp(App):
 
         try:
             async for event in self.agent.run(self.conversation):
+                if isinstance(
+                    event,
+                    (
+                        ThinkingText,
+                        StreamText,
+                        ToolUseEvent,
+                        ToolActivityEvent,
+                        ToolResultEvent,
+                    ),
+                ):
+                    self._last_activity_at = _time.monotonic()
                 if isinstance(event, ThinkingText):
                     self.call_after_refresh(chat.scroll_end, animate=False)
 
@@ -1488,6 +1584,7 @@ class MewCodeApp(App):
                     self._show_system_message(f"↻ Retrying: {event.reason}")
 
                 elif isinstance(event, ToolUseEvent):
+                    self._active_tool_name = event.tool_name
                     if accumulated_text:
                         if streaming_label is not None:
                             await streaming_label.remove()
@@ -1531,7 +1628,13 @@ class MewCodeApp(App):
                     block = tool_blocks.get(event.tool_id)
                     if block:
                         block.set_result(event.output, event.is_error, event.elapsed)
+                    self._active_tool_name = ""
                     self.call_after_refresh(chat.scroll_end, animate=False)
+
+                elif isinstance(event, ToolActivityEvent):
+                    block = tool_blocks.get(event.tool_id)
+                    if isinstance(block, ToolCallBlock):
+                        block.mark_activity(event.message)
 
 
                 elif isinstance(event, TurnComplete):
@@ -1630,7 +1733,9 @@ class MewCodeApp(App):
                     classes="message ai-message",
                 )
                 await ai_row.mount(md)
-            self._show_system_message("Operation cancelled")
+            if self.agent is not None:
+                for tool_name, outcome in self.agent.take_cancellation_notifications():
+                    self._show_system_message(outcome.user_text(tool_name))
             self._clear_pending_interaction_ui()
         except LLMError as e:
             self._show_error(str(e))
@@ -1639,6 +1744,7 @@ class MewCodeApp(App):
             input_widget.focus()
 
             await self._process_task_notifications()
+            self.call_later(self._drain_pending_chat_messages)
 
     async def _process_task_notifications(self) -> None:
         completed = self.task_manager.poll_completed()
@@ -1653,13 +1759,7 @@ class MewCodeApp(App):
                 f"{status_icon} 后台任务完成: [{task.id}] {task.name} — {task.status}"
             )
 
-            if hasattr(self, 'team_manager'):
-                self.team_manager.on_teammate_completed(task.agent.agent_id)
-
-        self._agent_task = self._start_background_task(
-            lambda: self._send_message("", is_notification=True),
-            name="agent-notification-response",
-        )
+        self._queue_agent_message("", is_notification=True)
 
     async def _start_notification_polling(self) -> None:
         while True:
@@ -1678,10 +1778,7 @@ class MewCodeApp(App):
             return
         for note in notes:
             self.conversation.add_system_reminder(note)
-        self._agent_task = self._start_background_task(
-            lambda: self._send_message("", is_notification=True),
-            name="agent-mailbox-response",
-        )
+        self._queue_agent_message("", is_notification=True)
 
     async def _handle_plan_approval(self, request: PlanApprovalRequest) -> None:
         from mewcode.plan_dialog import InlinePlanWidget
@@ -1691,10 +1788,6 @@ class MewCodeApp(App):
         self._pending_plan_request = request
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
-        try:
-            self.query_one("#chat-input").disabled = True
-        except Exception:
-            pass
 
     def on_inline_plan_widget_responded(
         self, event: InlinePlanWidget.Responded
@@ -1719,10 +1812,6 @@ class MewCodeApp(App):
         self._pending_askuser_event = event
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
-        try:
-            self.query_one("#chat-input").disabled = True
-        except Exception:
-            pass
 
     def on_inline_ask_user_widget_responded(
         self, event: InlineAskUserWidget.Responded
@@ -1753,6 +1842,7 @@ class MewCodeApp(App):
     def _finish_streaming(self) -> None:
         """清理所有 streaming 状态（取消或完成时调用）。"""
         self._streaming = False
+        self._active_tool_name = ""
         self._stop_spinner()
         self._stop_teammate_polling()
         self._agent_task = None
@@ -1768,9 +1858,12 @@ class MewCodeApp(App):
         self._spinner_idx += 1
         frame = SPINNER_FRAMES[self._spinner_idx % len(SPINNER_FRAMES)]
         elapsed = _time.monotonic() - self._thinking_start
+        idle = _time.monotonic() - self._last_activity_at
         if self._spinner_label is not None:
             self._spinner_label.update(
-                f"  {frame} {self._thinking_verb}…  ({elapsed:.0f}s)"
+                f"  {frame} {self._thinking_verb}…  "
+                f"运行 {_format_elapsed(elapsed)} · "
+                f"最近活动 {_format_elapsed(idle)}前 · Esc 取消"
             )
             if self._spinner_idx % 5 == 0:
                 try:
@@ -1841,11 +1934,6 @@ class MewCodeApp(App):
         self._pending_perm_request = request
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
-        # 权限提示弹窗期间禁用输入框
-        try:
-            self.query_one("#chat-input").disabled = True
-        except Exception:
-            pass
 
     def on_inline_permission_widget_responded(
         self, event: InlinePermissionWidget.Responded
@@ -1952,10 +2040,6 @@ class MewCodeApp(App):
         )
         await chat.mount(widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
-        try:
-            self.query_one("#chat-input").disabled = True
-        except Exception:
-            pass
         return await future
 
     def on_inline_mcpserver_trust_widget_responded(
@@ -2148,7 +2232,12 @@ class MewCodeApp(App):
             )
         except asyncio.TimeoutError:
             self.task_supervisor.cancel(record.id)
-            await self.task_supervisor.wait(record.id)
+            try:
+                await asyncio.wait_for(
+                    self.task_supervisor.wait(record.id), timeout=1.0
+                )
+            except asyncio.TimeoutError:
+                pass
             log.warning("%s timed out during exit", name)
 
     # -----------------------------------------------------------------
@@ -2157,16 +2246,28 @@ class MewCodeApp(App):
 
     async def action_handle_ctrl_c(self) -> None:
         if self._streaming:
-            if self._agent_task and not self._agent_task.done():
-                self._agent_task.cancel()
-            self._show_system_message("(response interrupted)")
-            self._finish_streaming()
-            try:
-                inp = self.query_one("#chat-input", ChatInput)
-                inp.disabled = False
-                inp.focus()
-            except Exception:
-                pass
+            self.action_cancel()
+            return
+
+        if getattr(self, "_managed_exit_confirmation", False):
+            self._managed_exit_confirmation = False
+        elif self.process_task_manager.active_tasks:
+            lines = [
+                f"仍有 {len(self.process_task_manager.active_tasks)} 个托管后台任务正在运行："
+            ]
+            for index, task in enumerate(
+                self.process_task_manager.active_tasks, start=1
+            ):
+                elapsed = (datetime.now(UTC) - task.started_at).total_seconds()
+                lines.append(f"{index}. {task.name} 已运行 {elapsed:.0f} 秒")
+            lines.extend(
+                (
+                    "退出将终止这些任务及其子进程。",
+                    "[再次按 Ctrl+C：终止任务并退出] [Esc：返回]",
+                )
+            )
+            self._managed_exit_confirmation = True
+            self._show_system_message("\n".join(lines))
             return
 
         if getattr(self, "_exit_requested", False):

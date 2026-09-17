@@ -60,6 +60,7 @@ from mewcode.prompts import (
     build_system_prompt,
 )
 from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
+from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
 from mewcode.runtime.events import (
     AskUserEvent,
     CompactNotification,
@@ -74,6 +75,7 @@ from mewcode.runtime.events import (
     StreamText,
     ThinkingText,
     ToolResultEvent,
+    ToolActivityEvent,
     ToolUseEvent,
     TurnComplete,
     UsageEvent,
@@ -179,6 +181,14 @@ class LangChainRuntimeAgent:
         self._conversation: ConversationManager | None = None
         self._fork_conversation: ConversationManager | None = None
         self._loop_count = 0
+        self._tool_cancellations: dict[
+            str, tuple[str, CancellationResult]
+        ] = {}
+        self._cancellation_notifications: list[
+            tuple[str, CancellationResult]
+        ] = []
+        self._cancel_reconciliation_timeout = 5.0
+        self._cancel_history_timeout = 2.0
         self.agent_id = uuid.uuid4().hex[:12]
         self.parent_id: str | None = None
         self.trace_id: str | None = None
@@ -371,6 +381,7 @@ class LangChainRuntimeAgent:
             tool_result_session_dir=self.session_dir,
             compaction_handler=self._compact_before_model,
             max_model_calls=self.max_iterations,
+            cancellation_reporter=self._report_tool_cancellation,
         )
         self._graph_signature = signature
         return self._graph
@@ -392,13 +403,20 @@ class LangChainRuntimeAgent:
         )
         self._graph_signature = None
         await self._begin_history_request(conversation)
+        cancelled = False
         try:
             async for event in self._authorize_hooks(interactive=True):
                 yield event
             async for event in self._run_graph(conversation):
                 yield event
         except asyncio.CancelledError:
-            await self._complete_cancelled_tool_calls(conversation)
+            cancelled = True
+            try:
+                async with asyncio.timeout(self._cancel_reconciliation_timeout):
+                    await self._complete_cancelled_tool_calls(conversation)
+            except TimeoutError:
+                self._publish_unmatched_cancellations()
+                log.warning("Timed out reconciling cancelled tool calls")
             raise
         except ModelCallLimitExceeded as exc:
             yield ErrorEvent(str(exc))
@@ -409,7 +427,14 @@ class LangChainRuntimeAgent:
             yield ErrorEvent(str(exc))
         finally:
             self._restore_deferred_history(conversation)
-            await self._finish_history_request(conversation)
+            if cancelled:
+                try:
+                    async with asyncio.timeout(self._cancel_history_timeout):
+                        await self._finish_history_request(conversation)
+                except TimeoutError:
+                    log.warning("Timed out finalizing cancelled history request")
+            else:
+                await self._finish_history_request(conversation)
             self._active_permission_checker = None
             self._active_permission_mode = None
             self._graph_signature = None
@@ -432,15 +457,21 @@ class LangChainRuntimeAgent:
             elif isinstance(message, ToolMessage):
                 pending.pop(str(message.tool_call_id), None)
         if not pending:
+            self._publish_unmatched_cancellations()
             return
 
-        content = (
-            "Tool execution was interrupted. Side effects may have occurred; "
-            "inspect the current state before retrying."
-        )
+        contents: dict[str, str] = {}
+        for call_id, tool_name in pending.items():
+            reported_name, outcome = self._tool_cancellations.pop(
+                call_id,
+                (tool_name, CancellationResult(CancellationStatus.UNKNOWN)),
+            )
+            display_name = reported_name or tool_name
+            contents[call_id] = outcome.llm_text(display_name)
+            self._cancellation_notifications.append((display_name, outcome))
         tool_messages = [
             ToolMessage(
-                content=content,
+                content=contents[call_id],
                 tool_call_id=call_id,
                 name=tool_name or None,
                 status="error",
@@ -459,7 +490,7 @@ class LangChainRuntimeAgent:
             for result in message.tool_results
         }
         missing_results = [
-            ToolResultBlock(call_id, content, is_error=True)
+            ToolResultBlock(call_id, contents[call_id], is_error=True)
             for call_id in pending
             if call_id not in existing_results
         ]
@@ -470,6 +501,25 @@ class LangChainRuntimeAgent:
             )
         self._checkpoint_id = None
         self._conversation_cursors[id(conversation)] = len(conversation.history)
+
+    def _report_tool_cancellation(
+        self,
+        tool_id: str,
+        tool_name: str,
+        outcome: CancellationResult,
+    ) -> None:
+        self._tool_cancellations.setdefault(tool_id, (tool_name, outcome))
+
+    def _publish_unmatched_cancellations(self) -> None:
+        self._cancellation_notifications.extend(self._tool_cancellations.values())
+        self._tool_cancellations.clear()
+
+    def take_cancellation_notifications(
+        self,
+    ) -> list[tuple[str, CancellationResult]]:
+        notifications = list(self._cancellation_notifications)
+        self._cancellation_notifications.clear()
+        return notifications
 
     async def _run_graph(
         self, conversation: ConversationManager
@@ -538,7 +588,7 @@ class LangChainRuntimeAgent:
                     custom_event = part.get("data")
                     if isinstance(
                         custom_event,
-                        (CompactNotification, ErrorEvent),
+                        (CompactNotification, ErrorEvent, ToolActivityEvent),
                     ):
                         yield custom_event
                     continue
@@ -1420,10 +1470,20 @@ class LangChainRuntimeAgent:
         if self._closed:
             return
         self._closed = True
-        await self.close_execution_scope(status)
+        try:
+            await asyncio.wait_for(
+                self.close_execution_scope(status), timeout=5.0
+            )
+        except TimeoutError:
+            log.warning("Timed out closing the agent execution scope")
         await self._run_lifecycle_hook("shutdown")
         if self._checkpoint_connection is not None:
-            await self._checkpoint_connection.close()
+            try:
+                await asyncio.wait_for(
+                    self._checkpoint_connection.close(), timeout=5.0
+                )
+            except TimeoutError:
+                log.warning("Timed out closing the checkpoint connection")
             self._checkpoint_connection = None
 
 

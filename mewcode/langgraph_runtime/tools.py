@@ -34,9 +34,11 @@ from mewcode.langgraph_runtime.state import (
     ToolExecutionEvent,
 )
 from mewcode.langgraph_runtime.streaming import langchain_messages_to_conversation
+from mewcode.path_security import absolute_path, secure_read_text
 from mewcode.permissions import Decision, PermissionChecker
 from mewcode.permissions.rules import Rule, build_shell_prefix_rule, extract_content
-from mewcode.runtime.events import CompactNotification, ErrorEvent
+from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
+from mewcode.runtime.events import CompactNotification, ErrorEvent, ToolActivityEvent
 from mewcode.sandbox import SandboxMode, SandboxPolicy
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
@@ -45,6 +47,13 @@ log = logging.getLogger(__name__)
 
 ApprovalResponse = Literal["allow", "allow_session", "allow_always", "deny"]
 MAX_EVENT_OUTPUT_CHARS = 1000
+
+
+def _canonical_arguments(tool: Tool, params: BaseModel) -> dict[str, Any]:
+    """Serialize validated arguments without inventing omitted MCP fields."""
+    if getattr(tool, "authorization_kind", "generic") == "mcp":
+        return params.model_dump(mode="python", exclude_unset=True)
+    return params.model_dump(mode="python")
 
 
 @dataclass(frozen=True)
@@ -77,6 +86,7 @@ ModelCompactionHandler = Callable[
     [Sequence[BaseMessage]], Awaitable[ModelCompaction | None]
 ]
 NotificationProvider = Callable[[], Sequence[BaseMessage]]
+CancellationReporter = Callable[[str, str, CancellationResult], None]
 
 
 class ModelCallLimitExceeded(RuntimeError):
@@ -167,6 +177,13 @@ def _serialize_execution_context(
                 str(path) for path in policy.protected_directories
             ],
             "deny_read": [str(path) for path in policy.deny_read],
+            "git_readable_paths": [
+                str(path) for path in policy.git_readable_paths
+            ],
+            "git_writable_paths": [
+                str(path) for path in policy.git_writable_paths
+            ],
+            "git_maintenance_disabled": policy.git_maintenance_disabled,
             "additional_writable_paths": [
                 str(path) for path in policy.additional_writable_paths
             ],
@@ -202,6 +219,15 @@ def _deserialize_execution_context(
                 for path in policy_data.get("protected_directories", [])
             ),
             deny_read=tuple(Path(path) for path in policy_data.get("deny_read", [])),
+            git_readable_paths=tuple(
+                Path(path) for path in policy_data.get("git_readable_paths", [])
+            ),
+            git_writable_paths=tuple(
+                Path(path) for path in policy_data.get("git_writable_paths", [])
+            ),
+            git_maintenance_disabled=bool(
+                policy_data.get("git_maintenance_disabled", False)
+            ),
             additional_writable_paths=tuple(
                 Path(path)
                 for path in policy_data.get("additional_writable_paths", [])
@@ -341,7 +367,7 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
                     f"Parameter validation error: {exc}",
                 )
                 continue
-            canonical = params.model_dump(mode="python")
+            canonical = _canonical_arguments(tool, params)
             call = _ToolCall(call_id, name, canonical)
             if self.hook_engine is not None:
                 rejection = await self.hook_engine.run_pre_tool_hooks(
@@ -478,16 +504,69 @@ class _OrderedBatchScheduler:
                 remaining = [0] * (max_batch + 1)
                 for item in prepared.values():
                     remaining[int(item.get("batch_index", 0))] += 1
-                run = _BatchRun(events, remaining)
+                run = _BatchRun(events, remaining, asyncio.Event())
                 if resuming:
                     for completed_batch in range(batch_index):
                         run.remaining[completed_batch] = 0
                         run.events[completed_batch].set()
                     run.events[batch_index].set()
                 self._runs[ordered_ids] = run
+            elif resuming and run.interrupted_batch == batch_index:
+                run.interrupted_batch = None
+                run.interrupt_event.clear()
             event = run.events[batch_index]
-        await event.wait()
-        return ordered_ids, batch_index
+            interrupt_event = run.interrupt_event
+        token = ordered_ids, batch_index
+        try:
+            if resuming or event.is_set():
+                await event.wait()
+            else:
+                event_waiter = asyncio.create_task(event.wait())
+                interrupt_waiter = asyncio.create_task(interrupt_event.wait())
+                try:
+                    await asyncio.wait(
+                        {event_waiter, interrupt_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (event_waiter, interrupt_waiter):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(
+                        event_waiter, interrupt_waiter, return_exceptions=True
+                    )
+                async with self._lock:
+                    current = self._runs.get(ordered_ids)
+                    if (
+                        current is not None
+                        and current.interrupted_batch is not None
+                        and current.interrupted_batch < batch_index
+                    ):
+                        # Keep this later call pending without copying the earlier
+                        # call's user-visible approval request.
+                        raise GraphInterrupt(())
+                await event.wait()
+        except GraphInterrupt:
+            # The interrupted call and later waiting calls must keep their slots
+            # and authorization contexts for the resumed ToolNode execution.
+            raise
+        except BaseException:
+            # Waiting calls already occupy a slot in the batch's remaining count.
+            await self.leave(token)
+            raise
+        return token
+
+    async def interrupt(
+        self,
+        token: tuple[tuple[str, ...], int],
+    ) -> None:
+        key, batch_index = token
+        async with self._lock:
+            run = self._runs.get(key)
+            if run is None or run.interrupted_batch is not None:
+                return
+            run.interrupted_batch = batch_index
+            run.interrupt_event.set()
 
     async def leave(self, token: tuple[tuple[str, ...], int]) -> None:
         key, batch_index = token
@@ -583,6 +662,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         system_prompt_provider: Callable[[], str] | None = None,
         execution_contexts: dict[str, ToolExecutionContext] | None = None,
         tool_result_session_dir: Path | None = None,
+        cancellation_reporter: CancellationReporter | None = None,
     ) -> None:
         self.registry = registry
         self.adapters = adapters
@@ -596,6 +676,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             execution_contexts if execution_contexts is not None else {}
         )
         self.tool_result_session_dir = tool_result_session_dir
+        self.cancellation_reporter = cancellation_reporter
         self._replacement_state = create_replacement_state()
         self._scheduler = _OrderedBatchScheduler()
 
@@ -757,9 +838,19 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                     True,
                     0.0,
                 )
-            initialized = self.execution_scope_initializer(tool, execution_context)
-            if inspect.isawaitable(initialized):
-                await initialized
+            try:
+                initialized = self.execution_scope_initializer(tool, execution_context)
+                if inspect.isawaitable(initialized):
+                    await initialized
+            except GraphInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 - initialization must fail closed
+                return self._message(
+                    request,
+                    f"Execution scope initialization failed: {exc}",
+                    True,
+                    0.0,
+                )
 
         call = _ToolCall(call_id, prepared["tool_name"], prepared["arguments"])
         if prepared["status"] == "input":
@@ -830,8 +921,26 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             )
 
         started = time.monotonic()
+        stream_writer = get_stream_writer()
+
+        async def report_activity(message: str = "") -> None:
+            stream_writer(ToolActivityEvent(call_id, message))
+
+        if execution_context is not None:
+            execution_context = replace(
+                execution_context,
+                activity_callback=report_activity,
+            )
         try:
             result = await tool.execute_authorized(params, execution_context)
+        except asyncio.CancelledError:
+            if self.cancellation_reporter is not None:
+                outcome = getattr(tool, "last_cancellation", None)
+                if not isinstance(outcome, CancellationResult):
+                    outcome = CancellationResult(CancellationStatus.UNKNOWN)
+                self.cancellation_reporter(call_id, call.tool_name, outcome)
+            await self._run_cancelled_hook(node, call)
+            raise
         except Exception as exc:  # noqa: BLE001 - tool failures become ToolMessages
             result = ToolResult(f"Tool execution error: {exc}", is_error=True)
         elapsed = time.monotonic() - started
@@ -871,12 +980,25 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                 "post_tool_use", node._hook_context("post_tool_use", call)
             )
 
+    async def _run_cancelled_hook(
+        self, node: MewCodeSecureToolNode, call: _ToolCall
+    ) -> None:
+        if self.hook_engine is not None:
+            await self.hook_engine.run_hooks(
+                "tool_cancelled",
+                node._hook_context(
+                    "tool_cancelled", call, error="Tool execution cancelled"
+                ),
+                force_sync=True,
+            )
+
     @staticmethod
     def _read_plan(path: str) -> str:
         if not path:
             return ""
         try:
-            return Path(path).read_text(encoding="utf-8")
+            candidate = absolute_path(path)
+            return secure_read_text(candidate, root=candidate.parent.parent.parent)
         except (OSError, UnicodeError):
             return ""
 
@@ -1126,7 +1248,7 @@ class MewCodeSecureToolNode:
         except ValidationError as exc:
             return self._terminal(call, f"Parameter validation error: {exc}")
 
-        canonical_arguments = params.model_dump(mode="python")
+        canonical_arguments = _canonical_arguments(tool, params)
         canonical_call = _ToolCall(
             call.tool_call_id, call.tool_name, canonical_arguments
         )
@@ -1286,6 +1408,9 @@ class MewCodeSecureToolNode:
             result = await prepared.tool.execute_authorized(
                 prepared.params, prepared.execution_context
             )
+        except asyncio.CancelledError:
+            await self._run_cancelled_hook(prepared.call)
+            raise
         except Exception as exc:  # noqa: BLE001 - tool failures become ToolResults
             result = ToolResult(
                 output=f"Tool execution error: {exc}", is_error=True
@@ -1302,6 +1427,18 @@ class MewCodeSecureToolNode:
             return
         await self.hook_engine.run_hooks(
             "post_tool_use", self._hook_context("post_tool_use", call)
+        )
+        self._drain_hook_notifications()
+
+    async def _run_cancelled_hook(self, call: _ToolCall) -> None:
+        if self.hook_engine is None:
+            return
+        await self.hook_engine.run_hooks(
+            "tool_cancelled",
+            self._hook_context(
+                "tool_cancelled", call, error="Tool execution cancelled"
+            ),
+            force_sync=True,
         )
         self._drain_hook_notifications()
 
@@ -1324,7 +1461,9 @@ class MewCodeSecureToolNode:
         )
 
     @staticmethod
-    def _hook_context(event: str, call: _ToolCall) -> HookContext:
+    def _hook_context(
+        event: str, call: _ToolCall, *, error: str = ""
+    ) -> HookContext:
         return HookContext(
             event_name=event,
             tool_name=call.tool_name,
@@ -1332,6 +1471,7 @@ class MewCodeSecureToolNode:
             file_path=str(
                 call.arguments.get("file_path", call.arguments.get("path", ""))
             ),
+            error=error,
         )
 
     def _permission_description(self, call: _ToolCall, tool: Tool) -> str:

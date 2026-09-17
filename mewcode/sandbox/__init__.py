@@ -7,7 +7,20 @@ from mewcode.sandbox.backend import (
     UnsandboxedBackend,
     select_backend,
 )
-from mewcode.sandbox.executor import ProcessExecutor, ProcessResult, SandboxExecutor
+from mewcode.sandbox.executor import (
+    ProcessCancellationError,
+    ProcessExecutor,
+    ProcessResult,
+    SandboxExecutor,
+    SpawnedProcess,
+    attach_process_tree,
+    close_process_tree_handle,
+    run_process,
+    launch_detached_process,
+    spawn_process,
+    terminate_process_tree,
+    terminate_process_tree_nowait,
+)
 from mewcode.sandbox.manager import (
     SandboxManager,
     SandboxStatus,
@@ -20,10 +33,12 @@ __all__ = [
     "BubblewrapBackend",
     "InheritedSandboxBackend",
     "ProcessExecutor",
+    "ProcessCancellationError",
     "ProcessResult",
     "SandboxBackend",
     "SandboxConfig",
     "SandboxExecutor",
+    "SpawnedProcess",
     "SandboxManager",
     "SandboxMode",
     "SandboxPolicy",
@@ -31,5 +46,12 @@ __all__ = [
     "SandboxUnavailableError",
     "UnavailableBackend",
     "UnsandboxedBackend",
+    "attach_process_tree",
+    "close_process_tree_handle",
+    "run_process",
+    "launch_detached_process",
     "select_backend",
+    "spawn_process",
+    "terminate_process_tree",
+    "terminate_process_tree_nowait",
 ]

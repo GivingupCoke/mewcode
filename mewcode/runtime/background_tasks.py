@@ -13,6 +13,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+DEFAULT_BACKGROUND_TASK_TIMEOUT = 30 * 60.0
+
 
 class TaskKind(str, Enum):
     MEMORY = "memory"
@@ -43,6 +45,7 @@ class ManagedTask:
     finished_at: datetime | None = None
     result: Any = None
     error: str = ""
+    timeout: float | None = None
     _async_task: asyncio.Task[None] | None = field(
         default=None, repr=False, compare=False
     )
@@ -64,12 +67,18 @@ class BackgroundTaskSupervisor:
     duplicate request.
     """
 
-    def __init__(self, *, max_history: int = 1000) -> None:
+    def __init__(
+        self,
+        *,
+        max_history: int = 1000,
+        default_timeout: float = DEFAULT_BACKGROUND_TASK_TIMEOUT,
+    ) -> None:
         self._records: dict[str, ManagedTask] = {}
         self._active: dict[str, asyncio.Task[None]] = {}
         self._active_keys: dict[str, str] = {}
         self._closing = False
         self._max_history = max(1, max_history)
+        self._default_timeout = max(0.0, default_timeout)
 
     @property
     def closing(self) -> bool:
@@ -89,6 +98,7 @@ class BackgroundTaskSupervisor:
         key: str | None = None,
         task_id: str | None = None,
         allow_during_shutdown: bool = False,
+        timeout: float | None = None,
     ) -> ManagedTask:
         if self._closing and not allow_during_shutdown:
             raise RuntimeError("background task supervisor is shutting down")
@@ -113,6 +123,7 @@ class BackgroundTaskSupervisor:
             name=name,
             owner=owner,
             key=key,
+            timeout=self._default_timeout if timeout is None else max(0.0, timeout),
         )
         self._records[record_id] = record
         if key is not None:
@@ -120,11 +131,22 @@ class BackgroundTaskSupervisor:
 
         async def _run() -> None:
             try:
-                record.result = await factory()
+                assert record.timeout is not None
+                async with asyncio.timeout(record.timeout):
+                    record.result = await factory()
                 record.status = TaskStatus.COMPLETED
             except asyncio.CancelledError:
                 record.status = TaskStatus.CANCELLED
                 raise
+            except TimeoutError:
+                record.status = TaskStatus.FAILED
+                record.error = f"Task timed out after {record.timeout:.1f}s"
+                log.warning(
+                    "Background task '%s' (%s) timed out after %.1fs",
+                    record.name,
+                    record.id,
+                    record.timeout,
+                )
             except Exception as exc:
                 record.status = TaskStatus.FAILED
                 record.error = f"{type(exc).__name__}: {exc}"

@@ -8,13 +8,21 @@ written as complete lines so the terminal's normal scrollback is usable.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import sys
+import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, Iterator, TextIO
 
+from mewcode.commands import CommandContext, CommandRegistry, parse_command
+from mewcode.commands.handlers import register_all_commands
+from mewcode.conversation import ConversationManager
+from mewcode.permissions import PermissionMode
 from mewcode.runtime.agent_protocol import RuntimeAgent
 from mewcode.runtime.events import (
     AskUserEvent,
@@ -27,17 +35,14 @@ from mewcode.runtime.events import (
     PlanApprovalRequest,
     RetryEvent,
     StreamText,
+    ToolActivityEvent,
     ToolResultEvent,
     ToolUseEvent,
 )
-from mewcode.commands import CommandContext, CommandRegistry, parse_command
-from mewcode.commands.handlers import register_all_commands
-from mewcode.conversation import ConversationManager
-from mewcode.permissions import PermissionMode
 from mewcode.tools.base import ToolExecutionContext
 
-
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+log = logging.getLogger(__name__)
 
 
 def composer_display_rows(text: str, terminal_width: int) -> int:
@@ -217,6 +222,8 @@ def _create_prompt_application(
     input_enabled: Callable[[], bool] | None = None,
     on_submit: Callable[[str], None] | None = None,
     on_picker_result: Callable[[object], None] | None = None,
+    on_cancel: Callable[[], None] | None = None,
+    cancel_enabled: Callable[[], bool] | None = None,
 ):
     """Construct the line editor with only the custom composer and menu layout."""
     _register_terminal_newline_sequences()
@@ -402,6 +409,18 @@ def _create_prompt_application(
     def _insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
 
+    @menu_bindings.add(
+        "escape",
+        filter=Condition(
+            lambda: cancel_enabled is not None and cancel_enabled()
+        ),
+        eager=True,
+    )
+    def _cancel_active_turn(event) -> None:
+        if on_cancel is not None:
+            on_cancel()
+        event.app.invalidate()
+
     @menu_bindings.add("enter", filter=~menu_active & ~picker_active, eager=True)
     def _submit_composer(event) -> None:
         event.current_buffer.validate_and_handle()
@@ -508,6 +527,8 @@ class _LineInput:
         statusline: Callable[[], str] | None = None,
         picker_preview: Callable[[object], str] | None = None,
         pre_run: Callable[[], None] | None = None,
+        on_cancel: Callable[[], None] | None = None,
+        cancel_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self.transcript = transcript
         self.input_fn = input_fn
@@ -516,6 +537,8 @@ class _LineInput:
         self.statusline = statusline
         self.picker_preview = picker_preview
         self.pre_run = pre_run
+        self.on_cancel = on_cancel
+        self.cancel_enabled = cancel_enabled
         self._readline_configured = False
         self._application = None
         self._application_task = None
@@ -524,6 +547,7 @@ class _LineInput:
         self._input_future = None
         self._picker_future = None
         self._input_enabled = True
+        self._pending_submissions: deque[str] = deque()
         from prompt_toolkit.history import InMemoryHistory
 
         self._history = InMemoryHistory()
@@ -555,8 +579,10 @@ class _LineInput:
             if self.input_fn is input:
                 application, buffer = self._get_application(prompt)
                 self._input_enabled = True
-                buffer.text = ""
                 self._current_label = label
+                if self._pending_submissions:
+                    application.invalidate()
+                    return self._pending_submissions.popleft()
                 loop = asyncio.get_running_loop()
                 future = loop.create_future()
                 self._input_future = future
@@ -584,6 +610,8 @@ class _LineInput:
                 on_submit=self._resolve_input,
                 on_picker_result=self._resolve_picker,
                 input_enabled=lambda: self._input_enabled,
+                on_cancel=self.on_cancel,
+                cancel_enabled=self.cancel_enabled,
             )
         self._current_label = prompt.rstrip()
         if self._application_task is None:
@@ -596,11 +624,12 @@ class _LineInput:
 
     def _resolve_input(self, value: str) -> None:
         self._buffer.text = ""
-        self._input_enabled = False
         if self._application is not None:
             self._application.invalidate()
         if self._input_future is not None and not self._input_future.done():
             self._input_future.set_result(value)
+        else:
+            self._pending_submissions.append(value)
 
     def _resolve_picker(self, value: object) -> None:
         if self._picker_future is not None and not self._picker_future.done():
@@ -699,6 +728,10 @@ class LineTerminalRunner:
             statusline=self._render_statusline,
             picker_preview=self._render_picker_preview,
             pre_run=self._start_output_worker,
+            on_cancel=self._cancel_active_turn,
+            cancel_enabled=lambda: (
+                self._turn_task is not None and not self._turn_task.done()
+            ),
         )
         self.session = session
         self.session_manager = session_manager
@@ -707,6 +740,7 @@ class LineTerminalRunner:
         self.file_worker = file_worker
         self.hook_engine = hook_engine
         self.config = config or {}
+        self.process_task_manager = self.config.get("process_task_manager")
         from mewcode.statusline import load_statusline_config
         self._statusline_config = load_statusline_config(self.config.get("statusline_path"))
         self.project_path = project_path
@@ -719,6 +753,13 @@ class LineTerminalRunner:
         self._run_state = "Ready"
         self._output_queue: asyncio.Queue[Callable[[], object] | None] = asyncio.Queue()
         self._output_worker_task: asyncio.Task | None = None
+        self._notification_task: asyncio.Task[None] | None = None
+        self._turn_task: asyncio.Task[None] | None = None
+        self._tool_status_task: asyncio.Task[None] | None = None
+        self._active_tool_name = ""
+        self._active_tool_started = 0.0
+        self._active_tool_activity = 0.0
+        self._turn_lock = asyncio.Lock()
         self._permission_mode_before_plan: str | None = None
         self._statusline_warning_shown = bool(self._statusline_config.warnings)
         if self._statusline_config.warnings:
@@ -755,25 +796,64 @@ class LineTerminalRunner:
             try:
                 if operation is None:
                     return
-                await run_in_terminal(operation)
+                try:
+                    await asyncio.wait_for(
+                        run_in_terminal(operation), timeout=5.0
+                    )
+                except Exception:
+                    log.exception("Terminal output operation failed")
             finally:
                 self._output_queue.task_done()
 
     async def drain_output(self) -> None:
-        await self._output_queue.join()
+        await asyncio.wait_for(self._output_queue.join(), timeout=10.0)
 
     async def _stop_output_worker(self) -> None:
         if self._output_worker_task is None:
             return
         await self.drain_output()
         self._output_queue.put_nowait(None)
-        await self._output_worker_task
+        await asyncio.wait_for(self._output_worker_task, timeout=5.0)
         self._output_worker_task = None
 
     def _set_run_state(self, state: str) -> None:
         self._run_state = state
         if self.input._application is not None:
             self.input._application.invalidate()
+
+    def _cancel_active_turn(self) -> None:
+        task = self._turn_task
+        if task is not None and not task.done():
+            self._cancel_turn_requested = True
+            tool_name = self._active_tool_name or "当前回合"
+            task.cancel()
+            self._stop_tool_status()
+            self._set_run_state("Ready")
+            self._append_transcript(None, f"{tool_name} · 已停止等待")
+
+    def _start_tool_status(self, tool_name: str) -> None:
+        self._stop_tool_status()
+        now = time.monotonic()
+        self._active_tool_name = tool_name
+        self._active_tool_started = now
+        self._active_tool_activity = now
+
+        async def refresh() -> None:
+            while True:
+                elapsed = int(time.monotonic() - self._active_tool_started)
+                idle = int(time.monotonic() - self._active_tool_activity)
+                self._set_run_state(
+                    f"{self._active_tool_name} · 运行 {elapsed}s · 最近活动 {idle}s前 · Esc 取消"
+                )
+                await asyncio.sleep(1)
+
+        self._tool_status_task = asyncio.create_task(refresh())
+
+    def _stop_tool_status(self) -> None:
+        if self._tool_status_task is not None:
+            self._tool_status_task.cancel()
+            self._tool_status_task = None
+        self._active_tool_name = ""
 
     def _render_statusline(self) -> str:
         from mewcode.statusline import StatusLine
@@ -981,16 +1061,24 @@ class LineTerminalRunner:
         conversation = ConversationManager()
         self._conversation = conversation
         await self.input.start()
+        self._notification_task = asyncio.create_task(
+            self._notification_loop(conversation),
+            name="mewcode:line-notifications",
+        )
         try:
             while True:
                 text = await self.input.read("❯")
                 if text is None:
+                    if not await self._confirm_managed_process_exit():
+                        continue
                     self.add_system_message("Input closed; exiting")
                     return
                 text = text.strip()
                 if not text:
                     continue
                 if text in {"/exit", "/quit", "/q"}:
+                    if not await self._confirm_managed_process_exit():
+                        continue
                     self.add_system_message("Goodbye")
                     return
                 if await self._dispatch_command(text, conversation):
@@ -999,11 +1087,39 @@ class LineTerminalRunner:
                 await self._run_turn(text, conversation)
         finally:
             try:
+                if self._notification_task is not None:
+                    self._notification_task.cancel()
+                    try:
+                        await self._notification_task
+                    except asyncio.CancelledError:
+                        pass
+                    self._notification_task = None
                 await self._stop_output_worker()
             finally:
                 await self.input.close()
 
+    async def _confirm_managed_process_exit(self) -> bool:
+        manager = getattr(self, "process_task_manager", None)
+        active = list(manager.active_tasks) if manager is not None else []
+        if not active:
+            return True
+        lines = [f"仍有 {len(active)} 个托管后台任务正在运行："]
+        now = datetime.now(UTC)
+        for index, task in enumerate(active, start=1):
+            elapsed = max(0, int((now - task.started_at).total_seconds()))
+            lines.append(f"{index}. {task.name} 已运行 {elapsed} 秒")
+        lines.append("退出将终止这些任务及其子进程。")
+        self.add_system_message("\n".join(lines))
+        answer = await self.input.read("终止任务并退出？[y/N]")
+        return answer is not None and answer.strip().lower() in {"y", "yes"}
+
     async def _run_turn(self, text: str, conversation: ConversationManager) -> None:
+        async with self._turn_lock:
+            await self._run_turn_locked(text, conversation)
+
+    async def _run_turn_locked(
+        self, text: str, conversation: ConversationManager
+    ) -> None:
         from mewcode.conversation import Message
 
         if text:
@@ -1014,6 +1130,7 @@ class LineTerminalRunner:
         persisted_ids = {id(message) for message in conversation.history}
 
         self._turn_active = True
+        self._turn_task = asyncio.current_task()
         self._set_run_state("Working")
         try:
             self._cancel_turn_requested = False
@@ -1024,6 +1141,9 @@ class LineTerminalRunner:
                 elif isinstance(event, ToolUseEvent):
                     self._finish_stream()
                     self._append_transcript("tool", f"{event.tool_name} {event.arguments}")
+                    self._start_tool_status(event.tool_name)
+                elif isinstance(event, ToolActivityEvent):
+                    self._active_tool_activity = time.monotonic()
                 elif isinstance(event, PermissionRequest):
                     self.agent.submit_interrupt_response(
                         event.request_id, await self._permission(event)
@@ -1035,6 +1155,7 @@ class LineTerminalRunner:
                 elif isinstance(event, PlanApprovalRequest):
                     await self._approve_plan(event)
                 elif isinstance(event, ToolResultEvent):
+                    self._stop_tool_status()
                     self._finish_stream()
                     status = "error" if event.is_error else "ok"
                     self._append_transcript("tool", self._format_tool_result(event, status))
@@ -1055,11 +1176,17 @@ class LineTerminalRunner:
                     self._persist_new_messages(conversation, persisted_ids)
         except asyncio.CancelledError:
             self._finish_stream()
-            self._append_transcript(None, "Turn cancelled")
+            take_notifications = getattr(
+                self.agent, "take_cancellation_notifications", None
+            )
+            if callable(take_notifications):
+                for tool_name, outcome in take_notifications():
+                    self._append_transcript(None, outcome.user_text(tool_name))
         except Exception as exc:
             self._finish_stream()
             self._append_transcript("error", str(exc))
         finally:
+            self._stop_tool_status()
             self._persist_new_messages(conversation, persisted_ids)
             if self.session is not None:
                 self.session.update_usage(
@@ -1067,7 +1194,33 @@ class LineTerminalRunner:
                     output_tokens=self.agent.total_output_tokens,
                 )
             self._turn_active = False
+            self._turn_task = None
             self._set_run_state("Ready")
+
+    async def _notification_loop(
+        self, conversation: ConversationManager
+    ) -> None:
+        while True:
+            await asyncio.sleep(2)
+            await self._process_pending_notifications(conversation)
+
+    async def _process_pending_notifications(
+        self, conversation: ConversationManager
+    ) -> bool:
+        notification_fn = getattr(self.agent, "notification_fn", None)
+        if not callable(notification_fn) or self._turn_active or self._turn_lock.locked():
+            return False
+        async with self._turn_lock:
+            if self._turn_active:
+                return False
+            notes = notification_fn()
+            if not notes:
+                return False
+            for note in notes:
+                conversation.add_system_reminder(note)
+            self.add_system_message("收到团队或后台任务通知，正在处理。")
+            await self._run_turn_locked("", conversation)
+            return True
 
     def _persist_new_messages(self, conversation, persisted_ids: set[int]) -> None:
         if self.session is None:
