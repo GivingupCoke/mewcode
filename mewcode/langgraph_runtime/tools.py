@@ -21,6 +21,7 @@ from langchain_core.messages import (
 )
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.config import get_stream_writer
+from langgraph.errors import GraphInterrupt
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, ValidationError
@@ -441,6 +442,8 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
 class _BatchRun:
     events: list[asyncio.Event]
     remaining: list[int]
+    interrupt_event: asyncio.Event
+    interrupted_batch: int | None = None
 
 
 class _OrderedBatchScheduler:
@@ -652,18 +655,24 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         call_id = str(request.tool_call["id"])
         configurable = request.runtime.config.get("configurable", {})
         resuming = bool(configurable.get("__pregel_resuming", False))
-        token = await self._scheduler.enter(
-            request.state, call_id, resuming=resuming
-        )
-        completed = False
+        token = None
+        interrupted = False
         try:
-            result = await self._execute_prepared(request, resuming=resuming)
-            completed = True
+            token = await self._scheduler.enter(
+                request.state, call_id, resuming=resuming
+            )
+            return await self._execute_prepared(request, resuming=resuming)
+        except GraphInterrupt:
+            # Paused calls retain their context and batch slot until resumed.
+            if token is not None:
+                await self._scheduler.interrupt(token)
+            interrupted = True
+            raise
         finally:
-            if completed:
+            if not interrupted:
                 self.execution_contexts.pop(call_id, None)
-                await self._scheduler.leave(token)
-        return result
+                if token is not None:
+                    await self._scheduler.leave(token)
 
     async def _execute_prepared(
         self, request: ToolCallRequest, *, resuming: bool = False
@@ -776,30 +785,32 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             )
         if prepared["status"] == "plan":
             validator = getattr(tool, "validate_request", None)
-            if not resuming and callable(validator):
-                validation_error = validator()
-                if inspect.isawaitable(validation_error):
-                    validation_error = await validation_error
-                if isinstance(validation_error, ToolResult):
-                    await self._run_post_hook(node, call)
-                    return self._message(
-                        request,
-                        validation_error.output,
-                        validation_error.is_error,
-                        0.0,
-                        executed=True,
-                    )
+            if not resuming:
+                validation_message = await self._validate_plan_request(
+                    request, node, call, validator
+                )
+                if validation_message is not None:
+                    return validation_message
             plan_path = self.plan_path_provider() if self.plan_path_provider else ""
-            plan_response = interrupt(
-                {
-                    "request_id": call_id,
-                    "kind": "plan_approval",
-                    "tool_name": prepared["tool_name"],
-                    "arguments": prepared["arguments"],
-                    "plan_path": plan_path,
-                    "plan_content": self._read_plan(plan_path),
-                }
-            )
+            try:
+                plan_response = interrupt(
+                    {
+                        "request_id": call_id,
+                        "kind": "plan_approval",
+                        "tool_name": prepared["tool_name"],
+                        "arguments": prepared["arguments"],
+                        "plan_path": plan_path,
+                        "plan_content": self._read_plan(plan_path),
+                    }
+                )
+            except GraphInterrupt:
+                if resuming:
+                    validation_message = await self._validate_plan_request(
+                        request, node, call, validator
+                    )
+                    if validation_message is not None:
+                        return validation_message
+                raise
             normalized = getattr(plan_response, "value", plan_response)
             if isinstance(normalized, Mapping):
                 approved = bool(normalized.get("approved"))
@@ -827,6 +838,29 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         await self._run_post_hook(node, call)
         return self._message(
             request, result.output, result.is_error, elapsed, executed=True
+        )
+
+    async def _validate_plan_request(
+        self,
+        request: ToolCallRequest,
+        node: MewCodeSecureToolNode,
+        call: _ToolCall,
+        validator: Any,
+    ) -> ToolMessage | None:
+        if not callable(validator):
+            return None
+        validation_error = validator()
+        if inspect.isawaitable(validation_error):
+            validation_error = await validation_error
+        if not isinstance(validation_error, ToolResult):
+            return None
+        await self._run_post_hook(node, call)
+        return self._message(
+            request,
+            validation_error.output,
+            validation_error.is_error,
+            0.0,
+            executed=True,
         )
 
     async def _run_post_hook(

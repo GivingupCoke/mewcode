@@ -971,6 +971,174 @@ async def test_execution_scope_initialization_failure_is_a_tool_error() -> None:
     )
 
 
+class _ToolBatchModel:
+    def __init__(self, message: AIMessage) -> None:
+        self.message = message
+        self.invocations = 0
+
+    def bind(self, **_kwargs: Any) -> _ToolBatchModel:
+        return self
+
+    def bind_tools(self, _tools: Any, **_kwargs: Any) -> _ToolBatchModel:
+        return self
+
+    async def ainvoke(self, _messages: Any, **_kwargs: Any) -> AIMessage:
+        self.invocations += 1
+        return self.message if self.invocations == 1 else AIMessage(content="done")
+
+
+@pytest.mark.asyncio
+async def test_later_plan_call_is_validated_before_its_own_interrupt() -> None:
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+
+        def __init__(self, calls: list[tuple[str, Any]]) -> None:
+            super().__init__(calls)
+            self.validation_count = 0
+
+        def validate_request(self) -> None:
+            self.validation_count += 1
+
+    calls: list[tuple[str, Any]] = []
+    plan_tool = _ExitPlanModeTool(calls)
+    registry = ToolRegistry()
+    registry.register(plan_tool)
+    model = _ToolBatchModel(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "plan-1", "name": "ExitPlanMode", "args": {"count": 1}},
+                {"id": "plan-2", "name": "ExitPlanMode", "args": {"count": 2}},
+            ],
+        )
+    )
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "validate-later-plan"}}
+
+    first_pause = await asyncio.wait_for(
+        graph.ainvoke({"messages": [HumanMessage(content="run tools")]}, config=config),
+        timeout=2,
+    )
+
+    assert len(first_pause["__interrupt__"]) == 1
+    assert first_pause["__interrupt__"][0].value["request_id"] == "plan-1"
+    assert plan_tool.validation_count == 1
+
+    second_pause = await asyncio.wait_for(
+        graph.ainvoke(Command(resume={"approved": True}), config=config),
+        timeout=2,
+    )
+
+    assert len(second_pause["__interrupt__"]) == 1
+    assert second_pause["__interrupt__"][0].value["request_id"] == "plan-2"
+    assert plan_tool.validation_count == 2
+
+
+@pytest.mark.asyncio
+async def test_later_invalid_plan_call_returns_error_without_interrupt() -> None:
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+
+        def __init__(self, calls: list[tuple[str, Any]]) -> None:
+            super().__init__(calls)
+            self.validation_count = 0
+
+        def validate_request(self) -> ToolResult | None:
+            self.validation_count += 1
+            if self.validation_count == 2:
+                return ToolResult("second plan is invalid", is_error=True)
+            return None
+
+    calls: list[tuple[str, Any]] = []
+    plan_tool = _ExitPlanModeTool(calls)
+    registry = ToolRegistry()
+    registry.register(plan_tool)
+    model = _ToolBatchModel(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "plan-1", "name": "ExitPlanMode", "args": {"count": 1}},
+                {"id": "plan-2", "name": "ExitPlanMode", "args": {"count": 2}},
+            ],
+        )
+    )
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "reject-later-plan"}}
+
+    first_pause = await graph.ainvoke(
+        {"messages": [HumanMessage(content="run tools")]}, config=config
+    )
+    result = await graph.ainvoke(Command(resume={"approved": True}), config=config)
+
+    assert len(first_pause["__interrupt__"]) == 1
+    assert "__interrupt__" not in result
+    assert plan_tool.validation_count == 2
+    plan_result = next(
+        message
+        for message in result["messages"]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "plan-2"
+    )
+    assert plan_result.status == "error"
+    assert plan_result.content == "second plan is invalid"
+
+
+@pytest.mark.asyncio
+async def test_early_interrupt_resumes_later_tool_with_a_rebuilt_graph() -> None:
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_ExitPlanModeTool(calls))
+    registry.register(_RecordingTool(calls))
+    model = _ToolBatchModel(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "plan", "name": "ExitPlanMode", "args": {"count": 1}},
+                {"id": "record", "name": "Record", "args": {"count": 2}},
+            ],
+        )
+    )
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "rebuilt-early-interrupt"}}
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+    )
+
+    paused = await asyncio.wait_for(
+        graph.ainvoke({"messages": [HumanMessage(content="run tools")]}, config=config),
+        timeout=2,
+    )
+    rebuilt_graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        checkpointer=checkpointer,
+    )
+    resumed = await asyncio.wait_for(
+        rebuilt_graph.ainvoke(Command(resume={"approved": True}), config=config),
+        timeout=2,
+    )
+
+    assert len(paused["__interrupt__"]) == 1
+    assert resumed["messages"][-1].content == "done"
+    assert [value[0] for event, value in calls if event == "execute"] == [2]
+
+
 @pytest.mark.asyncio
 async def test_tool_event_does_not_duplicate_unbounded_tool_output() -> None:
     class _LargeOutputTool(_RecordingTool):
