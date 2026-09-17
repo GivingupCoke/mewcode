@@ -4,12 +4,24 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
-import importlib.resources
 import hashlib
+import importlib.resources
 import logging
 from pathlib import Path
 
-from mewcode.skills.parser import SkillDef, SkillParseError, parse_frontmatter, parse_skill_file
+from mewcode.path_security import (
+    UnsafePathError,
+    absolute_path,
+    ensure_no_link_components,
+    is_link_like,
+    secure_read_bytes,
+)
+from mewcode.skills.parser import (
+    SkillDef,
+    SkillParseError,
+    parse_frontmatter,
+    parse_skill_file,
+)
 
 log = logging.getLogger(__name__)
 
@@ -18,9 +30,18 @@ USER_SKILLS_DIR = "~/.mewcode/skills"
 
 
 class SkillLoader:
-    def __init__(self, work_dir: str) -> None:
+    def __init__(
+        self, work_dir: str, fallback_project_root: str | None = None
+    ) -> None:
         self._work_dir = work_dir
         self._project_dir = Path(work_dir) / PROJECT_SKILLS_DIR
+        self._fallback_project_dir = (
+            Path(fallback_project_root) / PROJECT_SKILLS_DIR
+            if fallback_project_root is not None
+            and Path(fallback_project_root).resolve()
+            != Path(work_dir).resolve()
+            else None
+        )
         self._user_dir = Path(USER_SKILLS_DIR).expanduser()
         self._skills: dict[str, SkillDef] = {}
         self._cache: dict[str, SkillDef] = {}
@@ -28,27 +49,50 @@ class SkillLoader:
         self._source_versions: frozenset[tuple[Path, str]] = frozenset()
 
     @staticmethod
-    def _version(path: Path) -> tuple[Path, str]:
-        resolved = path.resolve(strict=False)
+    def _version(path: Path, root: Path) -> tuple[Path, str]:
+        normalized = absolute_path(path)
         try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = hashlib.sha256(secure_read_bytes(path, root=root)).hexdigest()
         except OSError:
             digest = "unreadable"
-        return resolved, digest
+        return normalized, digest
+
+    def _security_root(self, path: Path) -> Path:
+        normalized = absolute_path(path)
+        for directory in (self._project_dir, self._fallback_project_dir):
+            if directory is None:
+                continue
+            root = absolute_path(directory.parent.parent)
+            if normalized.is_relative_to(root):
+                return root
+        return absolute_path(Path.home())
 
     def _source_snapshot(self) -> frozenset[tuple[Path, str]]:
         paths: set[Path] = set()
-        for directory in (self._project_dir, self._user_dir):
-            if not directory.is_dir():
+        directories = [self._project_dir]
+        if self._fallback_project_dir is not None:
+            directories.append(self._fallback_project_dir)
+        directories.append(self._user_dir)
+        for directory in directories:
+            root = self._security_root(directory)
+            try:
+                ensure_no_link_components(directory, root=root, allow_missing=False)
+            except OSError:
                 continue
-            for entry in directory.iterdir():
-                if entry.is_file() and entry.suffix == ".md":
-                    paths.add(entry.resolve(strict=False))
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if is_link_like(entry):
+                    continue
+                if entry.suffix == ".md":
+                    paths.add(absolute_path(entry))
                 elif entry.is_dir():
                     skill_md = entry / "SKILL.md"
-                    if skill_md.is_file():
-                        paths.add(skill_md.resolve(strict=False))
-        return frozenset(self._version(path) for path in paths)
+                    if skill_md.exists() and not is_link_like(skill_md):
+                        paths.add(absolute_path(skill_md))
+        return frozenset(self._version(path, self._security_root(path)) for path in paths)
 
     def _refresh_if_sources_changed(self) -> None:
         if self._source_snapshot() != self._source_versions:
@@ -58,6 +102,11 @@ class SkillLoader:
         seen: dict[str, SkillDef] = {}
         for skill in self._scan_directory(self._project_dir, "project"):
             seen.setdefault(skill.name, skill)
+        if self._fallback_project_dir is not None:
+            for skill in self._scan_directory(
+                self._fallback_project_dir, "project"
+            ):
+                seen.setdefault(skill.name, skill)
         for skill in self._scan_directory(self._user_dir, "user"):
             seen.setdefault(skill.name, skill)
         for skill in self._load_builtins():
@@ -69,27 +118,36 @@ class SkillLoader:
 
     def _scan_directory(self, path: Path, source: str) -> list[SkillDef]:
         results: list[SkillDef] = []
-        if not path.is_dir():
+        root = self._security_root(path)
+        try:
+            ensure_no_link_components(path, root=root, allow_missing=False)
+        except OSError:
             return results
-        for entry in sorted(path.iterdir()):
+        try:
+            entries = sorted(path.iterdir())
+        except OSError:
+            return results
+        for entry in entries:
             try:
-                if entry.is_file() and entry.suffix == ".md":
-                    skill = parse_skill_file(entry)
+                if is_link_like(entry):
+                    continue
+                if entry.suffix == ".md":
+                    skill = parse_skill_file(entry, security_root=root)
                     skill.source_path = entry
-                    self._path_cache[entry.resolve(strict=False)] = skill
+                    self._path_cache[absolute_path(entry)] = skill
                     results.append(skill)
                 elif entry.is_dir():
                     skill_md = entry / "SKILL.md"
-                    if skill_md.is_file():
-                        skill = parse_skill_file(skill_md)
+                    if skill_md.exists() and not is_link_like(skill_md):
+                        skill = parse_skill_file(skill_md, security_root=root)
                         skill.source_path = skill_md
                         skill.is_directory = True
-                        self._path_cache[skill_md.resolve(strict=False)] = skill
+                        self._path_cache[absolute_path(skill_md)] = skill
                         results.append(skill)
-            except SkillParseError as error:
+            except (SkillParseError, UnsafePathError) as error:
                 log.warning("Skipping %s skill '%s': %s", source, entry.name, error)
                 source_path = entry if entry.is_file() else entry / "SKILL.md"
-                cached = self._path_cache.get(source_path.resolve(strict=False))
+                cached = self._path_cache.get(absolute_path(source_path))
                 if cached is not None:
                     results.append(cached)
         return results
@@ -139,14 +197,14 @@ class SkillLoader:
 
         if skill.source_path is None:
             return skill
-        if not skill.source_path.is_file():
-            self.load_all()
-            return self._skills.get(name)
         try:
-            fresh = parse_skill_file(skill.source_path)
+            fresh = parse_skill_file(
+                skill.source_path,
+                security_root=self._security_root(skill.source_path),
+            )
             fresh.is_directory = skill.is_directory
             fresh.source_path = skill.source_path
-        except SkillParseError as error:
+        except (SkillParseError, UnsafePathError) as error:
             log.warning(
                 "Hot-reload failed for skill '%s', using cached version: %s",
                 name,
@@ -158,7 +216,7 @@ class SkillLoader:
             return self._skills.get(name)
         self._skills[name] = fresh
         self._cache[name] = fresh
-        self._path_cache[skill.source_path.resolve(strict=False)] = fresh
+        self._path_cache[absolute_path(skill.source_path)] = fresh
         return fresh
 
     def get_catalog(self) -> list[tuple[str, str]]:
@@ -174,9 +232,13 @@ class SkillLoader:
             return "unknown"
         if skill.source_path is None:
             return "builtin"
-        path_str = str(skill.source_path)
-        if path_str.startswith(str(self._project_dir)):
+        source_path = absolute_path(skill.source_path)
+        if source_path.is_relative_to(absolute_path(self._project_dir)):
             return "project"
-        if path_str.startswith(str(self._user_dir)):
+        if self._fallback_project_dir is not None and source_path.is_relative_to(
+            absolute_path(self._fallback_project_dir)
+        ):
+            return "project"
+        if source_path.is_relative_to(absolute_path(self._user_dir)):
             return "user"
         return "builtin"

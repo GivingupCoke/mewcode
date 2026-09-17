@@ -7,6 +7,7 @@ import copy
 import inspect
 import logging
 import os
+import stat
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -51,6 +52,7 @@ from mewcode.langgraph_runtime.tools import (
     snapshot_permission_checker,
 )
 from mewcode.memory.auto_memory import MemoryManager
+from mewcode.path_security import absolute_path, ensure_secure_directory, is_link_like
 from mewcode.permissions import PermissionChecker, PermissionMode
 from mewcode.prompts import (
     build_environment_context,
@@ -96,6 +98,14 @@ _MAX_TOKENS_CONTINUATION = (
     "Output token limit hit. Resume directly from where you stopped. "
     "Do not apologize or repeat previous content."
 )
+
+
+def _first_symlink_component(path: Path) -> Path | None:
+    candidate = path.absolute()
+    for component in (candidate, *candidate.parents):
+        if is_link_like(component):
+            return component
+    return None
 
 
 class LangChainRuntimeAgent:
@@ -224,22 +234,66 @@ class LangChainRuntimeAgent:
         import aiosqlite
         from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-        self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            descriptor = os.open(
-                self.checkpoint_path,
-                os.O_CREAT | os.O_RDWR,
-                0o600,
+        checkpoint_parent = self.checkpoint_path.parent
+        symlink = _first_symlink_component(checkpoint_parent)
+        if symlink is not None:
+            raise OSError(
+                f"checkpoint directory cannot contain a symbolic link: {symlink}"
             )
+        checkpoint_parent.mkdir(parents=True, exist_ok=True)
+        symlink = _first_symlink_component(checkpoint_parent)
+        if symlink is not None:
+            raise OSError(
+                f"checkpoint directory cannot contain a symbolic link: {symlink}"
+            )
+        if not checkpoint_parent.is_dir():
+            raise OSError(f"checkpoint parent is not a directory: {checkpoint_parent}")
+        symlink = _first_symlink_component(self.checkpoint_path)
+        if symlink is not None:
+            raise OSError(
+                f"checkpoint database cannot contain a symbolic link: {symlink}"
+            )
+
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(self.checkpoint_path, flags, 0o600)
+        connection: Any | None = None
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                raise OSError(
+                    "checkpoint database must be a regular file: "
+                    f"{self.checkpoint_path}"
+                )
+            if os.name != "nt":
+                os.fchmod(descriptor, 0o600)
+            self._assert_checkpoint_file_identity(opened)
+
+            connection = await aiosqlite.connect(str(self.checkpoint_path))
+            self._assert_checkpoint_file_identity(opened)
+            checkpointer = AsyncSqliteSaver(connection)
+            await checkpointer.setup()
+            self._assert_checkpoint_file_identity(opened)
+            self._checkpoint_connection = connection
+            self._checkpointer = checkpointer
+            return checkpointer
+        except BaseException:
+            if connection is not None:
+                await connection.close()
+            raise
+        finally:
             os.close(descriptor)
-            os.chmod(self.checkpoint_path, 0o600)
-        connection = await aiosqlite.connect(str(self.checkpoint_path))
-        self._checkpoint_connection = connection
-        self._checkpointer = AsyncSqliteSaver(connection)
-        await self._checkpointer.setup()
-        if os.name != "nt":
-            os.chmod(self.checkpoint_path, 0o600)
-        return self._checkpointer
+
+    def _assert_checkpoint_file_identity(self, opened: os.stat_result) -> None:
+        current = self.checkpoint_path.lstat()
+        if not stat.S_ISREG(current.st_mode):
+            raise OSError(
+                f"checkpoint database cannot be a symbolic link: {self.checkpoint_path}"
+            )
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            raise OSError(
+                "checkpoint database changed during initialization: "
+                f"{self.checkpoint_path}"
+            )
 
     def _system_prompt(self, *, consume_hook_prompts: bool = True) -> str:
         hook_prompts = (
@@ -1097,8 +1151,9 @@ class LangChainRuntimeAgent:
 
     def _get_plan_path(self) -> Path:
         if self._plan_path_cache is None:
-            plans_dir = Path(self.work_dir) / ".mewcode" / "plans"
-            plans_dir.mkdir(parents=True, exist_ok=True)
+            root = absolute_path(self.work_dir)
+            plans_dir = root / ".mewcode" / "plans"
+            ensure_secure_directory(plans_dir, root=root)
             self._plan_path_cache = plans_dir / f"plan-{self.session_id}.md"
         if self.permission_checker is not None:
             self.permission_checker.plan_file_path = str(self._plan_path_cache)

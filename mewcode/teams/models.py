@@ -6,11 +6,16 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from mewcode.path_security import (
+    absolute_path,
+    secure_atomic_write_text,
+    secure_read_text,
+)
 from mewcode.teams.progress import TeammateProgress
 
 
@@ -116,13 +121,17 @@ class AgentTeam:
         )
 
     def save(self) -> None:
-        path = Path(self.config_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        path = absolute_path(self.config_path)
+        secure_atomic_write_text(
+            path,
+            json.dumps(self.to_dict(), indent=2, ensure_ascii=False),
+            root=_team_security_root(path),
+        )
 
     @classmethod
     def load(cls, config_path: str) -> AgentTeam:
-        data = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        path = absolute_path(config_path)
+        data = json.loads(secure_read_text(path, root=_team_security_root(path)))
         team = cls.from_dict(data)
         team.config_path = config_path
         return team
@@ -131,6 +140,15 @@ class AgentTeam:
 def resolve_team_dir(team_name: str) -> Path:
     slug = _sanitize_name(team_name)
     return Path.home() / ".mewcode" / "teams" / slug
+
+
+def _team_security_root(path: Path) -> Path:
+    candidate = absolute_path(path)
+    parents = list(candidate.parents)
+    for parent in parents:
+        if parent.name == "teams" and parent.parent.name == ".mewcode":
+            return parent.parent.parent
+    return candidate.parent
 
 
 def unique_team_name(team_name: str) -> str:

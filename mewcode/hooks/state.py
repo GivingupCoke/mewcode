@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from mewcode.path_security import (
+    absolute_path,
+    ensure_secure_directory,
+    is_link_like,
+    secure_atomic_write_text,
+    secure_read_text,
+)
 
 try:
     import fcntl
@@ -40,7 +47,10 @@ class HookStateStore:
     )
 
     def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path or (Path.home() / ".mewcode" / "hook-state.yaml"))
+        self.path = absolute_path(
+            path or (Path.home() / ".mewcode" / "hook-state.yaml")
+        )
+        self._root = absolute_path(Path.home() if path is None else self.path.parent)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
 
     @staticmethod
@@ -50,10 +60,8 @@ class HookStateStore:
     def _read(self) -> tuple[bool, bool, set[tuple[str, str, str]]]:
         if not os.path.lexists(self.path):
             return False, True, set()
-        if not self.path.is_file():
-            return True, False, set()
         try:
-            raw = yaml.safe_load(self.path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(secure_read_text(self.path, root=self._root))
         except (OSError, UnicodeError, yaml.YAMLError):
             return True, False, set()
         if not isinstance(raw, dict) or set(raw) != self._STATE_FIELDS:
@@ -96,34 +104,17 @@ class HookStateStore:
             allow_unicode=True,
             sort_keys=False,
         )
-        temporary: str | None = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(
-                prefix="hook-state-", suffix=".tmp", dir=self.path.parent
-            )
-            if os.name != "nt":
-                os.chmod(temporary, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-            if os.name != "nt":
-                os.chmod(self.path, 0o600)
+            secure_atomic_write_text(self.path, payload, root=self._root)
             return True
         except (OSError, UnicodeError):
             return False
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    pass
 
     @contextmanager
     def _exclusive_lock(self):
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_secure_directory(self.lock_path.parent, root=self._root)
+        if is_link_like(self.lock_path):
+            raise OSError(f"hook state lock cannot be a link: {self.lock_path}")
         if fcntl is not None:
             fd = os.open(
                 self.lock_path,

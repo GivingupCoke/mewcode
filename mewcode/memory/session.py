@@ -6,11 +6,9 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import random
 import re
 import string
-import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -23,6 +21,14 @@ from mewcode.conversation import (
     Message,
     ToolResultBlock,
     ToolUseBlock,
+)
+from mewcode.path_security import (
+    absolute_path,
+    ensure_secure_directory,
+    secure_append_text,
+    secure_atomic_write_text,
+    secure_read_text,
+    secure_unlink,
 )
 
 SESSIONS_DIR = ".mewcode/sessions"
@@ -46,28 +52,12 @@ def _is_valid_session_id(session_id: str) -> bool:
     }
 
 
-def _ensure_private_directory(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        os.chmod(path, 0o700)
+def _ensure_private_directory(path: Path, *, root: Path) -> None:
+    ensure_secure_directory(path, root=root, mode=0o700)
 
 
-def _atomic_write_private(path: Path, content: str) -> None:
-    _ensure_private_directory(path.parent)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        if os.name != "nt":
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            file.write(content)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary_path, path)
-        if os.name != "nt":
-            os.chmod(path, 0o600)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+def _atomic_write_private(path: Path, content: str, *, root: Path) -> None:
+    secure_atomic_write_text(path, content, root=root, mode=0o600)
 
 
 def build_time_gap_message(last_active: datetime) -> Message | None:
@@ -433,6 +423,9 @@ def validate_message_chain(records: list[SessionRecord]) -> int:
 @dataclass
 class SessionMeta:
     id: str
+    repository_root: str = ""
+    workspace_root: str = ""
+    managed_worktree_id: str | None = None
     title: str = ""
     summary: str = ""
     message_count: int = 0
@@ -442,9 +435,12 @@ class SessionMeta:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_active: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, root: Path | None = None) -> None:
         data = {
             "id": self.id,
+            "repository_root": self.repository_root,
+            "workspace_root": self.workspace_root,
+            "managed_worktree_id": self.managed_worktree_id,
             "title": self.title,
             "summary": self.summary,
             "message_count": self.message_count,
@@ -454,17 +450,28 @@ class SessionMeta:
             "created_at": self.created_at.isoformat(),
             "last_active": self.last_active.isoformat(),
         }
-        _atomic_write_private(path, json.dumps(data, ensure_ascii=False, indent=2))
+        candidate = absolute_path(path)
+        security_root = absolute_path(root) if root is not None else Path(candidate.anchor)
+        _atomic_write_private(
+            candidate,
+            json.dumps(data, ensure_ascii=False, indent=2),
+            root=security_root,
+        )
 
     @classmethod
-    def load(cls, path: Path) -> SessionMeta | None:
+    def load(cls, path: Path, *, root: Path | None = None) -> SessionMeta | None:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            candidate = absolute_path(path)
+            security_root = absolute_path(root) if root is not None else Path(candidate.anchor)
+            data = json.loads(secure_read_text(candidate, root=security_root))
             total_tokens = int(data.get("total_tokens", 0))
             input_tokens = int(data.get("input_tokens", total_tokens))
             output_tokens = int(data.get("output_tokens", 0))
             return cls(
                 id=data["id"],
+                repository_root=data.get("repository_root", ""),
+                workspace_root=data.get("workspace_root", ""),
+                managed_worktree_id=data.get("managed_worktree_id"),
                 title=data.get("title", ""),
                 summary=data.get("summary", ""),
                 message_count=data.get("message_count", 0),
@@ -495,6 +502,7 @@ class Session:
         self._file = file
         self.meta = meta
         self._sessions_dir = sessions_dir
+        self._security_root = sessions_dir.parent.parent
 
     def append(self, message: Message) -> None:
         """Append an observational JSONL record and update catalog metadata.
@@ -529,16 +537,12 @@ class Session:
         try:
             target = self._file
             if target is None:
-                jsonl_path = self._sessions_dir / f"{self.session_id}.jsonl"
-                descriptor = os.open(
-                    jsonl_path,
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                    0o600,
+                secure_append_text(
+                    self._sessions_dir / f"{self.session_id}.jsonl",
+                    "".join(record.to_jsonl() + "\n" for record in records),
+                    root=self._security_root,
                 )
-                if os.name != "nt":
-                    os.fchmod(descriptor, 0o600)
-                owned_file = os.fdopen(descriptor, "a", encoding="utf-8")
-                target = owned_file
+                return
             for record in records:
                 target.write(record.to_jsonl() + "\n")
             target.flush()
@@ -550,7 +554,10 @@ class Session:
 
     def _save_meta(self) -> None:
         try:
-            self.meta.save(self._sessions_dir / f"{self.session_id}.meta")
+            self.meta.save(
+                self._sessions_dir / f"{self.session_id}.meta",
+                root=self._security_root,
+            )
         except OSError as exc:
             log.warning("Unable to update session catalog metadata: %s", exc)
 
@@ -619,14 +626,34 @@ def _generate_session_id() -> str:
 
 
 class SessionManager:
-    def __init__(self, work_dir: str) -> None:
-        self._sessions_dir = Path(work_dir) / SESSIONS_DIR
-        _ensure_private_directory(self._sessions_dir)
+    def __init__(
+        self,
+        work_dir: str,
+        *,
+        repository_root: str | Path | None = None,
+        managed_worktree_id: str | None = None,
+    ) -> None:
+        workspace_root = absolute_path(work_dir)
+        self._sessions_dir = workspace_root / SESSIONS_DIR
+        self._repository_root = str(
+            Path(repository_root or workspace_root).expanduser().resolve()
+        )
+        self._workspace_root = str(workspace_root)
+        self._managed_worktree_id = managed_worktree_id
+        _ensure_private_directory(self._sessions_dir, root=workspace_root)
 
     def create(self) -> Session:
         session_id = _generate_session_id()
-        meta = SessionMeta(id=session_id)
-        meta.save(self._sessions_dir / f"{session_id}.meta")
+        meta = SessionMeta(
+            id=session_id,
+            repository_root=self._repository_root,
+            workspace_root=self._workspace_root,
+            managed_worktree_id=self._managed_worktree_id,
+        )
+        meta.save(
+            self._sessions_dir / f"{session_id}.meta",
+            root=Path(self._workspace_root),
+        )
         return Session(
             session_id=session_id,
             file=None,
@@ -637,7 +664,7 @@ class SessionManager:
     def list(self) -> list[SessionMeta]:
         metas: list[SessionMeta] = []
         for meta_path in self._sessions_dir.glob("*.meta"):
-            meta = SessionMeta.load(meta_path)
+            meta = SessionMeta.load(meta_path, root=Path(self._workspace_root))
             if meta is not None:
                 metas.append(meta)
         metas.sort(key=lambda m: m.last_active, reverse=True)
@@ -647,9 +674,18 @@ class SessionManager:
         if not _is_valid_session_id(session_id):
             return None
         meta_path = self._sessions_dir / f"{session_id}.meta"
-        meta = SessionMeta.load(meta_path)
+        meta = SessionMeta.load(meta_path, root=Path(self._workspace_root))
         if meta is None:
             return None
+        if meta.workspace_root:
+            try:
+                recorded_workspace = str(
+                    Path(meta.workspace_root).expanduser().resolve()
+                )
+            except OSError:
+                return None
+            if recorded_workspace != self._workspace_root:
+                return None
         session = Session(
             session_id=session_id,
             file=None,
@@ -670,12 +706,12 @@ class SessionManager:
         meta_path = self._sessions_dir / f"{session_id}.meta"
 
         deleted = False
-        if jsonl_path.exists():
-            jsonl_path.unlink()
-            deleted = True
-        if meta_path.exists():
-            meta_path.unlink()
-            deleted = True
+        deleted = secure_unlink(
+            jsonl_path, root=Path(self._workspace_root)
+        ) or deleted
+        deleted = secure_unlink(
+            meta_path, root=Path(self._workspace_root)
+        ) or deleted
         return deleted
 
     def cleanup(self, max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
@@ -693,7 +729,7 @@ class SessionManager:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
         expired: list[str] = []
         for meta_path in list(self._sessions_dir.glob("*.meta")):
-            meta = SessionMeta.load(meta_path)
+            meta = SessionMeta.load(meta_path, root=Path(self._workspace_root))
             if (
                 meta is not None
                 and _is_valid_session_id(meta.id)

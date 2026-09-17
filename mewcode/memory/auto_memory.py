@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from mewcode.conversation import ConversationManager, Message
+from mewcode.path_security import (
+    absolute_path,
+    ensure_secure_directory,
+    secure_atomic_write_text,
+    secure_read_text,
+)
 
 USER_MEMORIES_RELPATH = ".mewcode/memories.md"
 PROJECT_MEMORIES_RELPATH = ".mewcode/memories.md"
@@ -39,35 +43,30 @@ _PROJECT_LEVEL_HEADERS = {"项目知识", "参考资料"}
 _ALL_HEADERS = _USER_LEVEL_HEADERS | _PROJECT_LEVEL_HEADERS
 
 
-def _ensure_private_directory(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        os.chmod(path, 0o700)
+def _ensure_private_directory(path: Path, *, root: Path) -> None:
+    ensure_secure_directory(path, root=root, mode=0o700)
 
 
-def _atomic_write_private(path: Path, content: str) -> None:
-    _ensure_private_directory(path.parent)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        if os.name != "nt":
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            file.write(content)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary_path, path)
-        if os.name != "nt":
-            os.chmod(path, 0o600)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+def _atomic_write_private(path: Path, content: str, *, root: Path) -> None:
+    secure_atomic_write_text(path, content, root=root, mode=0o600)
 
 
 class MemoryManager:
     def __init__(self, project_root: str) -> None:
-        self._user_path = Path.home() / USER_MEMORIES_RELPATH
-        self._project_path = Path(project_root) / PROJECT_MEMORIES_RELPATH
+        self._user_root = absolute_path(Path.home())
+        self._project_root = absolute_path(project_root)
+        self._user_path = self._user_root / USER_MEMORIES_RELPATH
+        self._project_path = self._project_root / PROJECT_MEMORIES_RELPATH
         self._extracted_message_ids: dict[str, set[str]] = {}
+
+    def _root_for(self, path: Path) -> Path:
+        return self._project_root if absolute_path(path).is_relative_to(self._project_root) else self._user_root
+
+    def _read(self, path: Path) -> str:
+        return secure_read_text(path, root=self._root_for(path))
+
+    def _write(self, path: Path, content: str) -> None:
+        _atomic_write_private(path, content, root=self._root_for(path))
 
     @property
     def user_path(self) -> Path:
@@ -100,15 +99,19 @@ class MemoryManager:
     def load(self) -> str:
         sections: list[str] = []
 
-        if self._user_path.exists():
-            content = self._user_path.read_text(encoding="utf-8").strip()
+        try:
+            content = self._read(self._user_path).strip()
             if content:
                 sections.append(content)
+        except (OSError, UnicodeError):
+            pass
 
-        if self._project_path.exists():
-            content = self._project_path.read_text(encoding="utf-8").strip()
+        try:
+            content = self._read(self._project_path).strip()
             if content:
                 sections.append(content)
+        except (OSError, UnicodeError):
+            pass
 
         return "\n\n".join(sections)
 
@@ -245,10 +248,12 @@ class MemoryManager:
     def _load_sections(self) -> dict[str, list[str]]:
         sections: dict[str, list[str]] = {header: [] for header in _ALL_HEADERS}
         for path in (self._user_path, self._project_path):
-            if not path.exists():
+            try:
+                content = self._read(path)
+            except (OSError, UnicodeError):
                 continue
             current = ""
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in content.splitlines():
                 if line.startswith("### "):
                     current = line[4:].strip()
                 elif current in sections and line.startswith("- "):
@@ -259,9 +264,9 @@ class MemoryManager:
         user_content = self._render_sections(sections, _USER_LEVEL_HEADERS)
         project_content = self._render_sections(sections, _PROJECT_LEVEL_HEADERS)
         if user_content:
-            _atomic_write_private(self._user_path, user_content)
+            self._write(self._user_path, user_content)
         if project_content:
-            _atomic_write_private(self._project_path, project_content)
+            self._write(self._project_path, project_content)
 
     @staticmethod
     def _render_sections(
@@ -298,12 +303,12 @@ class MemoryManager:
             )
 
         if user_sections:
-            _atomic_write_private(
+            self._write(
                 self._user_path, "\n".join(user_sections).strip() + "\n"
             )
 
         if project_sections:
-            _atomic_write_private(
+            self._write(
                 self._project_path, "\n".join(project_sections).strip() + "\n"
             )
 
@@ -338,23 +343,29 @@ class MemoryManager:
 
 
     def clear(self) -> None:
-        if self._user_path.exists():
-            _atomic_write_private(self._user_path, "")
-        if self._project_path.exists():
-            _atomic_write_private(self._project_path, "")
+        for path in (self._user_path, self._project_path):
+            try:
+                self._read(path)
+            except (OSError, UnicodeError):
+                continue
+            self._write(path, "")
 
     def get_display_text(self) -> str:
         parts: list[str] = []
 
-        if self._user_path.exists():
-            content = self._user_path.read_text(encoding="utf-8").strip()
+        try:
+            content = self._read(self._user_path).strip()
             if content:
                 parts.append(f"[用户级] {self._user_path}\n{content}")
+        except (OSError, UnicodeError):
+            pass
 
-        if self._project_path.exists():
-            content = self._project_path.read_text(encoding="utf-8").strip()
+        try:
+            content = self._read(self._project_path).strip()
             if content:
                 parts.append(f"[项目级] {self._project_path}\n{content}")
+        except (OSError, UnicodeError):
+            pass
 
         if not parts:
             return "当前没有任何自动记忆。"

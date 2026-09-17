@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -26,6 +25,13 @@ try:  # Native Windows: lock one byte in the stable sidecar file.
 except ImportError:  # pragma: no cover - exercised only on non-Windows hosts.
     msvcrt = None
 
+from mewcode.path_security import (
+    absolute_path,
+    ensure_secure_directory,
+    is_link_like,
+    secure_atomic_write_text,
+    secure_read_text,
+)
 from mewcode.permissions.modes import DecisionEffect, PermissionMode
 
 # MCP approval values use the same public vocabulary as ordinary tools.
@@ -326,13 +332,12 @@ class MCPServerTrustStore:
     """User-owned first-connection trust bound to the MCP connection target."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path or (Path.home() / ".mewcode" / "mcp-trust.yaml"))
+        self.path = absolute_path(path or (Path.home() / ".mewcode" / "mcp-trust.yaml"))
+        self._root = absolute_path(Path.home() if path is None else self.path.parent)
 
     def load_trusted(self) -> set[MCPServerIdentity]:
-        if not self.path.is_file():
-            return set()
         try:
-            raw = yaml.safe_load(self.path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(secure_read_text(self.path, root=self._root))
         except (OSError, UnicodeError, yaml.YAMLError):
             return set()
         entries = raw.get("servers", []) if isinstance(raw, dict) else []
@@ -375,25 +380,10 @@ class MCPServerTrustStore:
             allow_unicode=True,
             sort_keys=False,
         )
-        temporary: str | None = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(
-                prefix="mcp-trust-", suffix=".tmp", dir=self.path.parent
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            secure_atomic_write_text(self.path, payload, root=self._root)
         except OSError:
             return False
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    pass
         return True
 
 
@@ -401,13 +391,12 @@ class MCPRuleStore:
     """User-owned persistent MCP approvals; arguments and credentials are never stored."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path or (Path.home() / ".mewcode" / "mcp-rules.yaml"))
+        self.path = absolute_path(path or (Path.home() / ".mewcode" / "mcp-rules.yaml"))
+        self._root = absolute_path(Path.home() if path is None else self.path.parent)
 
     def load_allowed(self) -> set[MCPToolIdentity]:
-        if not self.path.is_file():
-            return set()
         try:
-            raw = yaml.safe_load(self.path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(secure_read_text(self.path, root=self._root))
         except (OSError, UnicodeError, yaml.YAMLError):
             return set()
         if not isinstance(raw, dict) or raw.get("version") != 2:
@@ -458,25 +447,10 @@ class MCPRuleStore:
             allow_unicode=True,
             sort_keys=False,
         )
-        temporary: str | None = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(
-                prefix="mcp-rules-", suffix=".tmp", dir=self.path.parent
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            secure_atomic_write_text(self.path, payload, root=self._root)
         except OSError:
             return False
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    pass
         return True
 
 
@@ -522,7 +496,8 @@ class MCPStateStore:
             raise TypeError("trust_path and legacy_trust_path are aliases")
         if rules_path is not None and legacy_rules_path is not None:
             raise TypeError("rules_path and legacy_rules_path are aliases")
-        self.path = Path(path or (Path.home() / ".mewcode" / "mcp-state.yaml"))
+        self.path = absolute_path(path or (Path.home() / ".mewcode" / "mcp-state.yaml"))
+        self._root = absolute_path(Path.home() if path is None else self.path.parent)
         self.legacy_trust_path = Path(
             legacy_trust_path
             or trust_path
@@ -593,10 +568,8 @@ class MCPStateStore:
         # present.  Both must fail closed instead of enabling legacy fallback.
         if not os.path.lexists(self.path):
             return False, True, set(), set()
-        if not self.path.is_file():
-            return True, False, set(), set()
         try:
-            raw = yaml.safe_load(self.path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(secure_read_text(self.path, root=self._root))
         except (OSError, UnicodeError, yaml.YAMLError):
             return True, False, set(), set()
         if not isinstance(raw, dict):
@@ -686,35 +659,10 @@ class MCPStateStore:
             allow_unicode=True,
             sort_keys=False,
         )
-        temporary: str | None = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(
-                prefix="mcp-state-", suffix=".tmp", dir=self.path.parent
-            )
-            if os.name != "nt":
-                try:
-                    os.chmod(temporary, 0o600)
-                except OSError:
-                    pass
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-            if os.name != "nt":
-                try:
-                    os.chmod(self.path, 0o600)
-                except OSError:
-                    pass
+            secure_atomic_write_text(self.path, payload, root=self._root)
         except (OSError, UnicodeError):
             return False
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    pass
         return True
 
     @contextmanager
@@ -726,8 +674,10 @@ class MCPStateStore:
         implementation; native Windows uses ``msvcrt.locking``.  The final
         process-local fallback only applies to unsupported hosts.
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_secure_directory(self.path.parent, root=self._root)
         lock_path = self.path.with_name(self.path.name + ".lock")
+        if is_link_like(lock_path):
+            raise OSError(f"MCP state lock cannot be a link: {lock_path}")
         if fcntl is not None:
             flags = os.O_RDWR | os.O_CREAT
             nofollow = getattr(os, "O_NOFOLLOW", 0)

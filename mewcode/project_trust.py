@@ -5,10 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from mewcode.path_security import (
+    absolute_path,
+    ensure_no_link_components,
+    is_link_like,
+    secure_atomic_write_text,
+    secure_read_bytes,
+    secure_read_text,
+)
 
 
 class UntrustedProjectError(RuntimeError):
@@ -43,7 +51,15 @@ def _trust_files(root: Path) -> list[Path]:
     candidates = {root / relative for relative in _TRUST_SURFACES}
     for pattern in _TRUST_GLOBS:
         candidates.update(root.glob(pattern))
-    return sorted((p for p in candidates if p.is_file()), key=lambda p: str(p))
+    trusted: list[Path] = []
+    for path in candidates:
+        try:
+            ensure_no_link_components(path, root=root, allow_missing=False)
+            if not is_link_like(path) and path.is_file():
+                trusted.append(path)
+        except OSError:
+            continue
+    return sorted(trusted, key=str)
 
 
 def project_requires_trust(project_root: str | Path) -> bool:
@@ -56,7 +72,9 @@ def project_trust_inventory(project_root: str | Path) -> dict[str, str]:
     inventory: dict[str, str] = {}
     for path in _trust_files(root):
         relative = path.relative_to(root).as_posix()
-        inventory[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        inventory[relative] = hashlib.sha256(
+            secure_read_bytes(path, root=root)
+        ).hexdigest()
     return inventory
 
 
@@ -69,7 +87,7 @@ def project_trust_manifest(project_root: str | Path) -> str:
         relative = path.relative_to(root).as_posix().encode("utf-8")
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
-        data = path.read_bytes()
+        data = secure_read_bytes(path, root=root)
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     return digest.hexdigest()
@@ -79,13 +97,14 @@ class ProjectTrustStore:
     """User-owned trust database kept outside the project repository."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path or (Path.home() / ".mewcode" / "trusted-projects.json"))
+        self.path = absolute_path(
+            path or (Path.home() / ".mewcode" / "trusted-projects.json")
+        )
+        self._root = absolute_path(Path.home() if path is None else self.path.parent)
 
     def _load(self) -> dict[str, ProjectTrustRecord]:
-        if not self.path.is_file():
-            return {}
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(secure_read_text(self.path, root=self._root))
         except (OSError, json.JSONDecodeError):
             return {}
         projects = raw.get("projects", {}) if isinstance(raw, dict) else {}
@@ -161,7 +180,6 @@ class ProjectTrustStore:
             project_trust_inventory(root),
             has_file_baseline=True,
         )
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
                 "version": 2,
@@ -176,18 +194,7 @@ class ProjectTrustStore:
             indent=2,
             sort_keys=True,
         )
-        fd, temporary = tempfile.mkstemp(
-            prefix="trusted-projects-", suffix=".tmp", dir=self.path.parent
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        secure_atomic_write_text(self.path, payload, root=self._root)
 
 
 def ensure_project_trusted(

@@ -15,6 +15,7 @@ import yaml
 from mewcode.hooks.conditions import ConditionParseError, parse_condition
 from mewcode.hooks.events import LifecycleEvent
 from mewcode.hooks.models import Action, Hook
+from mewcode.path_security import UnsafePathError, secure_read_bytes
 
 _VALID_EVENTS = {e.value for e in LifecycleEvent}
 _VALID_ACTION_TYPES = {"command", "prompt", "http"}
@@ -169,40 +170,18 @@ def load_project_hooks(project_root: str | Path) -> list[Hook]:
     root = Path(project_root).expanduser().resolve(strict=False)
     path = root / ".mewcode" / "hooks" / "hooks.yaml"
 
-    # Check directory links even when the final file is absent.  Otherwise a
-    # broken or empty link to an external directory could be silently treated
-    # as "no hooks" and become a different file on a later run.
-    for component in (path.parent.parent, path.parent):
-        if not component.is_symlink():
-            continue
-        try:
-            resolved_component = component.resolve(strict=False)
-        except (OSError, RuntimeError) as exc:
-            raise HookConfigError("Hook config symlink cannot be resolved") from exc
-        try:
-            resolved_component.relative_to(root)
-        except ValueError as exc:
-            raise HookConfigError("Hook config symlink escapes the project") from exc
-        if not resolved_component.exists():
-            raise HookConfigError("Hook config symlink target does not exist")
     if not os.path.lexists(path):
         return []
     try:
-        resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise HookConfigError(f"Hook config cannot be resolved: {path}") from exc
-    try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise HookConfigError("Hook config symlink escapes the project") from exc
-    if not resolved.is_file():
-        raise HookConfigError("Hook config path must be a regular file")
-    try:
-        data = path.read_bytes()
+        data = secure_read_bytes(path, root=root, max_bytes=MAX_HOOK_CONFIG_BYTES)
     except (OSError, UnicodeError) as exc:
-        raise HookConfigError(f"Cannot read Hook config: {path}") from exc
-    if len(data) > MAX_HOOK_CONFIG_BYTES:
-        raise HookConfigError("Hook config file is too large")
+        if "exceeds" in str(exc):
+            message = "is too large"
+        elif isinstance(exc, UnsafePathError):
+            message = "project path contains a link"
+        else:
+            message = "cannot be read"
+        raise HookConfigError(f"Hook config {message}: {path}") from exc
     try:
         raw = yaml.safe_load(data.decode("utf-8"))
     except (UnicodeError, yaml.YAMLError) as exc:

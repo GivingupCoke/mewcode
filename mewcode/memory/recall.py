@@ -12,6 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from mewcode.path_security import (
+    absolute_path,
+    ensure_no_link_components,
+    secure_read_text,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -60,12 +65,14 @@ class MemoryHeader:
     mtime_ms: int      # modification time, ms since epoch
     description: str   # frontmatter description; "" if absent
     type: str          # frontmatter type; "" if unrecognized
+    security_root: str = ""
 
 
 @dataclass
 class RelevantMemory:
     path: str
     mtime_ms: int
+    security_root: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -148,20 +155,28 @@ def scan_memory_files(memory_dir: Path, scope: str) -> list[MemoryHeader]:
     from each, and return a header list sorted newest-first, capped at
     MAX_MEMORY_FILES.
     """
-    if not memory_dir.is_dir():
+    memory_dir = absolute_path(memory_dir)
+    security_root = (
+        memory_dir.parent.parent
+        if memory_dir.parent.name == ".mewcode"
+        else memory_dir.parent
+    )
+    try:
+        ensure_no_link_components(memory_dir, root=security_root, allow_missing=False)
+    except OSError:
         return []
 
     md_files: list[Path] = []
     try:
         for fp in memory_dir.rglob("*.md"):
-            if fp.is_file() and fp.name != ENTRYPOINT_NAME:
+            if fp.name != ENTRYPOINT_NAME:
                 md_files.append(fp)
     except OSError:
         return []
 
     results: list[MemoryHeader] = []
     for fp in md_files:
-        hdr = _read_memory_header(fp, memory_dir, scope)
+        hdr = _read_memory_header(fp, memory_dir, scope, security_root)
         if hdr is not None:
             results.append(hdr)
 
@@ -173,22 +188,25 @@ def scan_memory_files(memory_dir: Path, scope: str) -> list[MemoryHeader]:
 
 
 def _read_memory_header(
-    file_path: Path, memory_dir: Path, scope: str
+    file_path: Path, memory_dir: Path, scope: str, security_root: Path
 ) -> MemoryHeader | None:
     try:
-        mtime_ms = int(file_path.stat().st_mtime * 1000)
+        ensure_no_link_components(
+            file_path, root=security_root, allow_missing=False
+        )
+        mtime_ms = int(file_path.stat(follow_symlinks=False).st_mtime * 1000)
     except OSError:
         return None
 
     # Read first FRONTMATTER_MAX_LINES for frontmatter parsing.
     try:
-        lines: list[str] = []
-        with file_path.open(encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if i >= FRONTMATTER_MAX_LINES:
-                    break
-                lines.append(line)
-        content = "".join(lines)
+        content = "".join(
+            secure_read_text(
+                file_path,
+                root=security_root,
+                errors="replace",
+            ).splitlines(keepends=True)[:FRONTMATTER_MAX_LINES]
+        )
     except OSError:
         return None
 
@@ -200,11 +218,12 @@ def _read_memory_header(
 
     return MemoryHeader(
         filename=rel,
-        file_path=str(file_path.resolve()),
+        file_path=str(absolute_path(file_path)),
         scope=scope,
         mtime_ms=mtime_ms,
         description=fm["description"],
         type=fm["type"],
+        security_root=str(security_root),
     )
 
 
@@ -274,7 +293,13 @@ async def find_relevant_memories(
     for fn in selected_filenames:
         m = by_key.get(fn)
         if m is not None:
-            result.append(RelevantMemory(path=m.file_path, mtime_ms=m.mtime_ms))
+            result.append(
+                RelevantMemory(
+                    path=m.file_path,
+                    mtime_ms=m.mtime_ms,
+                    security_root=m.security_root,
+                )
+            )
     return result
 
 
@@ -345,8 +370,10 @@ def render_reminder(memories: list[RelevantMemory]) -> str:
     parts.append("The following relevant memories from prior conversations may help:\n")
     for mem in memories:
         try:
-            content = Path(mem.path).read_text(encoding="utf-8")
-        except OSError:
+            candidate = absolute_path(mem.path)
+            root = Path(mem.security_root) if mem.security_root else Path(candidate.anchor)
+            content = secure_read_text(candidate, root=root)
+        except (OSError, UnicodeError):
             continue  # skip unreadable files
         basename = Path(mem.path).name
         parts.append(f"## Memory: {basename} (saved {memory_age(mem.mtime_ms)})\n")

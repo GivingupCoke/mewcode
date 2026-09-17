@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -20,6 +18,14 @@ from mewcode.conversation import (
     Message,
     ToolResultBlock,
     estimate_tokens,
+)
+from mewcode.path_security import (
+    absolute_path,
+    ensure_no_link_components,
+    ensure_secure_directory,
+    secure_append_text,
+    secure_atomic_write_text,
+    secure_read_text,
 )
 
 # ---------------------------------------------------------------------------
@@ -119,38 +125,41 @@ def append_replacement_records(
         return
     session_dir = _ensure_private_directory(session_dir)
     path = session_dir / REPLACEMENT_RECORDS_FILENAME
-    descriptor = os.open(
+    secure_append_text(
         path,
-        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-        0o600,
+        "".join(
+            json.dumps(
+                {
+                    "kind": record.kind,
+                    "tool_use_id": record.tool_use_id,
+                    "replacement": record.replacement,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            for record in records
+        ),
+        root=Path(session_dir.anchor),
     )
-    if os.name != "nt":
-        os.fchmod(descriptor, 0o600)
-    with os.fdopen(descriptor, "a", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps({
-                "kind": r.kind,
-                "tool_use_id": r.tool_use_id,
-                "replacement": r.replacement,
-            }, ensure_ascii=False) + "\n")
 
 
 def load_replacement_records(session_dir: Path) -> list[ContentReplacementRecord]:
     path = session_dir / REPLACEMENT_RECORDS_FILENAME
-    if not path.exists():
+    try:
+        content = secure_read_text(path, root=Path(session_dir.anchor))
+    except (OSError, UnicodeError):
         return []
     out: list[ContentReplacementRecord] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            out.append(ContentReplacementRecord(
-                kind=obj.get("kind", "tool-result"),
-                tool_use_id=obj["tool_use_id"],
-                replacement=obj["replacement"],
-            ))
+    for line in content.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        out.append(ContentReplacementRecord(
+            kind=obj.get("kind", "tool-result"),
+            tool_use_id=obj["tool_use_id"],
+            replacement=obj["replacement"],
+        ))
     return out
 
 
@@ -179,26 +188,30 @@ def reconstruct_replacement_state(
 # Session 目录管理
 # ---------------------------------------------------------------------------
 
-def _ensure_private_directory(path: Path) -> Path:
-    path = path.expanduser().resolve(strict=False)
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        os.chmod(path, 0o700)
-    return path
+def _ensure_private_directory(path: Path, *, root: Path | None = None) -> Path:
+    candidate = absolute_path(path)
+    security_root = absolute_path(root) if root is not None else Path(candidate.anchor)
+    return ensure_secure_directory(candidate, root=security_root, mode=0o700)
 
 
 def ensure_session_dir(work_dir: str, session_id: str | None = None) -> Path:
-    session_dir = Path(work_dir) / SESSION_SUBDIR
+    root = absolute_path(work_dir)
+    session_dir = root / SESSION_SUBDIR
     if session_id:
         session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
         session_dir /= session_key
-    return _ensure_private_directory(session_dir)
+    return _ensure_private_directory(session_dir, root=root)
 
 
 def cleanup_tool_results(session_dir: Path) -> None:
-    if session_dir.exists():
-        shutil.rmtree(session_dir)
-        _ensure_private_directory(session_dir)
+    candidate = absolute_path(session_dir)
+    root = Path(candidate.anchor)
+    try:
+        ensure_no_link_components(candidate, root=root, allow_missing=False)
+    except FileNotFoundError:
+        return
+    shutil.rmtree(candidate)
+    _ensure_private_directory(candidate, root=root)
 
 
 # ---------------------------------------------------------------------------
@@ -212,22 +225,11 @@ def persist_tool_result(tool_use_id: str, content: str, session_dir: Path) -> Pa
     digest.update(b"\0")
     digest.update(content.encode("utf-8", errors="surrogatepass"))
     file_path = session_dir / f"{digest.hexdigest()}.txt"
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".tool-result-", dir=session_dir
+    secure_atomic_write_text(
+        file_path,
+        content,
+        root=Path(session_dir.anchor),
     )
-    temporary_path = Path(temporary_name)
-    try:
-        if os.name != "nt":
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary_path, file_path)
-        if os.name != "nt":
-            os.chmod(file_path, 0o600)
-    finally:
-        temporary_path.unlink(missing_ok=True)
     return file_path
 
 
@@ -357,7 +359,18 @@ def _apply_tool_result_budget_grouped(
             if tr.tool_use_id in state.replacements:
                 replacement = state.replacements[tr.tool_use_id]
                 persisted_path = _persisted_preview_path(replacement, session_dir)
-                if persisted_path is not None and not persisted_path.is_file():
+                persisted_missing = False
+                if persisted_path is not None:
+                    try:
+                        ensure_no_link_components(
+                            persisted_path,
+                            root=session_dir,
+                            allow_missing=False,
+                        )
+                        persisted_missing = not persisted_path.is_file()
+                    except OSError:
+                        persisted_missing = True
+                if persisted_path is not None and persisted_missing:
                     persisted_path = persist_tool_result(
                         tr.tool_use_id, tr.content, session_dir
                     )

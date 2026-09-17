@@ -16,6 +16,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
+from mewcode.path_security import (
+    absolute_path,
+    ensure_no_link_components,
+    is_link_like,
+    secure_atomic_write_text,
+    secure_read_text,
+)
+
 if TYPE_CHECKING:
     from mewcode.shell_analysis import ShellAnalysis, ShellAst, ShellDialect
 
@@ -277,11 +285,17 @@ def extract_path_targets(tool_name: str, arguments: dict[str, Any]) -> list[str]
     ]
 
 
+def _managed_root(path: Path) -> Path:
+    candidate = absolute_path(path)
+    for parent in candidate.parents:
+        if parent.name == ".mewcode":
+            return parent.parent
+    return candidate.parent
+
+
 def _load_rules_file(path: Path) -> list[Rule]:
-    if not path.is_file():
-        return []
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(secure_read_text(path, root=_managed_root(path)))
     except (yaml.YAMLError, OSError):
         return []
     if not isinstance(raw, list):
@@ -302,12 +316,14 @@ def _load_rules_file(path: Path) -> list[Rule]:
 
 
 def _load_exec_rules_file(path: Path) -> list[PrefixRule]:
-    if not path.is_file():
-        return []
     try:
-        if path.stat().st_size > _MAX_POLICY_BYTES:
-            return []
-        return parse_exec_policy(path.read_text(encoding="utf-8"))
+        return parse_exec_policy(
+            secure_read_text(
+                path,
+                root=_managed_root(path),
+                max_bytes=_MAX_POLICY_BYTES,
+            )
+        )
     except (OSError, UnicodeError, ValueError):
         return []
 
@@ -315,15 +331,20 @@ def _load_exec_rules_file(path: Path) -> list[PrefixRule]:
 def _load_exec_rules_dir(
     path: Path | None, *, exclude: Path | None = None
 ) -> list[PrefixRule]:
-    if path is None or not path.is_dir():
+    if path is None:
         return []
     excluded = _canonical_path(exclude) if exclude is not None else None
     rules: list[PrefixRule] = []
     try:
+        ensure_no_link_components(
+            path, root=_managed_root(path), allow_missing=False
+        )
         candidates = sorted(path.glob("*.rules"))
     except OSError:
         return []
     for candidate in candidates:
+        if is_link_like(candidate):
+            continue
         if excluded is not None and _canonical_path(candidate) == excluded:
             continue
         rules.extend(_load_exec_rules_file(candidate))
@@ -407,6 +428,15 @@ class RuleEngine:
                 return path.parent.parent.resolve(strict=False)
         return None
 
+    def derive_for_worktree(self, worktree_root: str | Path) -> RuleEngine:
+        """Use the checkout's shared rules while retaining source-local policy."""
+
+        root = Path(worktree_root)
+        return RuleEngine(
+            project_rules_path=root / ".mewcode" / "permissions.yaml",
+            local_rules_path=self._local_path,
+        )
+
     def _load_tiers(self) -> list[list[PolicyRule]]:
         project_rules: list[PolicyRule] = (
             _load_rules_file(self._project_path) if self._project_path else []
@@ -465,27 +495,19 @@ class RuleEngine:
     def append_local_rule(self, rule: Rule) -> bool:
         if self._local_path is None:
             return False
-        try:
-            self._local_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return False
         existing = _load_rules_file(self._local_path)
         existing.append(rule)
         entries = [
             {"rule": f"{r.tool_name}({r.pattern})", "effect": r.effect}
             for r in existing
         ]
-        temporary = self._local_path.with_suffix(".yaml.tmp")
         try:
-            temporary.write_text(
-                yaml.dump(entries, allow_unicode=True), encoding="utf-8"
+            secure_atomic_write_text(
+                self._local_path,
+                yaml.dump(entries, allow_unicode=True),
+                root=_managed_root(self._local_path),
             )
-            temporary.replace(self._local_path)
         except OSError:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
             return False
         return True
 
@@ -493,9 +515,12 @@ class RuleEngine:
         if self._local_exec_path is None:
             return False
         existing = _load_exec_rules_file(self._local_exec_path)
-        if self._local_exec_path.exists() and not existing:
+        if os.path.lexists(self._local_exec_path) and not existing:
             try:
-                if self._local_exec_path.read_text(encoding="utf-8").strip():
+                if secure_read_text(
+                    self._local_exec_path,
+                    root=_managed_root(self._local_exec_path),
+                ).strip():
                     return False
             except (OSError, UnicodeError):
                 return False
@@ -503,13 +528,11 @@ class RuleEngine:
             return True
         existing.append(rule)
         try:
-            self._local_exec_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return False
-        temporary = self._local_exec_path.with_suffix(".rules.tmp")
-        try:
-            temporary.write_text(_serialize_prefix_rules(existing), encoding="utf-8")
-            temporary.replace(self._local_exec_path)
+            secure_atomic_write_text(
+                self._local_exec_path,
+                _serialize_prefix_rules(existing),
+                root=_managed_root(self._local_exec_path),
+            )
         except OSError:
             return False
         return True
@@ -520,6 +543,9 @@ class RuleEngine:
             if path is None:
                 continue
             configured = True
-            if path.exists():
-                path.write_text("", encoding="utf-8")
+            if os.path.lexists(path):
+                try:
+                    secure_atomic_write_text(path, "", root=_managed_root(path))
+                except OSError:
+                    return False
         return configured

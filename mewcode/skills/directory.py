@@ -9,10 +9,15 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any, Callable, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable
 
 from pydantic import BaseModel
 
+from mewcode.path_security import (
+    ensure_no_link_components,
+    is_link_like,
+    secure_read_text,
+)
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolResult
 
@@ -25,7 +30,8 @@ log = logging.getLogger(__name__)
 
 def parse_tool_json(path: Path) -> list[dict[str, Any]]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        root = path.parent.parent if path.parent != path.parent.parent else path.parent
+        raw = json.loads(secure_read_text(path, root=root))
     except (OSError, json.JSONDecodeError) as e:
         log.warning("Failed to parse tool.json at %s: %s", path, e)
         return []
@@ -43,7 +49,11 @@ def load_tool_implementation(
     references_dir: Path, tool_name: str
 ) -> Callable[..., Any] | None:
     script = references_dir / f"{tool_name}.py"
-    if not script.is_file():
+    try:
+        ensure_no_link_components(
+            script, root=references_dir.parent, allow_missing=False
+        )
+    except OSError:
         return None
 
     module_name = f"mewcode_skill_tool_{tool_name}"
@@ -179,7 +189,11 @@ def register_skill_tools(
     process_executor: ProcessExecutor | None = None,
 ) -> int:
     tool_json_path = skill_dir / "tool.json"
-    if not tool_json_path.is_file():
+    try:
+        ensure_no_link_components(
+            tool_json_path, root=skill_dir.parent, allow_missing=False
+        )
+    except OSError:
         return 0
 
     schemas = parse_tool_json(tool_json_path)
@@ -201,7 +215,13 @@ def register_skill_tools(
         # Python skill code is always a child-process payload. Registration
         # must never import untrusted code into the Agent process.
         impl = None
-        if not (references_dir.is_dir() and script and script.is_file()):
+        if not (
+            references_dir.is_dir()
+            and not is_link_like(references_dir)
+            and script
+            and script.is_file()
+            and not is_link_like(script)
+        ):
             log.warning("No implementation for tool '%s' in %s", tool_name, references_dir)
 
         tool = SkillCustomTool(

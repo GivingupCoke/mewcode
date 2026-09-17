@@ -10,6 +10,8 @@ from pathlib import Path
 
 import yaml
 
+from mewcode.path_security import secure_read_text
+
 log = logging.getLogger(__name__)
 
 VALID_MODELS = {"inherit", "sonnet", "opus", "haiku", ""}
@@ -98,9 +100,13 @@ def _validate_agent_meta(meta: dict, source: str = "") -> None:
         )
 
 
-def parse_agent_file(path: Path) -> AgentDef:
+def parse_agent_file(path: Path, *, security_root: Path | None = None) -> AgentDef:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = (
+            secure_read_text(path, root=security_root)
+            if security_root is not None
+            else path.read_text(encoding="utf-8")
+        )
     except OSError as e:
         raise AgentParseError(f"Cannot read agent file {path}: {e}") from e
 

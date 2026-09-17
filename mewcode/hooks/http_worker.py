@@ -9,6 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from mewcode.path_security import secure_read_text
+
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 _MAX_TIMEOUT = 120
 _MAX_RESPONSE = 64 * 1024
@@ -72,7 +74,10 @@ def main() -> int:
         print("expected one payload path", file=sys.stderr)
         return 2
     try:
-        payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        payload_path = Path(sys.argv[1])
+        payload = json.loads(
+            secure_read_text(payload_path, root=payload_path.parent)
+        )
         print(json.dumps(_execute(payload)))
         return 0
     except Exception as error:

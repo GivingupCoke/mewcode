@@ -15,8 +15,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .requests import RequestHistoryMixin
+from mewcode.path_security import (
+    ensure_secure_directory,
+    is_link_like,
+    secure_read_bytes,
+    secure_read_text,
+)
+
 from .locking import HistoryLock
+from .requests import RequestHistoryMixin
 
 log = logging.getLogger(__name__)
 
@@ -124,17 +131,17 @@ class _HistoryCoordinator(RequestHistoryMixin):
             if storage_root is not None
             else self.workspace_root / ".mewcode"
         )
-        if root_candidate.is_symlink():
+        if is_link_like(root_candidate):
             raise ValueError("history storage root cannot be a symbolic link")
         root = root_candidate.resolve(strict=False)
         history_root = root / "file-history"
         session_candidate = history_root / session_id
-        if history_root.is_symlink() or session_candidate.is_symlink():
+        if is_link_like(history_root) or is_link_like(session_candidate):
             raise ValueError("history storage path cannot be a symbolic link")
         self.session_dir = session_candidate.resolve(strict=False)
         if self.session_dir == root or not self.session_dir.is_relative_to(root):
             raise ValueError("history storage escaped its managed root")
-        self.session_dir.mkdir(parents=True, exist_ok=True)
+        ensure_secure_directory(self.session_dir, root=root)
         self.state_path = self.session_dir / "state.json"
         self._lock = threading.RLock()
         self._scopes: dict[str, _ScopeState] = {}
@@ -200,7 +207,9 @@ class _HistoryCoordinator(RequestHistoryMixin):
 
     def _load_state(self) -> None:
         try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            raw = json.loads(
+                secure_read_text(self.state_path, root=self.session_dir)
+            )
         except FileNotFoundError:
             return
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -504,10 +513,10 @@ class _HistoryCoordinator(RequestHistoryMixin):
 
     def _verify_backup_integrity(self, backup: Backup) -> bytes:
         payload = Path(self._safe_backup_path(backup.backup_path))
-        if payload.is_symlink() or not payload.is_file():
+        if is_link_like(payload) or not payload.is_file():
             raise _BackupIntegrityError("backup payload is missing or not a regular file")
         try:
-            data = payload.read_bytes()
+            data = secure_read_bytes(payload, root=self.session_dir)
         except OSError as exc:
             raise _BackupIntegrityError("backup payload cannot be read") from exc
         if backup.size != len(data):

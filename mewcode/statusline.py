@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
+import os  # noqa: F401 - tests and integrations patch os.replace for failure injection
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +10,11 @@ from typing import Any
 
 import yaml
 
+from mewcode.path_security import (
+    absolute_path,
+    secure_atomic_write_text,
+    secure_read_text,
+)
 
 DEFAULT_STATUS_ITEMS = [
     "model", "current-dir", "context-used", "run-state", "permissions", "approval-mode"
@@ -47,10 +51,16 @@ def _config_path(path: str | Path | None) -> Path:
     return Path(path or (Path.home() / ".mewcode" / "statusline.yaml"))
 
 
+def _config_root(path: str | Path | None, config_path: Path) -> Path:
+    return absolute_path(Path.home()) if path is None else absolute_path(config_path.parent)
+
+
 def load_statusline_config(path: str | Path | None = None) -> StatusLineConfig:
-    config_path = _config_path(path)
+    config_path = absolute_path(_config_path(path))
     try:
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(
+            secure_read_text(config_path, root=_config_root(path, config_path))
+        )
     except FileNotFoundError:
         return StatusLineConfig()
     except PermissionError:
@@ -66,20 +76,13 @@ def load_statusline_config(path: str | Path | None = None) -> StatusLineConfig:
 
 
 def save_statusline_config(path: str | Path | None, config: StatusLineConfig) -> None:
-    config_path = _config_path(path)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(
-        prefix=f".{config_path.name}.", suffix=".tmp", dir=config_path.parent
+    config_path = absolute_path(_config_path(path))
+    payload = yaml.safe_dump({"items": list(config.items)}, sort_keys=False)
+    secure_atomic_write_text(
+        config_path,
+        payload,
+        root=_config_root(path, config_path),
     )
-    temporary_path = Path(temporary)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            yaml.safe_dump({"items": list(config.items)}, stream, sort_keys=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_path, config_path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)

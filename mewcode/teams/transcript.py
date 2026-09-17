@@ -9,7 +9,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from mewcode.conversation import ConversationManager, Message, ToolResultBlock, ToolUseBlock
+from mewcode.conversation import (
+    ConversationManager,
+    Message,
+    ToolResultBlock,
+    ToolUseBlock,
+)
+from mewcode.path_security import secure_atomic_write_text, secure_read_text
 
 
 def _serialize_conversation(conv: ConversationManager) -> list[dict[str, Any]]:
@@ -77,10 +83,13 @@ def save_transcript(
     from mewcode.teams.models import resolve_team_dir
 
     transcript_dir = resolve_team_dir(team_name) / "transcripts"
-    transcript_dir.mkdir(parents=True, exist_ok=True)
     path = transcript_dir / f"{agent_id}.json"
     data = _serialize_conversation(conversation)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    secure_atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2),
+        root=Path.home(),
+    )
     return path
 
 
@@ -91,7 +100,8 @@ def load_transcript(
     from mewcode.teams.models import resolve_team_dir
 
     path = resolve_team_dir(team_name) / "transcripts" / f"{agent_id}.json"
-    if not path.exists():
+    try:
+        data = json.loads(secure_read_text(path, root=Path.home()))
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
     return _deserialize_conversation(data)

@@ -19,24 +19,27 @@ from mewcode.hooks import (
     HookStateStore,
     load_project_hooks,
 )
+from mewcode.path_security import (
+    absolute_path,
+    ensure_secure_directory,
+    is_link_like,
+    secure_open_append_text,
+)
 from mewcode.permissions import PermissionMode
 from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
 from mewcode.sandbox import SandboxManager, SandboxUnavailableError
 
 
 def _configure_project_logging(project_dir: Path) -> None:
-    log_dir = project_dir / ".mewcode"
-    if log_dir.is_symlink():
+    root = absolute_path(project_dir)
+    log_dir = root / ".mewcode"
+    if is_link_like(log_dir):
         raise OSError(f"refusing symlinked log directory: {log_dir}")
-    log_dir.mkdir(parents=True, exist_ok=True)
+    ensure_secure_directory(log_dir, root=root)
     log_path = log_dir / "debug.log"
-    if log_path.is_symlink():
+    if is_link_like(log_path):
         raise OSError(f"refusing symlinked log file: {log_path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(log_path, flags, 0o600)
-    stream = os.fdopen(fd, "a", encoding="utf-8")
+    stream = secure_open_append_text(log_path, root=root)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(message)s",

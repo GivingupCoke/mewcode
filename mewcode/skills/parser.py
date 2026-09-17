@@ -12,6 +12,8 @@ from typing import Literal
 
 import yaml
 
+from mewcode.path_security import secure_read_text
+
 log = logging.getLogger(__name__)
 
 VALID_NAME_RE = re.compile(r"^[a-z][a-z0-9\-]*$")
@@ -83,9 +85,13 @@ def _validate_meta(meta: dict, source: str = "") -> None:
         raise SkillParseError(f"Invalid context '{context}'{ctx}: must be one of {VALID_CONTEXTS}")
 
 
-def parse_skill_file(path: Path) -> SkillDef:
+def parse_skill_file(path: Path, *, security_root: Path | None = None) -> SkillDef:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = (
+            secure_read_text(path, root=security_root)
+            if security_root is not None
+            else path.read_text(encoding="utf-8")
+        )
     except OSError as e:
         raise SkillParseError(f"Cannot read skill file {path}: {e}") from e
 

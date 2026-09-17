@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from mewcode.path_security import secure_read_text
 from mewcode.validator import ConfigError, validate_mcp_file_structure
 
 
@@ -35,6 +36,7 @@ def load_mcp_config(
     path: str | Path,
     *,
     project_layer: bool = False,
+    security_root: Path | None = None,
 ) -> MCPConfigLayer:
     """Read and validate a standalone ``mcp.yaml`` or ``mcp.local.yaml``.
 
@@ -43,10 +45,10 @@ def load_mcp_config(
     caller as a separate compatibility source.
     """
     source = Path(path).expanduser()
-    if not source.is_file():
-        raise ConfigError(f"MCP config file not found: {source}")
     try:
-        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(
+            secure_read_text(source, root=security_root or source.parent)
+        )
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"Failed to read MCP config {source}: {exc}") from exc
     except yaml.YAMLError as exc:

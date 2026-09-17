@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import threading
 
+from mewcode.path_security import is_link_like
+
 
 class HistoryLock:
     def __init__(self, owner):
@@ -25,7 +27,7 @@ class HistoryLock:
         try:
             if self.depth == 0:
                 path = self.owner.session_dir / ".history.lock"
-                if path.is_symlink():
+                if is_link_like(path):
                     raise RuntimeError("history lock cannot be a symbolic link")
                 fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 self.handle = os.fdopen(fd, "r+b")

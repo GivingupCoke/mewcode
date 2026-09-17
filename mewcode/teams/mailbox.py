@@ -5,12 +5,21 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from mewcode.path_security import (
+    absolute_path,
+    ensure_no_link_components,
+    ensure_secure_directory,
+    is_link_like,
+    secure_atomic_write_text,
+    secure_read_text,
+    secure_unlink,
+)
 
 
 @dataclass
@@ -35,7 +44,9 @@ class MailboxMessage:
 
 class Mailbox:
     def __init__(self, base_dir: str | Path) -> None:
-        self._base_dir = Path(base_dir)
+        self._base_dir = absolute_path(base_dir)
+        self._root = self._base_dir.parent
+        ensure_secure_directory(self._base_dir, root=self._root)
 
     def _agent_dir(self, agent_id: str) -> Path:
         return self._base_dir / agent_id
@@ -43,47 +54,47 @@ class Mailbox:
 
     def write(self, agent_id: str, message: MailboxMessage) -> None:
         d = self._agent_dir(agent_id)
-        d.mkdir(parents=True, exist_ok=True)
+        ensure_secure_directory(d, root=self._root)
         filename = f"{message.timestamp:.6f}_{message.id}.json"
         destination = d / filename
-        temporary = d / f".{filename}.{os.getpid()}.tmp"
-        try:
-            temporary.write_text(
-                json.dumps(message.to_dict(), ensure_ascii=False),
-                encoding="utf-8",
-            )
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        secure_atomic_write_text(
+            destination,
+            json.dumps(message.to_dict(), ensure_ascii=False),
+            root=self._root,
+        )
 
     def read(self, agent_id: str) -> list[MailboxMessage]:
         d = self._agent_dir(agent_id)
-        if not d.exists():
+        try:
+            ensure_no_link_components(d, root=self._root, allow_missing=False)
+        except OSError:
             return []
         messages: list[MailboxMessage] = []
         for f in sorted(d.iterdir()):
-            if f.suffix != ".json":
+            if f.suffix != ".json" or is_link_like(f):
                 continue
             try:
-                data = json.loads(f.read_text(encoding="utf-8"))
+                data = json.loads(secure_read_text(f, root=self._root))
                 messages.append(MailboxMessage.from_dict(data))
-            except (json.JSONDecodeError, KeyError):
+            except (OSError, UnicodeError, json.JSONDecodeError, KeyError):
                 continue
         return messages
 
     def consume(self, agent_id: str) -> list[MailboxMessage]:
         d = self._agent_dir(agent_id)
-        if not d.exists():
+        try:
+            ensure_no_link_components(d, root=self._root, allow_missing=False)
+        except OSError:
             return []
         messages: list[MailboxMessage] = []
         for f in sorted(d.iterdir()):
-            if f.suffix != ".json":
+            if f.suffix != ".json" or is_link_like(f):
                 continue
             try:
-                data = json.loads(f.read_text(encoding="utf-8"))
+                data = json.loads(secure_read_text(f, root=self._root))
                 messages.append(MailboxMessage.from_dict(data))
-                f.unlink()
-            except (json.JSONDecodeError, KeyError):
+                secure_unlink(f, root=self._root)
+            except (OSError, UnicodeError, json.JSONDecodeError, KeyError):
                 continue
         return messages
 
@@ -101,18 +112,25 @@ class Mailbox:
 
     def cleanup(self, agent_id: str) -> None:
         d = self._agent_dir(agent_id)
-        if d.exists():
+        try:
+            ensure_no_link_components(d, root=self._root, allow_missing=False)
             for f in d.iterdir():
-                f.unlink(missing_ok=True)
+                secure_unlink(f, root=self._root)
             d.rmdir()
+        except FileNotFoundError:
+            return
 
     def cleanup_all(self) -> None:
-        if not self._base_dir.exists():
+        try:
+            ensure_no_link_components(
+                self._base_dir, root=self._root, allow_missing=False
+            )
+        except OSError:
             return
         for d in self._base_dir.iterdir():
-            if d.is_dir():
+            if d.is_dir() and not is_link_like(d):
                 for f in d.iterdir():
-                    f.unlink(missing_ok=True)
+                    secure_unlink(f, root=self._root)
                 d.rmdir()
 
 

@@ -11,29 +11,30 @@ from pathlib import Path
 
 import yaml
 
-from mewcode.project_trust import (
-    ProjectTrustStore,
-    UntrustedProjectError,
-    project_requires_trust,
+from mewcode.path_security import (
+    absolute_path,
+    ensure_no_link_components,
+    secure_read_text,
 )
 from mewcode.permissions.mcp_policy import (
     MCPPolicyConfig,
     MCPServerPolicyConfig,
     MCPToolOverride,
 )
-from mewcode.shell_analysis import ShellDialect, default_shell_dialect
+from mewcode.project_trust import (
+    ProjectTrustStore,
+    UntrustedProjectError,
+    project_requires_trust,
+)
 from mewcode.sandbox import SandboxConfig
+from mewcode.shell_analysis import ShellDialect, default_shell_dialect
 
 from .validator import (
-    ConfigError,
     DEFAULT_CONTEXT_WINDOW,
-    VALID_PERMISSION_MODES,
-    VALID_PROTOCOLS,
-    VALID_TEAMMATE_MODES,
+    ConfigError,
     lookup_model_context_window,
     validate_config_structure,
 )
-
 
 _ENV_KEY_MAP = {
     "anthropic": "ANTHROPIC_API_KEY",
@@ -154,7 +155,6 @@ class MCPPolicyPresence:
 
 @dataclass
 class WorktreeConfig:
-    symlink_directories: list[str] = field(default_factory=lambda: ["node_modules", ".venv", "vendor"])
     stale_cleanup_interval: int = 3600
     stale_cutoff_hours: int = 24
 
@@ -199,12 +199,16 @@ class AppConfig:
 def _load_single_file(
     path: Path,
     *,
+    security_root: Path | None = None,
     project_layer: bool = False,
     include_mcp: bool = True,
     mcp_connection_source: str = _MCP_CONNECTION_SOURCE_USER,
 ) -> AppConfig:
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        root = security_root or path.parent
+        raw = yaml.safe_load(secure_read_text(path, root=root))
+    except (OSError, UnicodeError) as e:
+        raise ConfigError(f"Failed to read config {path}: {e}") from e
     except yaml.YAMLError as e:
         raise ConfigError(f"Failed to parse config {path}: {e}") from e
 
@@ -279,7 +283,6 @@ def _load_single_file(
 
     wt = validated["worktree"]
     worktree_cfg = WorktreeConfig(
-        symlink_directories=wt["symlink_directories"],
         stale_cleanup_interval=wt["stale_cleanup_interval"],
         stale_cutoff_hours=wt["stale_cutoff_hours"],
     )
@@ -379,12 +382,26 @@ def _apply_mcp_layer(
     return config
 
 
-def _load_mcp_layer(path: Path, *, project_layer: bool) -> object:
+def _load_mcp_layer(
+    path: Path, *, project_layer: bool, security_root: Path | None = None
+) -> object:
     # Import lazily because mewcode.mcp.__init__ exposes MCPManager, which
     # imports this module's MCPServerConfig during package initialization.
     from mewcode.mcp.config_loader import load_mcp_config
 
-    return load_mcp_config(path, project_layer=project_layer)
+    return load_mcp_config(
+        path,
+        project_layer=project_layer,
+        security_root=security_root,
+    )
+
+
+def _safe_is_file(path: Path, *, root: Path) -> bool:
+    try:
+        ensure_no_link_components(path, root=root, allow_missing=False)
+        return path.is_file()
+    except OSError:
+        return False
 
 
 def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
@@ -445,11 +462,6 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     if override.worktree_fields_explicit:
         fields = override.worktree_fields_explicit
         base.worktree = WorktreeConfig(
-            symlink_directories=(
-                override.worktree.symlink_directories
-                if "symlink_directories" in fields
-                else base.worktree.symlink_directories
-            ),
             stale_cleanup_interval=(
                 override.worktree.stale_cleanup_interval
                 if "stale_cleanup_interval" in fields
@@ -632,45 +644,65 @@ def load_config(
     path: Path | None = None,
     *,
     project_root: Path | None = None,
+    local_project_root: Path | None = None,
     trust_store: ProjectTrustStore | None = None,
 ) -> AppConfig:
     if path is not None:
-        if not path.exists():
+        path = absolute_path(path)
+        security_root = path.parent
+        if not _safe_is_file(path, root=security_root):
             raise ConfigError(f"Config file not found: {path}")
-        path = Path(path)
         sibling_mcp = None
         if path.name == "config.yaml":
             sibling_mcp = path.with_name("mcp.yaml")
         elif path.name == "config.local.yaml":
             sibling_mcp = path.with_name("mcp.local.yaml")
-        has_standalone_mcp = sibling_mcp is not None and sibling_mcp.is_file()
+        has_standalone_mcp = sibling_mcp is not None and _safe_is_file(
+            sibling_mcp, root=security_root
+        )
         config = _load_single_file(
             path,
+            security_root=security_root,
             include_mcp=not has_standalone_mcp,
             mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
         )
         if has_standalone_mcp:
+            assert sibling_mcp is not None
             config = _apply_mcp_layer(
                 config,
-                _load_mcp_layer(sibling_mcp, project_layer=False),
+                _load_mcp_layer(
+                    sibling_mcp,
+                    project_layer=False,
+                    security_root=security_root,
+                ),
                 mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
             )
         return _validate_final_mcp_config(config)
 
     cwd = (project_root or Path.cwd()).expanduser().resolve()
+    local_root = (local_project_root or cwd).expanduser().resolve()
     home = Path.home()
     user_config = home / ".mewcode" / "config.yaml"
     project_configs = [
         (cwd / ".mewcode" / "config.yaml", cwd / ".mewcode" / "mcp.yaml"),
         (
-            cwd / ".mewcode" / "config.local.yaml",
-            cwd / ".mewcode" / "mcp.local.yaml",
+            local_root / ".mewcode" / "config.local.yaml",
+            local_root / ".mewcode" / "mcp.local.yaml",
         ),
     ]
-    existing_project_configs = [p for p, _ in project_configs if p.exists()]
-    requires_project_trust = project_requires_trust(cwd)
+    existing_project_configs = [
+        path
+        for path, _ in project_configs
+        if _safe_is_file(
+            path,
+            root=local_root if path.name == "config.local.yaml" else cwd,
+        )
+    ]
+    requires_project_trust = project_requires_trust(cwd) or (
+        local_root != cwd and project_requires_trust(local_root)
+    )
     active_trust_store = trust_store or ProjectTrustStore()
-    if requires_project_trust and not active_trust_store.is_trusted(cwd):
+    if requires_project_trust and not active_trust_store.is_trusted(local_root):
         names = ", ".join(str(p) for p in existing_project_configs) or str(cwd)
         raise UntrustedProjectError(
             f"Project configuration is not trusted: {names}. "
@@ -701,14 +733,20 @@ def load_config(
 
     merged: AppConfig | None = None
     for config_path, mcp_path, project_layer, mcp_connection_source in candidates:
-        has_config = config_path.is_file()
-        has_standalone_mcp = mcp_path.is_file()
+        security_root = (
+            home
+            if not project_layer
+            else (local_root if config_path.name == "config.local.yaml" else cwd)
+        )
+        has_config = _safe_is_file(config_path, root=security_root)
+        has_standalone_mcp = _safe_is_file(mcp_path, root=security_root)
         if not has_config and not has_standalone_mcp:
             continue
 
         layer = (
             _load_single_file(
                 config_path,
+                security_root=security_root,
                 project_layer=project_layer,
                 include_mcp=not has_standalone_mcp,
                 mcp_connection_source=mcp_connection_source,
@@ -719,7 +757,11 @@ def load_config(
         if has_standalone_mcp:
             layer = _apply_mcp_layer(
                 layer,
-                _load_mcp_layer(mcp_path, project_layer=project_layer),
+                _load_mcp_layer(
+                    mcp_path,
+                    project_layer=project_layer,
+                    security_root=security_root,
+                ),
                 mcp_connection_source=mcp_connection_source,
             )
         if merged is None:
@@ -727,7 +769,7 @@ def load_config(
         else:
             merged = _merge_config(merged, layer)
 
-    if requires_project_trust and not active_trust_store.is_trusted(cwd):
+    if requires_project_trust and not active_trust_store.is_trusted(local_root):
         raise UntrustedProjectError(
             "Project configuration changed while it was being loaded; trust was revoked."
         )

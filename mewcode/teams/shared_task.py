@@ -6,12 +6,19 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from mewcode.path_security import (
+    absolute_path,
+    ensure_secure_directory,
+    is_link_like,
+    secure_atomic_write_text,
+    secure_read_text,
+)
 
 try:
     import fcntl
@@ -55,7 +62,8 @@ class SharedTask:
 
 class SharedTaskStore:
     def __init__(self, path: str | Path) -> None:
-        self._path = Path(path)
+        self._path = absolute_path(path)
+        self._root = self._path.parent
         self._lock_path = self._path.with_name(f".{self._path.name}.lock")
         self._next_id = 1
         self._tasks: dict[str, SharedTask] = {}
@@ -67,9 +75,9 @@ class SharedTaskStore:
 
     def _load_unlocked(self) -> None:
         self._tasks.clear()
-        if not self._path.exists():
+        if not os.path.lexists(self._path):
             return
-        data = json.loads(self._path.read_text(encoding="utf-8"))
+        data = json.loads(secure_read_text(self._path, root=self._root))
         self._next_id = data.get("next_id", 1)
         for t in data.get("tasks", []):
             task = SharedTask.from_dict(t)
@@ -77,7 +85,9 @@ class SharedTaskStore:
 
     @contextmanager
     def _file_lock(self, *, exclusive: bool):
-        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_secure_directory(self._lock_path.parent, root=self._root)
+        if is_link_like(self._lock_path):
+            raise OSError(f"task lock cannot be a link: {self._lock_path}")
         if fcntl is not None:
             fd = os.open(
                 self._lock_path,
@@ -114,24 +124,15 @@ class SharedTaskStore:
             yield
 
     def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "next_id": self._next_id,
             "tasks": [t.to_dict() for t in self._tasks.values()],
         }
-        payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-        fd, temp_name = tempfile.mkstemp(
-            prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
+        secure_atomic_write_text(
+            self._path,
+            json.dumps(data, indent=2, ensure_ascii=False),
+            root=self._root,
         )
-        try:
-            with os.fdopen(fd, "wb") as temp_file:
-                temp_file.write(payload)
-                temp_file.flush()
-                os.fsync(temp_file.fileno())
-            os.replace(temp_name, self._path)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
 
     def create(
         self,
