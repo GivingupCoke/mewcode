@@ -29,7 +29,7 @@ class TaskListParams(BaseModel):
     )
 
 
-class TaskListTool(Tool):
+class TaskListTool(Tool[TaskListParams]):
     name = "TaskList"
     description = (
         "List all shared tasks in the team's task board. "

@@ -325,7 +325,12 @@ class MemoryManager:
         user_sections: list[str],
         project_sections: list[str],
     ) -> None:
-        real_lines = [l for l in lines if l.strip().startswith("- ") and not MemoryManager._is_placeholder(l)]
+        real_lines = [
+            line
+            for line in lines
+            if line.strip().startswith("- ")
+            and not MemoryManager._is_placeholder(line)
+        ]
         if not real_lines:
             return
 

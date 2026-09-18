@@ -183,7 +183,8 @@ class SkillExecutor:
         if mode == "none":
             return []
 
-        history = self.agent._conversation.history if hasattr(self.agent, '_conversation') else []
+        conversation = self.agent._conversation
+        history = conversation.history if conversation is not None else []
         if not history:
             main_history = []
         else:

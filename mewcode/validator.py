@@ -506,7 +506,7 @@ def validate_mcp_file_structure(raw: object, *, project_layer: bool = False) -> 
     if version != 1:
         raise ConfigError(f"Unsupported MCP config version {version}; expected 1")
 
-    default_policy = _validate_mcp_service_policy(
+    _validate_mcp_service_policy(
         raw.get("default_policy", "cautious"),
         "default_policy",
     )

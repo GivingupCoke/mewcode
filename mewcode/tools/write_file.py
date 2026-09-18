@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
@@ -29,7 +29,7 @@ class Params(BaseModel):
     content: str = Field(description="Content to write to the file")
 
 
-class WriteFile(Tool):
+class WriteFile(Tool[Params]):
     name = "WriteFile"
     description = (
         "Write content to a file, creating parent directories if needed. Overwrites existing files.\n"
@@ -90,7 +90,14 @@ class WriteFile(Tool):
             history_edit = getattr(self.file_history, "edit", None)
             if self.file_history is not None and not callable(history_edit):
                 self.file_history.track_edit(str(path))
-            lease = history_edit(str(path), params.content) if callable(history_edit) else nullcontext()
+            lease = (
+                cast(
+                    AbstractContextManager[Any],
+                    history_edit(str(path), params.content),
+                )
+                if callable(history_edit)
+                else nullcontext()
+            )
             with lease:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(params.content, encoding="utf-8")

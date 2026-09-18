@@ -24,7 +24,7 @@ class TeamDeleteParams(BaseModel):
     )
 
 
-class TeamDeleteTool(Tool):
+class TeamDeleteTool(Tool[TeamDeleteParams]):
     name = "TeamDelete"
     description = (
         "Delete an Agent Team. Terminates all pane processes, removes worktrees, "
@@ -57,7 +57,7 @@ class TeamDeleteTool(Tool):
             full_registry = getattr(self._parent_agent, '_full_registry', None)
             if full_registry is not None:
                 self._parent_agent.registry = full_registry
-                self._parent_agent._full_registry = None
+                setattr(self._parent_agent, "_full_registry", None)
             self._parent_agent.coordinator_mode = False
             coordinator_note = "\nCoordinator Mode deactivated: full tools restored."
 

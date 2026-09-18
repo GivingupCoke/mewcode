@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from mewcode.path_security import (
     ensure_secure_directory,
@@ -166,7 +166,7 @@ class _HistoryCoordinator(RequestHistoryMixin):
         return cls._validate_scope_id(value, field_name=field_name)
 
     @staticmethod
-    def _is_number(value: Any) -> bool:
+    def _is_number(value: Any) -> TypeGuard[int | float]:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
 
     @staticmethod
@@ -912,11 +912,15 @@ class _HistoryCoordinator(RequestHistoryMixin):
         retained = [
             snapshot for snapshot in scope.snapshots if snapshot.sequence < cutoff
         ]
-        latest: dict[str, Backup] = {}
+        latest: dict[str, Backup | None] = {}
         for snapshot in retained:
             latest.update(snapshot.backups)
         scope.snapshots = retained
-        scope.tracked = {path: backup.version for path, backup in latest.items()}
+        scope.tracked = {
+            path: backup.version
+            for path, backup in latest.items()
+            if backup is not None
+        }
         scope.latest_backups = latest
 
     def _save_locked(self) -> None:
@@ -1094,13 +1098,11 @@ class FileHistory(ScopedFileHistory):
         self._session_dir = coordinator.session_dir
         self._state_path = coordinator.state_path
 
-    def close_scope(
-        self, scope_id_or_status: str, status: str | None = None
-    ) -> None:  # type: ignore[override]
-        if status is None:
-            self._coordinator.close_scope(self.scope_id, scope_id_or_status)
+    def close_scope(self, status: str, legacy_status: str | None = None) -> None:
+        if legacy_status is None:
+            self._coordinator.close_scope(self.scope_id, status)
         else:
-            self._coordinator.close_scope(scope_id_or_status, status)
+            self._coordinator.close_scope(status, legacy_status)
 
 
 __all__ = ["Backup", "FileHistory", "ScopedFileHistory", "Snapshot"]

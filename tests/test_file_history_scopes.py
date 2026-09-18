@@ -135,6 +135,15 @@ def test_close_scope_retains_real_backups_for_terminal_status(
     assert target.read_text(encoding="utf-8") == "after"
 
 
+def test_file_history_close_scope_accepts_status_keyword(tmp_path: Path) -> None:
+    history, _, storage = _history(tmp_path)
+
+    history.close_scope(status="completed")
+
+    state = json.loads(_state_path(storage).read_text(encoding="utf-8"))
+    assert state["scopes"]["legacy-main"]["status"] == "completed"
+
+
 def test_parent_rewind_rejects_active_child_before_writing(tmp_path: Path) -> None:
     history, workspace, _ = _history(tmp_path)
     parent_file = workspace / "parent.txt"

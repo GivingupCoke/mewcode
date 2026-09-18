@@ -4,7 +4,7 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import yaml
 
@@ -54,7 +54,7 @@ class HookStateStore:
         self.lock_path = self.path.with_name(self.path.name + ".lock")
 
     @staticmethod
-    def _valid_text(value: Any) -> bool:
+    def _valid_text(value: Any) -> TypeGuard[str]:
         return isinstance(value, str) and bool(value)
 
     def _read(self) -> tuple[bool, bool, set[tuple[str, str, str]]]:
@@ -79,7 +79,11 @@ class HookStateStore:
             project = entry.get("project_fingerprint")
             hook_id = entry.get("hook_id")
             fingerprint = entry.get("hook_fingerprint")
-            if not all(self._valid_text(value) for value in (project, hook_id, fingerprint)):
+            if not (
+                self._valid_text(project)
+                and self._valid_text(hook_id)
+                and self._valid_text(fingerprint)
+            ):
                 return True, False, set()
             if entry.get("decision") != "allow":
                 return True, False, set()

@@ -56,7 +56,7 @@ class Params(BaseModel):
     )
 
 
-class Bash(Tool):
+class Bash(Tool[Params]):
     name = "Bash"
     description = "Execute a shell command and return stdout and stderr."
     params_model = Params

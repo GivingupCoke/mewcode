@@ -9,6 +9,7 @@ import copy
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from mewcode.hooks.executors import execute_action
 from mewcode.hooks.models import (
@@ -98,7 +99,7 @@ class HookEngine:
             sandbox_policy=(
                 self.sandbox_policy
                 if sandbox_policy is _INHERIT_SANDBOX_POLICY
-                else sandbox_policy
+                else cast(SandboxPolicy | None, sandbox_policy)
             ),
             working_directory=(
                 self.working_directory

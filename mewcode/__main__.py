@@ -11,6 +11,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 from mewcode.config import ConfigError, UntrustedProjectError, load_config
 from mewcode.hooks import (
@@ -426,7 +427,7 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         file_history = FileHistory(work_dir, session.session_id)
     for tool in registry.list_tools():
         if hasattr(tool, "file_history"):
-            tool.file_history = file_history
+            cast(Any, tool).file_history = file_history
     agent = LangChainRuntimeAgent(
         model=create_langchain_chat_model(provider),
         client=client, registry=registry, protocol=provider.protocol, work_dir=work_dir,

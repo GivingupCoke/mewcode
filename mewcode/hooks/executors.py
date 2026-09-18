@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
-from urllib.request import urlopen  # compatibility probe; never called in this process
+from urllib.request import urlopen  # noqa: F401 - patched to verify no host fallback
 
 from mewcode.hooks.models import Action, ActionResult, HookContext
 from mewcode.permissions.dangerous import DangerousCommandDetector

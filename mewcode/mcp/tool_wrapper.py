@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from jsonschema import ValidationError as JSONSchemaValidationError
@@ -60,10 +61,11 @@ def _build_params_model(
         else:
             field_definitions[name] = (Any, None)
 
+    validators: Any = {"validate_json_schema": validate_json_schema}
     return create_model(
         f"{tool_name}Params",
         __config__=ConfigDict(extra="allow", json_schema_extra=input_schema),
-        __validators__={"validate_json_schema": validate_json_schema},
+        __validators__=validators,
         **field_definitions,
     )
 
@@ -78,14 +80,15 @@ def _extract_text(content: list[Any]) -> str:
             parts.append(f"[image: {mime_type}]")
         elif isinstance(block, mcp_types.EmbeddedResource):
             resource = block.resource
-            if hasattr(resource, "text"):
-                parts.append(resource.text)
+            text = getattr(resource, "text", None)
+            if isinstance(text, str):
+                parts.append(text)
             else:
                 parts.append(f"[binary resource: {resource.uri}]")
     return "\n".join(parts) if parts else "(no output)"
 
 
-class MCPToolWrapper(Tool):
+class MCPToolWrapper(Tool[BaseModel]):
     def __init__(
         self,
         server_name: str,
@@ -178,11 +181,13 @@ class MCPToolWrapper(Tool):
                 )
 
         try:
-            progress_callback = None
+            progress_callback: Callable[
+                [float, float | None, str | None], Awaitable[None]
+            ] | None = None
             if context is not None and context.activity_callback is not None:
                 activity_callback = context.activity_callback
 
-                async def progress_callback(
+                async def report_progress(
                     progress: float,
                     total: float | None,
                     message: str | None,
@@ -193,8 +198,10 @@ class MCPToolWrapper(Tool):
                         else f"progress {progress:g}"
                     )
                     reported = activity_callback(detail)
-                    if hasattr(reported, "__await__"):
+                    if reported is not None:
                         await reported
+
+                progress_callback = report_progress
 
             arguments = params.model_dump(exclude_unset=True)
             if progress_callback is None:
@@ -231,7 +238,7 @@ class _RemoteTaskParams(BaseModel):
     task_id: str
 
 
-class MCPRemoteTaskStatusTool(Tool):
+class MCPRemoteTaskStatusTool(Tool[_RemoteTaskParams]):
     category = "read"
     is_concurrency_safe = False
 
@@ -251,7 +258,7 @@ class MCPRemoteTaskStatusTool(Tool):
         return ToolResult(message)
 
 
-class MCPRemoteTaskCancelTool(Tool):
+class MCPRemoteTaskCancelTool(Tool[_RemoteTaskParams]):
     category = "command"
     is_concurrency_safe = False
 

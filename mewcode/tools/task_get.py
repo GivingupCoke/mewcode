@@ -19,7 +19,7 @@ class TaskGetParams(BaseModel):
     task_id: str = Field(description="ID of the shared task to retrieve.")
 
 
-class TaskGetTool(Tool):
+class TaskGetTool(Tool[TaskGetParams]):
     name = "TaskGet"
     description = "Get details of a shared task by ID, including dependency information."
     params_model = TaskGetParams

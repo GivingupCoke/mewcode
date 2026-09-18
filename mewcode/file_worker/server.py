@@ -444,9 +444,18 @@ class FileWorkerServer:
             if history is None:
                 raise ValueError("file history is not configured")
             if method == "history.begin_request":
-                return history.begin_request(params.get("message_index"), params.get("user_text"))
+                index = params.get("message_index")
+                text = params.get("user_text")
+                if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+                    raise ValueError("invalid request message index")
+                if not isinstance(text, str):
+                    raise ValueError("invalid request text")
+                return history.begin_request(index, text)
             if method == "history.set_limit":
-                history.set_limit(params.get("limit"))
+                limit = params.get("limit")
+                if not isinstance(limit, int) or isinstance(limit, bool):
+                    raise ValueError("invalid history limit")
+                history.set_limit(limit)
                 return None
             if method == "history.info":
                 return history.info()

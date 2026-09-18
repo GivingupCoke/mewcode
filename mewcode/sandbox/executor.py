@@ -9,7 +9,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 from mewcode.sandbox.backend import SandboxBackend, UnsandboxedBackend
 from mewcode.sandbox.policy import SandboxPolicy
@@ -173,7 +173,7 @@ async def spawn_process(
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
         )
     else:
-        kwargs: dict[str, object] = {"start_new_session": True}
+        kwargs: dict[str, Any] = {"start_new_session": True}
         if sys.platform.startswith("linux"):
             parent_pid = os.getpid()
 
@@ -299,7 +299,7 @@ async def launch_detached_process(
     """Launch an independent process and retain no MewCode task record."""
 
     def _launch() -> subprocess.Popen[bytes]:
-        kwargs: dict[str, object] = {
+        kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -313,7 +313,7 @@ async def launch_detached_process(
             )
         else:
             kwargs["start_new_session"] = True
-        return subprocess.Popen(tuple(argv), **kwargs)
+        return cast(subprocess.Popen[bytes], subprocess.Popen(tuple(argv), **kwargs))
 
     process = await asyncio.to_thread(_launch)
     await asyncio.sleep(max(0.0, confirmation_delay))

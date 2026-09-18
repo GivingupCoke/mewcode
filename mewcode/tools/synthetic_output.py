@@ -22,7 +22,7 @@ class SyntheticOutputParams(BaseModel):
     )
 
 
-class SyntheticOutputTool(Tool):
+class SyntheticOutputTool(Tool[SyntheticOutputParams]):
     name = "SyntheticOutput"
     description = (
         "Return structured output in JSON format. "

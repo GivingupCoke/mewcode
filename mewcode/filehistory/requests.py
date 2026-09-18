@@ -9,13 +9,39 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from typing import TYPE_CHECKING, Any
 
 from . import git_state
+
+if TYPE_CHECKING:
+    from .history import Backup, _ScopeState
 
 log = logging.getLogger(__name__)
 
 
 class RequestHistoryMixin:
+    _scopes: dict[str, _ScopeState]
+    _lock: Any
+    _backup_sequence: int
+    _gc_safe: bool
+    max_snapshots: int
+    session_dir: Path
+    workspace_root: Path
+
+    if TYPE_CHECKING:
+        def _active_scope(self, scope_id: str) -> _ScopeState: ...
+        def _scope(self, scope_id: str) -> _ScopeState: ...
+        def _safe_target_path(self, raw_path: Any) -> str: ...
+        def _save_locked(self) -> None: ...
+        def _new_empty_backup_locked(
+            self, path: str, *, scope_id: str, version: int
+        ) -> Backup: ...
+        def _write_backup_locked(
+            self, path: str, data: bytes, *, scope_id: str, version: int
+        ) -> Backup: ...
+        @staticmethod
+        def _rebuild_latest_backups(scope: _ScopeState) -> None: ...
+
     def _all_snapshots(self):
         return [(scope, snap) for scope in self._scopes.values() for snap in scope.snapshots]
 
@@ -65,7 +91,10 @@ class RequestHistoryMixin:
         self._refresh_commits_locked()
         if self._request(scope.request_sequence) is None:
             self.begin_request(scope_id, 0, "")
-        owner, snap = self._request(scope.request_sequence)
+        found = self._request(scope.request_sequence)
+        if found is None:
+            raise RuntimeError("request checkpoint was not created")
+        owner, snap = found
         resolved = self._safe_target_path(str(Path(path).resolve()))
         for _, other in self._all_snapshots():
             if other is not snap and resolved in other.backups and self._request_active(other) and (other.after or other.pending_paths):
@@ -115,6 +144,8 @@ class RequestHistoryMixin:
         if found is None:
             self.begin_request(scope_id, message_index, user_text)
             found = self._request(scope.request_sequence)
+            if found is None:
+                raise RuntimeError("request checkpoint was not created")
             found[1].modern = False  # Compatibility: explicit legacy empty checkpoints.
         owner, snap = found
         if owner is scope:
@@ -200,8 +231,16 @@ class RequestHistoryMixin:
                     snap.git_before.pop(path, None)
                     snap.committed_paths[path] = current["head"]
         for scope in self._scopes.values():
-            remaining = {path: backup for snap in scope.snapshots for path, backup in snap.backups.items()}
-            scope.tracked = {path: backup.version for path, backup in remaining.items()}
+            remaining: dict[str, Backup | None] = {
+                path: backup
+                for snap in scope.snapshots
+                for path, backup in snap.backups.items()
+            }
+            scope.tracked = {
+                path: backup.version
+                for path, backup in remaining.items()
+                if backup is not None
+            }
             scope.latest_backups = remaining
         # Persist retirement before collecting any payloads.
         self._save_locked()

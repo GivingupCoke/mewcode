@@ -13,7 +13,6 @@ from mewcode.tools.base import Tool, ToolResult
 
 if TYPE_CHECKING:
     from mewcode.runtime.agent_protocol import RuntimeAgent
-    from mewcode.skills.directory import register_skill_tools
     from mewcode.skills.loader import SkillLoader
 
 
@@ -21,7 +20,7 @@ class LoadSkillParams(BaseModel):
     name: str = Field(description="The name of the skill to load")
 
 
-class LoadSkill(Tool):
+class LoadSkill(Tool[LoadSkillParams]):
     name = "LoadSkill"
     description = (
         "Load and activate a skill's text SOP by name. "
@@ -73,7 +72,7 @@ class LoadSkillToolsParams(BaseModel):
     name: str = Field(description="The directory skill whose Python tools to load")
 
 
-class LoadSkillTools(Tool):
+class LoadSkillTools(Tool[LoadSkillToolsParams]):
     """Explicit code-loading boundary, separate from reading a skill SOP."""
 
     name = "LoadSkillTools"

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from mewcode.commands.registry import Command, CommandContext, CommandRegistry, CommandType
@@ -40,7 +41,9 @@ def register_skill_commands(
         s_desc = skill_desc
 
 
-        def make_handler(name: str) -> callable:
+        def make_handler(
+            name: str,
+        ) -> Callable[[CommandContext], Awaitable[None]]:
 
 
             async def handler(ctx: CommandContext) -> None:

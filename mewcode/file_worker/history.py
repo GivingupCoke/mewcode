@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import re
 from typing import TYPE_CHECKING
 
@@ -167,9 +167,9 @@ class RemoteFileHistory:
         result = await self._worker.request("history.rewind", self._params(params), context)
         return [str(path) for path in result]
 
-    def _params(self, params: dict[str, object]) -> dict[str, object]:
+    def _params(self, params: Mapping[str, object]) -> dict[str, object]:
         if self._scope_id is None:
-            return params
+            return dict(params)
         return {"scope_id": self._scope_id, **params}
 
     def _context(

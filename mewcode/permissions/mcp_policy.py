@@ -11,7 +11,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 import yaml
 
@@ -33,6 +33,10 @@ from mewcode.path_security import (
     secure_read_text,
 )
 from mewcode.permissions.modes import DecisionEffect, PermissionMode
+
+
+def _valid_text(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value)
 
 # MCP approval values use the same public vocabulary as ordinary tools.
 # ``auto`` and ``prompt`` remain accepted as legacy aliases at the model
@@ -349,10 +353,7 @@ class MCPServerTrustStore:
                 continue
             server = entry.get("server")
             fingerprint = entry.get("server_fingerprint")
-            if all(
-                isinstance(value, str) and value
-                for value in (server, fingerprint)
-            ):
+            if _valid_text(server) and _valid_text(fingerprint):
                 trusted.add(MCPServerIdentity(server, fingerprint))
         return trusted
 
@@ -412,9 +413,11 @@ class MCPRuleStore:
             tool = entry.get("tool")
             fingerprint = entry.get("server_fingerprint")
             definition = entry.get("tool_definition_fingerprint")
-            if all(
-                isinstance(value, str) and value
-                for value in (server, tool, fingerprint, definition)
+            if (
+                _valid_text(server)
+                and _valid_text(tool)
+                and _valid_text(fingerprint)
+                and _valid_text(definition)
             ):
                 allowed.add(MCPToolIdentity(server, tool, fingerprint, definition))
         return allowed
@@ -510,8 +513,8 @@ class MCPStateStore:
         )
 
     @staticmethod
-    def _valid_text(value: Any) -> bool:
-        return isinstance(value, str) and bool(value)
+    def _valid_text(value: Any) -> TypeGuard[str]:
+        return _valid_text(value)
 
     @classmethod
     def _parse_trusted_servers(
@@ -550,9 +553,11 @@ class MCPStateStore:
             fingerprint = entry.get("server_fingerprint")
             definition = entry.get("tool_definition_fingerprint")
             decision = entry.get("decision")
-            if not all(
-                cls._valid_text(value)
-                for value in (server, tool, fingerprint, definition)
+            if not (
+                cls._valid_text(server)
+                and cls._valid_text(tool)
+                and cls._valid_text(fingerprint)
+                and cls._valid_text(definition)
             ):
                 return None
             if decision != "allow":

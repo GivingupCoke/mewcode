@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
@@ -30,7 +30,7 @@ class Params(BaseModel):
     new_string: str = Field(description="The replacement string")
 
 
-class EditFile(Tool):
+class EditFile(Tool[Params]):
     name = "EditFile"
     description = (
         "Replace an exact string in a file. The old_string must appear exactly once in the file.\n"
@@ -108,7 +108,14 @@ class EditFile(Tool):
             history_edit = getattr(self.file_history, "edit", None)
             if self.file_history is not None and not callable(history_edit):
                 self.file_history.track_edit(str(path))
-            lease = history_edit(str(path), new_content) if callable(history_edit) else nullcontext()
+            lease = (
+                cast(
+                    AbstractContextManager[Any],
+                    history_edit(str(path), new_content),
+                )
+                if callable(history_edit)
+                else nullcontext()
+            )
             with lease:
                 path.write_text(new_content, encoding="utf-8")
             if self._cache is not None:

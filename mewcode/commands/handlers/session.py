@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from typing import cast
+
 from mewcode.commands.registry import Command, CommandContext, CommandType
 from mewcode.conversation import ConversationManager
 from mewcode.memory.session import build_time_gap_message
@@ -95,7 +98,11 @@ async def handle_session(ctx: CommandContext) -> None:
             if not callable(resume_interrupted):
                 raise RuntimeError("当前界面无法恢复会话中未完成的审批")
             ctx.ui.add_system_message("检测到未完成的审批，正在恢复原请求")
-            await resume_interrupted(conv)
+            resume = cast(
+                Callable[[ConversationManager], Awaitable[None]],
+                resume_interrupted,
+            )
+            await resume(conv)
         time_gap_message = build_time_gap_message(result.last_active)
         if time_gap_message is not None:
             conv.history.append(time_gap_message)

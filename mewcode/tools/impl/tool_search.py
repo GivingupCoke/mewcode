@@ -31,7 +31,7 @@ class ToolSearchParams(BaseModel):
     )
 
 
-class ToolSearchTool(Tool):
+class ToolSearchTool(Tool[ToolSearchParams]):
     name = "ToolSearch"
     description = (
         "Search for and load additional tools that are not immediately available. "

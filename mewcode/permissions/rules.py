@@ -12,7 +12,7 @@ import shutil
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
 
@@ -190,7 +190,7 @@ def _literal_string_list(node: ast.AST, field: str) -> tuple[str, ...]:
 def _keyword_arguments(call: ast.Call, allowed: set[str]) -> dict[str, ast.AST]:
     if any(keyword.arg is None for keyword in call.keywords):
         raise ValueError("规则不允许 **kwargs")
-    names = [keyword.arg for keyword in call.keywords]
+    names = [str(keyword.arg) for keyword in call.keywords]
     if len(names) != len(set(names)):
         raise ValueError("规则参数不能重复")
     unknown = set(names) - allowed
@@ -247,9 +247,10 @@ def parse_exec_policy(source: str) -> list[PrefixRule]:
         decision_node = keywords.get("decision")
         if pattern_node is None or decision_node is None:
             raise ValueError("prefix_rule 需要 pattern 和 decision")
-        decision = _literal_string(decision_node, "decision")
-        if decision not in {"allow", "prompt", "forbidden"}:
+        decision_text = _literal_string(decision_node, "decision")
+        if decision_text not in {"allow", "prompt", "forbidden"}:
             raise ValueError("decision 必须是 allow、prompt 或 forbidden")
+        decision = cast(ExecDecision, decision_text)
         host_node = keywords.get("host_executable")
         rules.append(
             PrefixRule(
@@ -438,16 +439,16 @@ class RuleEngine:
         )
 
     def _load_tiers(self) -> list[list[PolicyRule]]:
-        project_rules: list[PolicyRule] = (
-            _load_rules_file(self._project_path) if self._project_path else []
-        )
+        project_rules: list[PolicyRule] = []
+        if self._project_path:
+            project_rules.extend(_load_rules_file(self._project_path))
         project_rules.extend(
             _load_exec_rules_dir(self._project_exec_dir, exclude=self._local_exec_path)
         )
 
-        local_rules: list[PolicyRule] = (
-            _load_rules_file(self._local_path) if self._local_path else []
-        )
+        local_rules: list[PolicyRule] = []
+        if self._local_path:
+            local_rules.extend(_load_rules_file(self._local_path))
         if self._local_exec_path is not None:
             local_rules.extend(_load_exec_rules_file(self._local_exec_path))
         # More-specific project-local rules must win over shared project

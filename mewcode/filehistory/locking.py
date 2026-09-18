@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+from typing import Any, BinaryIO
 
 from mewcode.locking import (
     DEFAULT_LOCK_TIMEOUT,
@@ -13,11 +14,11 @@ from mewcode.path_security import is_link_like
 
 
 class HistoryLock:
-    def __init__(self, owner):
+    def __init__(self, owner: Any) -> None:
         self.owner = owner
         self.thread_lock = threading.RLock()
         self.depth = 0
-        self.handle = None
+        self.handle: BinaryIO | None = None
         self.stamp = object()
 
     def _stamp(self):
@@ -64,10 +65,13 @@ class HistoryLock:
             self.depth -= 1
             if self.depth == 0:
                 self.stamp = self._stamp() if exc_type is None else object()
+                handle = self.handle
+                if handle is None:
+                    raise RuntimeError("history file lock is not open")
                 try:
-                    release_file_lock(self.handle.fileno())
+                    release_file_lock(handle.fileno())
                 finally:
-                    self.handle.close()
+                    handle.close()
                     self.handle = None
         finally:
             self.thread_lock.release()

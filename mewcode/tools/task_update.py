@@ -51,7 +51,7 @@ class TaskUpdateParams(BaseModel):
 VALID_STATUSES = {"pending", "in_progress", "completed", "blocked"}
 
 
-class TaskUpdateTool(Tool):
+class TaskUpdateTool(Tool[TaskUpdateParams]):
     name = "TaskUpdate"
     description = (
         "Update a shared task's status, assignee, description, or dependencies. "

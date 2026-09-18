@@ -92,10 +92,12 @@ class InlineResumeWidget(Vertical, can_focus=True):
                 lines.append(f"  {title}")
 
             parts = [_relative_time(meta)]
-            if hasattr(meta, 'branch') and meta.branch:
-                parts.append(meta.branch)
-            if hasattr(meta, 'file_size') and meta.file_size:
-                parts.append(_format_size(meta.file_size))
+            branch = getattr(meta, "branch", None)
+            if branch:
+                parts.append(str(branch))
+            file_size = getattr(meta, "file_size", None)
+            if isinstance(file_size, int) and file_size:
+                parts.append(_format_size(file_size))
             lines.append(f"  [dim]{'  ·  '.join(parts)}[/]")
             lines.append("")
 

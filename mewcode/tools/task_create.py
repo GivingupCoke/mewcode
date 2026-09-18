@@ -38,7 +38,7 @@ class TaskCreateParams(BaseModel):
     )
 
 
-class TaskCreateTool(Tool):
+class TaskCreateTool(Tool[TaskCreateParams]):
     name = "TaskCreate"
     description = (
         "Create a shared task in the team's task board. "

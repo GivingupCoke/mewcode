@@ -4,13 +4,13 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from dataclasses import dataclass
 import hashlib
 import json
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel
 
@@ -22,6 +22,8 @@ SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".tox", ".mypy_cach
 MAX_OUTPUT_CHARS = 10000
 
 ToolCategory = Literal["read", "write", "command"]
+ActivityCallback = Callable[[str], Awaitable[None] | None]
+ParamsT = TypeVar("ParamsT", bound=BaseModel)
 
 
 @dataclass
@@ -137,10 +139,10 @@ class ToolExecutionContext:
         return hashlib.sha256(encoded).hexdigest()
 
 
-class Tool(ABC):
+class Tool(ABC, Generic[ParamsT]):
     name: str
     description: str
-    params_model: type[BaseModel]
+    params_model: type[ParamsT]
     category: ToolCategory = "read"
     is_concurrency_safe: bool = False
     is_system_tool: bool = False
@@ -162,11 +164,11 @@ class Tool(ABC):
         }
 
     @abstractmethod
-    async def execute(self, params: BaseModel) -> ToolResult: ...
+    async def execute(self, params: ParamsT) -> ToolResult: ...
 
     async def execute_authorized(
         self,
-        params: BaseModel,
+        params: ParamsT,
         context: ToolExecutionContext | None = None,
     ) -> ToolResult:
         del context

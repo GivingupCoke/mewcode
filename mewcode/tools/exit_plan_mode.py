@@ -16,7 +16,7 @@ class ExitPlanModeParams(BaseModel):
     pass
 
 
-class ExitPlanModeTool(Tool):
+class ExitPlanModeTool(Tool[ExitPlanModeParams]):
     name = "ExitPlanMode"
     description = (
         "Exit plan mode and present the plan for user approval. "

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.base import Tool, ToolCategory, ToolResult
 
 
 class QuestionItem(BaseModel):
@@ -25,7 +25,7 @@ class AskUserParams(BaseModel):
     )
 
 
-class AskUserTool(Tool):
+class AskUserTool(Tool[AskUserParams]):
     name = "AskUserQuestion"
     description = (
         "Ask the user one or more questions when you need information "
@@ -34,7 +34,7 @@ class AskUserTool(Tool):
         "question types."
     )
     params_model = AskUserParams
-    category: str = "read"
+    category: ToolCategory = "read"
     is_system_tool = True
     should_defer = True
 

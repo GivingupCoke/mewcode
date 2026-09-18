@@ -8,6 +8,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 
@@ -35,6 +36,9 @@ from .validator import (
     lookup_model_context_window,
     validate_config_structure,
 )
+
+if TYPE_CHECKING:
+    from mewcode.mcp.config_loader import MCPConfigLayer
 
 _ENV_KEY_MAP = {
     "anthropic": "ANTHROPIC_API_KEY",
@@ -325,7 +329,7 @@ def _load_single_file(
 
 def _apply_mcp_layer(
     config: AppConfig,
-    layer: object,
+    layer: MCPConfigLayer,
     *,
     mcp_connection_source: str = _MCP_CONNECTION_SOURCE_USER,
 ) -> AppConfig:
@@ -384,7 +388,7 @@ def _apply_mcp_layer(
 
 def _load_mcp_layer(
     path: Path, *, project_layer: bool, security_root: Path | None = None
-) -> object:
+) -> MCPConfigLayer:
     # Import lazily because mewcode.mcp.__init__ exposes MCPManager, which
     # imports this module's MCPServerConfig during package initialization.
     from mewcode.mcp.config_loader import load_mcp_config

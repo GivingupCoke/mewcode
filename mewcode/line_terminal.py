@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable, Iterator, TextIO
+from typing import Any, Callable, Iterator, TextIO
 
 from mewcode.commands import CommandContext, CommandRegistry, parse_command
 from mewcode.commands.handlers import register_all_commands
@@ -211,20 +211,20 @@ def _create_prompt_application(
     command_values: list[str] | tuple[str, ...],
     command_descriptions: dict[str, str],
     *,
-    history=None,
-    prompt: str = "",
-    input=None,
-    output=None,
+    history: Any = None,
+    prompt: str | Callable[[], str] = "",
+    input: Any = None,
+    output: Any = None,
     statusline: Callable[[], str] | None = None,
-    picker_getter: Callable[[], object | None] | None = None,
-    picker_preview: Callable[[object], str] | None = None,
+    picker_getter: Callable[[], Any | None] | None = None,
+    picker_preview: Callable[[Any], str] | None = None,
     pre_run: Callable[[], None] | None = None,
     input_enabled: Callable[[], bool] | None = None,
     on_submit: Callable[[str], None] | None = None,
     on_picker_result: Callable[[object], None] | None = None,
     on_cancel: Callable[[], None] | None = None,
     cancel_enabled: Callable[[], bool] | None = None,
-):
+) -> tuple[Any, Any, Any]:
     """Construct the line editor with only the custom composer and menu layout."""
     _register_terminal_newline_sequences()
     from prompt_toolkit.application import Application, get_app
@@ -247,12 +247,13 @@ def _create_prompt_application(
         menu.update(buffer.document.text)
         get_app().invalidate()
 
-    def accept(buffer) -> None:
+    def accept(buffer: Any) -> bool:
         if buffer.text.strip():
             if on_submit is not None:
                 on_submit(buffer.text)
             else:
                 get_app().exit(result=buffer.text)
+        return False
 
     buffer = Buffer(
         history=history,
@@ -263,9 +264,9 @@ def _create_prompt_application(
     )
 
     class PlaceholderProcessor(Processor):
-        def apply_transformation(self, ti):
-            if ti.document.text:
-                return Transformation(ti.fragments)
+        def apply_transformation(self, transformation_input: Any):
+            if transformation_input.document.text:
+                return Transformation(transformation_input.fragments)
             return Transformation([("class:composer.placeholder", "Ask MewCode to do anything")])
 
     buffer_control = BufferControl(buffer=buffer, input_processors=[PlaceholderProcessor()])
@@ -284,7 +285,7 @@ def _create_prompt_application(
             reserved += 7
         return max(0, size.rows - reserved)
 
-    def render_menu():
+    def render_menu() -> Any:
         size = (output or get_app().output).get_size()
         return menu.render(size.columns, available_rows=available_menu_rows())
 
@@ -297,7 +298,7 @@ def _create_prompt_application(
         Condition(lambda: menu.active),
     )
 
-    def render_picker():
+    def render_picker() -> Any:
         picker = picker_getter() if picker_getter is not None else None
         if picker is None:
             return []
@@ -540,12 +541,12 @@ class _LineInput:
         self.on_cancel = on_cancel
         self.cancel_enabled = cancel_enabled
         self._readline_configured = False
-        self._application = None
-        self._application_task = None
-        self._buffer = None
-        self._picker = None
-        self._input_future = None
-        self._picker_future = None
+        self._application: Any = None
+        self._application_task: Any = None
+        self._buffer: Any = None
+        self._picker: Any = None
+        self._input_future: Any = None
+        self._picker_future: Any = None
         self._input_enabled = True
         self._pending_submissions: deque[str] = deque()
         from prompt_toolkit.history import InMemoryHistory
@@ -643,7 +644,7 @@ class _LineInput:
     def application_running(self) -> bool:
         return self._application_task is not None and not self._application_task.done()
 
-    async def run_picker(self, picker) -> object:
+    async def run_picker(self, picker: Any) -> object:
         if self.input_fn is not input:
             return picker.handle_key("enter")
         application, buffer = self._get_application("statusline")
@@ -884,10 +885,10 @@ class LineTerminalRunner:
             agent=self.agent,
         ).render(width=width)
 
-    def _render_picker_preview(self, picker: object) -> str:
-        from mewcode.statusline import StatusLine
-
+    def _render_picker_preview(self, picker: Any) -> str:
         from prompt_toolkit.application import get_app
+
+        from mewcode.statusline import StatusLine
         width = get_app().output.get_size().columns
         return StatusLine(
             model=self.model,
@@ -1176,11 +1177,12 @@ class LineTerminalRunner:
                     self._persist_new_messages(conversation, persisted_ids)
         except asyncio.CancelledError:
             self._finish_stream()
-            take_notifications = getattr(
+            take_notifications: Any = getattr(
                 self.agent, "take_cancellation_notifications", None
             )
             if callable(take_notifications):
-                for tool_name, outcome in take_notifications():
+                notifications: Any = take_notifications()
+                for tool_name, outcome in notifications:
                     self._append_transcript(None, outcome.user_text(tool_name))
         except Exception as exc:
             self._finish_stream()
@@ -1207,13 +1209,13 @@ class LineTerminalRunner:
     async def _process_pending_notifications(
         self, conversation: ConversationManager
     ) -> bool:
-        notification_fn = getattr(self.agent, "notification_fn", None)
+        notification_fn: Any = getattr(self.agent, "notification_fn", None)
         if not callable(notification_fn) or self._turn_active or self._turn_lock.locked():
             return False
         async with self._turn_lock:
             if self._turn_active:
                 return False
-            notes = notification_fn()
+            notes: Any = notification_fn()
             if not notes:
                 return False
             for note in notes:

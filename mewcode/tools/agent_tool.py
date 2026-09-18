@@ -134,7 +134,7 @@ def teammate_requested_permission_mode(parent_mode):
     )
 
 
-class AgentTool(Tool):
+class AgentTool(Tool[AgentToolParams]):
     name = "Agent"
     description = (
         "Launch a sub-agent to handle a task in an isolated context. "

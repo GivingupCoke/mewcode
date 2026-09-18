@@ -106,12 +106,9 @@ class ProcessTaskManager:
     ) -> ManagedProcessTask:
         if self._closing:
             raise RuntimeError("managed process supervisor is shutting down")
-        start = getattr(self._executor, "start", None)
-        if not callable(start):
-            raise TypeError("process executor does not support background tasks")
         try:
             spawned = await asyncio.wait_for(
-                start(argv, policy=policy, cwd=cwd, env=env),
+                self._executor.start(argv, policy=policy, cwd=cwd, env=env),
                 timeout=self.start_timeout,
             )
         except TimeoutError as exc:
@@ -142,12 +139,11 @@ class ProcessTaskManager:
     ) -> None:
         if self._closing:
             raise RuntimeError("managed process supervisor is shutting down")
-        start = getattr(self._executor, "start_detached", None)
-        if not callable(start):
-            raise TypeError("process executor does not support detached tasks")
         try:
             await asyncio.wait_for(
-                start(argv, policy=policy, cwd=cwd, env=env),
+                self._executor.start_detached(
+                    argv, policy=policy, cwd=cwd, env=env
+                ),
                 timeout=self.detached_start_timeout,
             )
         except TimeoutError as exc:

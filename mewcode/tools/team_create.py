@@ -30,7 +30,7 @@ class TeamCreateParams(BaseModel):
     )
 
 
-class TeamCreateTool(Tool):
+class TeamCreateTool(Tool[TeamCreateParams]):
     name = "TeamCreate"
     description = (
         "Create a new team for coordinating multiple agents.\n\n"
@@ -114,7 +114,7 @@ class TeamCreateTool(Tool):
             from mewcode.agents.tool_filter import apply_coordinator_filter
             self._parent_agent.coordinator_mode = True
             self._parent_agent._team_manager = self._team_manager
-            self._parent_agent._full_registry = self._parent_agent.registry
+            setattr(self._parent_agent, "_full_registry", self._parent_agent.registry)
             self._parent_agent.registry = apply_coordinator_filter(self._parent_agent.registry)
             coordinator_note = "\nCoordinator Mode activated: tools narrowed to dispatch-only."
 
