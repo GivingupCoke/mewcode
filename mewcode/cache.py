@@ -8,12 +8,15 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from mewcode.file_access import FileVersion
+
 
 @dataclass(frozen=True)
 class _CacheEntry:
     content: str
     mtime_ns: int | None
     size: int | None
+    version: FileVersion | None = None
 
 
 class FileCache:
@@ -47,7 +50,8 @@ class FileCache:
             return None
         return stat.st_mtime_ns, stat.st_size
 
-    def get(self, path: str, *, boundary_key: str | None = None) -> str | None:
+    def get(self, path: str, *, boundary_key: str | None = None,
+            version: FileVersion | None = None) -> str | None:
         """Return a fresh entry, removing it when the file changed or vanished."""
         key = self._key(path, boundary_key)
         with self._lock:
@@ -55,6 +59,9 @@ class FileCache:
 
         if entry is None:
             return None
+
+        if version is not None:
+            return entry.content if entry.version == version else None
 
         # Old no-key callers historically cached paths that did not exist yet.
         # Keep that narrow compatibility behavior isolated to the legacy
@@ -81,10 +88,13 @@ class FileCache:
         boundary_key: str | None = None,
         mtime_ns: int | None = None,
         size: int | None = None,
+        version: FileVersion | None = None,
     ) -> None:
         """Store content together with the file identity observed at write time."""
         resolved = self._resolved_path(path)
-        observed = self._stat(resolved)
+        if version is not None:
+            mtime_ns, size = version.mtime_ns, version.size
+        observed = self._stat(resolved) if mtime_ns is None or size is None else None
         if mtime_ns is None or size is None:
             if observed is None:
                 # Only the legacy API may cache a not-yet-created path.  A
@@ -99,7 +109,7 @@ class FileCache:
 
         key = (boundary_key or self._LEGACY_BOUNDARY, resolved)
         with self._lock:
-            self._store[key] = _CacheEntry(content, mtime_ns, size)
+            self._store[key] = _CacheEntry(content, mtime_ns, size, version)
 
     def invalidate(self, path: str) -> None:
         """Invalidate every boundary namespace for the resolved path."""

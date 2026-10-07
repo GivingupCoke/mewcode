@@ -1053,6 +1053,14 @@ class ScopedFileHistory:
     def edit(self, path: str, content: str):
         return self._coordinator.edit(self.scope_id, path, content)
 
+    def edit_snapshot(self, path: str, content: str, preimage: bytes | None):
+        """Back up bytes already read under the target lock (None = new file).
+
+        Reopening the locked target would fail on Windows. It could also
+        observe a different preimage after an external replacement on POSIX.
+        """
+        return self._coordinator.edit(self.scope_id, path, content, preimage=preimage)
+
     def track_edit(self, path: str) -> None:
         self._coordinator.track_edit(self.scope_id, path)
 

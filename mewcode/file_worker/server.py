@@ -15,9 +15,12 @@ from typing import Any
 from mewcode.cache import FileCache
 from mewcode.filehistory import FileHistory, ScopedFileHistory
 from mewcode.permissions.protected import project_hook_config_path
+from mewcode.sandbox import SandboxMode, SandboxPolicy
+from mewcode.sandbox.output_logs import is_session_output_log
 from mewcode.tools.base import ToolExecutionContext, ToolResult
 from mewcode.tools.edit_file import EditFile
 from mewcode.tools.file_state_cache import FileStateCache
+from mewcode.file_access import read_snapshot
 from mewcode.tools.glob import Glob
 from mewcode.tools.grep import Grep
 from mewcode.tools.read_file import ReadFile
@@ -53,6 +56,7 @@ class BoundaryValidator:
             data, "additional_writable_paths", default=[]
         )
         self.deny_read = self._paths(data, "deny_read")
+        self.session_tmp = Path(self._string(data, "session_tmp")).resolve(strict=False)
         if self.mode not in {"read-only", "workspace-write", "full-access"}:
             raise ValueError("invalid sandbox mode")
         if self.mode != "full-access" and not self._inside(self.cwd, self.workspace_roots):
@@ -77,7 +81,8 @@ class BoundaryValidator:
         write = tool in {"WriteFile", "EditFile"}
         if self.mode != "full-access":
             allowed = self.writable_roots if write else self.workspace_roots
-            if not self._inside(path, allowed):
+            log_read = not write and is_session_output_log(path, self.session_tmp)
+            if not self._inside(path, allowed) and not log_read:
                 raise ValueError(f"path is outside the worker boundary: {raw_path}")
         if write and self._inside(path, self.protected_paths):
             if not self._is_exact_hook_config_write(path):
@@ -138,17 +143,19 @@ class FileWorkerServer:
                 if path == session_tmp or not path.is_file():
                     continue
                 try:
-                    if path.stat().st_size == 0:
-                        state.record(str(path), path.stat().st_mtime_ns)
-                except OSError:
+                    snapshot = read_snapshot(path)
+                    if not snapshot.data:
+                        state.record(str(path), snapshot.version)
+                except (OSError, RuntimeError):
                     continue
         for path in self.boundary.additional_writable_paths:
             if not path.is_file():
                 continue
             try:
-                if path.stat().st_size == 0:
-                    state.record(str(path), path.stat().st_mtime_ns)
-            except OSError:
+                snapshot = read_snapshot(path)
+                if not snapshot.data:
+                    state.record(str(path), snapshot.version)
+            except (OSError, RuntimeError):
                 continue
         self.history: FileHistory | None = None
         history = boundary.get("history")
@@ -192,7 +199,21 @@ class FileWorkerServer:
         # Retain the attribute for embedders that inspected the old server,
         # but file.execute never falls back to this unscoped bundle.
         self.tools = self._build_tools(state, self.history)
-        self.context = ToolExecutionContext(working_directory=str(self.boundary.cwd))
+        self.context = ToolExecutionContext(
+            working_directory=str(self.boundary.cwd),
+            sandbox_policy=SandboxPolicy(
+                workspace_roots=self.boundary.workspace_roots,
+                session_tmp=Path(BoundaryValidator._string(boundary, "session_tmp")),
+                protected_paths=self.boundary.protected_paths,
+                protected_directories=self.boundary.protected_directories,
+                additional_writable_paths=tuple(
+                    path for path in self.boundary.writable_roots
+                    if path not in self.boundary.workspace_roots
+                    and str(path) != boundary["session_tmp"]
+                ),
+                mode=SandboxMode(self.boundary.mode),
+            ),
+        )
         self.tasks: dict[int, asyncio.Task[None]] = {}
         self.write_lock = asyncio.Lock()
 
@@ -433,8 +454,9 @@ class FileWorkerServer:
                 self.boundary.validate_tool(tool_name, arguments)
                 tool = scope.tools[tool_name]
                 validated = tool.params_model.model_validate(arguments)
+                context = self.context.with_path_bindings(params.get("authorized_paths", []))
                 result: ToolResult = asyncio.run(
-                    tool.execute_authorized(validated, self.context)
+                    tool.execute_authorized(validated, context)
                 )
                 return {"output": result.output, "is_error": result.is_error}
         if not method.startswith("history."):

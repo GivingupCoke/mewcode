@@ -23,6 +23,7 @@ from mewcode.sandbox.executor import (
 )
 from mewcode.sandbox.policy import SandboxMode, SandboxPolicy
 from mewcode.tools.base import ToolExecutionContext, ToolResult
+from mewcode.locking import async_state_file_lock
 
 log = logging.getLogger(__name__)
 
@@ -185,6 +186,7 @@ class FileWorkerClient:
         self._known_scopes: set[str] = set()
         self._scope_specs: dict[str, tuple[str | None, str | None, str | None]] = {}
         self._scope_recovery_locks: dict[str, asyncio.Lock] = {}
+        self._materialized_files: dict[str, tuple[int, int]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -308,6 +310,32 @@ class FileWorkerClient:
         self._scope_specs.pop(scope_id, None)
 
     async def execute(
+        self, tool_name: str, arguments: dict[str, Any], context: ToolExecutionContext,
+    ) -> ToolResult:
+        try:
+            context = self._materialized_context(context)
+        except (OSError, PermissionError) as exc:
+            return ToolResult(f"Error: {exc}", True)
+        if (tool_name not in {"WriteFile", "EditFile"} or context is None
+                or not isinstance(arguments.get("file_path"), str)):
+            return await self._execute_unlocked(tool_name, arguments, context)
+        path = context.resolve_path(arguments.get("file_path", ""))
+        # Workers intentionally have a private HOME. Coordinate their writes
+        # in the host's shared lock namespace, without granting sandbox access
+        # to the user's control files or lock directory.
+        try:
+            async with async_state_file_lock(path):
+                try:
+                    return await self._execute_unlocked(tool_name, arguments, context)
+                except (asyncio.CancelledError, FileWorkerOutcomeUnknownError):
+                    # A cancelled RPC may still have a thread writing remotely.
+                    # Stop it before releasing the host's ownership of the path.
+                    await self._stop_after_requests()
+                    raise
+        except TimeoutError as error:
+            return ToolResult(output=f"Error: {error}", is_error=True)
+
+    async def _execute_unlocked(
         self,
         tool_name: str,
         arguments: dict[str, Any],
@@ -325,12 +353,14 @@ class FileWorkerClient:
         for attempt in range(attempts):
             try:
                 await self._ensure_scope_available(context, scope_id)
+                context = self._materialized_context(context)
                 result = await self.request(
                     "file.execute",
                     {
                         "tool": tool_name,
                         "arguments": arguments,
                         "scope_id": scope_id,
+                        "authorized_paths": [list(row) for row in context.authorized_paths],
                     },
                     context,
                 )
@@ -765,8 +795,28 @@ class FileWorkerClient:
     def _worker_launch_policy(self, policy: SandboxPolicy) -> SandboxPolicy:
         return policy
 
-    @staticmethod
-    def _prepare_additional_write_paths(policy: SandboxPolicy) -> None:
+    def _materialized_context(self, context: ToolExecutionContext) -> ToolExecutionContext:
+        bindings = []
+        for raw, resolved, device, inode in context.authorized_paths:
+            if device is None and resolved in self._materialized_files:
+                path = Path(resolved)
+                observed = path.stat(follow_symlinks=False)
+                identity = observed.st_dev, observed.st_ino
+                if identity != self._materialized_files[resolved] or observed.st_size != 0:
+                    raise PermissionError("Authorized placeholder changed; request new approval")
+                device, inode = identity
+            bindings.append((raw, resolved, device, inode))
+        return replace(context, authorized_paths=tuple(bindings))
+
+    def _create_write_placeholder(self, path: Path) -> None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            observed = os.fstat(fd)
+            self._materialized_files[str(path)] = observed.st_dev, observed.st_ino
+        finally:
+            os.close(fd)
+
+    def _prepare_additional_write_paths(self, policy: SandboxPolicy) -> None:
         for path in policy.additional_writable_paths:
             if path.is_symlink():
                 raise FileWorkerProtocolError(
@@ -790,10 +840,10 @@ class FileWorkerClient:
                             )
                         continue
                     parent.mkdir()
-                path.touch(exist_ok=False)
+                self._create_write_placeholder(path)
                 continue
             if not path.parent.is_dir():
                 raise FileWorkerProtocolError(
                     f"authorized write parent does not exist: {path.parent}"
                 )
-            path.touch(exist_ok=False)
+            self._create_write_placeholder(path)

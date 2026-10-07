@@ -8,7 +8,7 @@ import hashlib
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
@@ -40,6 +40,8 @@ class ToolExecutionContext:
     working_directory: str = ""
     sandbox_policy: SandboxPolicy | None = None
     execution_scope_id: str | None = None
+    activity_callback: ActivityCallback | None = None
+    authorized_paths: tuple[tuple[str, str, int | None, int | None], ...] = ()
 
     @classmethod
     def from_environment(
@@ -49,22 +51,85 @@ class ToolExecutionContext:
         working_directory: str = "",
         sandbox_policy: SandboxPolicy | None = None,
         execution_scope_id: str | None = None,
+        activity_callback: ActivityCallback | None = None,
     ) -> ToolExecutionContext:
         return cls(
             environment=tuple(environment.items()),
             working_directory=working_directory,
             sandbox_policy=sandbox_policy,
             execution_scope_id=execution_scope_id,
+            activity_callback=activity_callback,
         )
 
     def environment_dict(self) -> dict[str, str]:
         return dict(self.environment)
 
+    def requires_file_identity(self, path: Path) -> bool:
+        """Exact writable file mounts cannot publish a replacement directory entry."""
+        policy = self.sandbox_policy
+        if policy is None or policy.mode.value == "full-access":
+            return False
+        candidate = path.resolve(strict=False)
+        return any(candidate == root.resolve(strict=False) and root.is_file()
+                   for root in policy.writable_roots)
+
     def resolve_path(self, path: str | Path) -> Path:
+        for raw, resolved, device, inode in self.authorized_paths:
+            if str(path) not in {raw, resolved}:
+                continue
+            candidate = Path(resolved)
+            current = self._unbound_path(path)
+            if current != candidate:
+                raise PermissionError("Authorized file target changed; request new approval")
+            observed = self._path_identity(candidate)
+            if observed != (device, inode):
+                raise PermissionError("Authorized file identity changed; request new approval")
+            return candidate
+        return self._unbound_path(path)
+
+    def _unbound_path(self, path: str | Path) -> Path:
         candidate = Path(path).expanduser()
         if not candidate.is_absolute() and self.working_directory:
             candidate = Path(self.working_directory) / candidate
         return candidate.resolve(strict=False)
+
+    @staticmethod
+    def _path_identity(path: Path) -> tuple[int | None, int | None]:
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return None, None
+        return info.st_dev, info.st_ino
+
+    def bind_paths(self, paths: list[str]) -> ToolExecutionContext:
+        bindings = []
+        for raw in paths:
+            target = self._unbound_path(raw)
+            device, inode = self._path_identity(target)
+            bindings.append((raw, str(target), device, inode))
+        return replace(self, authorized_paths=tuple(bindings))
+
+    def authorized_identity(self, path: Path) -> tuple[int | None, int | None] | None:
+        for _raw, resolved, device, inode in self.authorized_paths:
+            if str(path) == resolved:
+                return device, inode
+        return None
+
+    def with_path_bindings(self, data: object) -> ToolExecutionContext:
+        if not isinstance(data, (list, tuple)):
+            raise ValueError("invalid authorized path bindings")
+        paths = []
+        for row in data:
+            if not isinstance(row, (list, tuple)) or len(row) != 4:
+                raise ValueError("invalid authorized path binding")
+            raw, resolved, device, inode = row
+            if not isinstance(raw, str) or not isinstance(resolved, str) or not Path(resolved).is_absolute():
+                raise ValueError("invalid authorized path spelling")
+            if not ((device is None and inode is None) or
+                    (type(device) is int and type(inode) is int)):
+                raise ValueError("invalid authorized file identity")
+            paths.append((raw, resolved, device, inode))
+        return replace(self, authorized_paths=tuple(paths))
 
     @staticmethod
     def _canonical_boundary_paths(values: object) -> tuple[str, ...]:
@@ -121,6 +186,15 @@ class ToolExecutionContext:
                 ),
                 "deny_read": self._canonical_boundary_paths(
                     getattr(policy, "deny_read", ())
+                ),
+                "git_readable_paths": self._canonical_boundary_paths(
+                    getattr(policy, "git_readable_paths", ())
+                ),
+                "git_writable_paths": self._canonical_boundary_paths(
+                    getattr(policy, "git_writable_paths", ())
+                ),
+                "git_maintenance_disabled": bool(
+                    getattr(policy, "git_maintenance_disabled", False)
                 ),
                 "additional_writable_paths": self._canonical_boundary_paths(
                     getattr(policy, "additional_writable_paths", ())

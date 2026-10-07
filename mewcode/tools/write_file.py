@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
+from mewcode.file_access import FileVersion, locked_file
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -78,33 +80,54 @@ class WriteFile(Tool[Params]):
             if context is None:
                 return ToolResult("Error: file worker requires an authorized execution context", True)
             return await self._file_worker.execute(self.name, params.model_dump(), context)
-        path = context.resolve_path(params.file_path) if context else Path(params.file_path)
+        path = context.resolve_path(params.file_path) if context else Path(params.file_path).expanduser().resolve()
+        expected = self._state_cache.observed(str(path)) if self._state_cache else None
+        had_record = self._state_cache.has_record(str(path)) if self._state_cache else False
+        preserve_identity = context.requires_file_identity(path) if context else False
+        return await asyncio.to_thread(self._write_local, path, params, expected, had_record, preserve_identity,
+                                       context.authorized_identity(path) if context else None)
 
-        if self._state_cache and path.exists():
-            resolved = str(path.resolve())
-            ok, err_msg = self._state_cache.check(resolved)
-            if not ok:
-                return ToolResult(output=err_msg, is_error=True)
-
+    def _write_local(self, path: Path, params: Params, expected: FileVersion | None,
+                     had_record: bool, preserve_identity: bool = False,
+                     authorized_identity: tuple[int | None, int | None] | None = None) -> ToolResult:
         try:
-            history_edit = getattr(self.file_history, "edit", None)
-            if self.file_history is not None and not callable(history_edit):
-                self.file_history.track_edit(str(path))
-            lease = (
-                cast(
-                    AbstractContextManager[Any],
-                    history_edit(str(path), params.content),
-                )
-                if callable(history_edit)
-                else nullcontext()
-            )
-            with lease:
+            create = authorized_identity == (None, None) or not path.exists()
+            if create and had_record:
+                return ToolResult("Error: file has been modified since last read (deleted). Read it again before writing.", True)
+            if not create and self._state_cache and expected is None:
+                return ToolResult("Error: file has not been read yet. Read it first before editing.", True)
+            if create:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(params.content, encoding="utf-8")
-            if self._cache is not None:
-                self._cache.invalidate(str(path.resolve()))
-            if self._state_cache:
-                self._state_cache.update(str(path.resolve()))
+            with locked_file(path, exclusive=True, create=create, preserve_identity=preserve_identity,
+                             authorized_identity=authorized_identity) as target:
+                snapshot = target.snapshot()
+                if create:
+                    if snapshot.data:
+                        return ToolResult("Error: newly created file changed before writing. Read it again.", True)
+                elif self._state_cache:
+                    ok, err_msg = self._state_cache.check(str(path), snapshot.version, expected=expected)
+                    if not ok:
+                        return ToolResult(output=err_msg, is_error=True)
+                history_snapshot = getattr(self.file_history, "edit_snapshot", None)
+                history_edit = getattr(self.file_history, "edit", None)
+                if callable(history_snapshot):
+                    lease = history_snapshot(str(path), params.content, None if create else snapshot.data)
+                elif callable(history_edit):
+                    lease = history_edit(str(path), params.content)
+                else:
+                    if self.file_history is not None:
+                        self.file_history.track_edit(str(path))
+                    lease = nullcontext()
+                with cast(AbstractContextManager[Any], lease):
+                    version = target.write(params.content, expected=snapshot.version)
+                if self._cache is not None:
+                    self._cache.invalidate(str(path))
+                if self._state_cache:
+                    self._state_cache.update(str(path), version)
+        except FileExistsError:
+            return ToolResult("Error: file was created by another writer. Read it before overwriting.", True)
+        except FileNotFoundError:
+            return ToolResult("Error: file disappeared before writing. Read it again.", True)
         except Exception as e:
             return ToolResult(output=f"Error writing file: {e}", is_error=True)
         return ToolResult(output=f"Successfully wrote to {params.file_path}")

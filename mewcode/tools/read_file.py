@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
+from mewcode.file_access import read_snapshot
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -70,7 +72,11 @@ class ReadFile(Tool[Params]):
             if context is None:
                 return ToolResult("Error: file worker requires an authorized execution context", True)
             return await self._file_worker.execute(self.name, params.model_dump(), context)
-        path = context.resolve_path(params.file_path) if context else Path(params.file_path)
+        path = context.resolve_path(params.file_path) if context else Path(params.file_path).expanduser().resolve()
+        return await asyncio.to_thread(self._read_local, path, params, context)
+
+    def _read_local(self, path: Path, params: Params,
+                    context: ToolExecutionContext | None) -> ToolResult:
         if not path.exists():
             return ToolResult(output=f"Error: file not found: {params.file_path}", is_error=True)
         if not path.is_file():
@@ -80,24 +86,23 @@ class ReadFile(Tool[Params]):
         boundary_key = context.execution_boundary_key if context else None
 
         try:
+            # Always observe the bytes under a shared target lock. A metadata
+            # cache hit cannot prove freshness when timestamps are restored.
+            snapshot = read_snapshot(path, authorized_identity=context.authorized_identity(path) if context else None)
             text = (
-                self._cache.get(resolved, boundary_key=boundary_key)
+                self._cache.get(resolved, boundary_key=boundary_key, version=snapshot.version)
                 if self._cache is not None and boundary_key is not None
                 else None
             )
             if text is None:
-                text = path.read_text(encoding="utf-8")
+                text = snapshot.text
                 if self._cache is not None and boundary_key is not None:
-                    self._cache.put(resolved, text, boundary_key=boundary_key)
+                    self._cache.put(resolved, text, boundary_key=boundary_key, version=snapshot.version)
         except Exception as e:
             return ToolResult(output=f"Error reading file: {e}", is_error=True)
 
         if self._state_cache:
-            try:
-                mtime_ns = path.stat().st_mtime_ns
-                self._state_cache.record(resolved, mtime_ns)
-            except OSError:
-                pass
+            self._state_cache.record(resolved, snapshot.version)
 
         lines = text.splitlines()
         selected = lines[params.offset : params.offset + params.limit]

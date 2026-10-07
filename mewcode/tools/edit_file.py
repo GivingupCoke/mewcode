@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
+from mewcode.file_access import FileVersion, locked_file
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -79,50 +81,49 @@ class EditFile(Tool[Params]):
             if context is None:
                 return ToolResult("Error: file worker requires an authorized execution context", True)
             return await self._file_worker.execute(self.name, params.model_dump(), context)
-        path = context.resolve_path(params.file_path) if context else Path(params.file_path)
-        if not path.exists():
-            return ToolResult(output=f"Error: file not found: {params.file_path}", is_error=True)
+        path = context.resolve_path(params.file_path) if context else Path(params.file_path).expanduser().resolve()
+        # Capture the calling scope's version before waiting for another write.
+        expected = self._state_cache.observed(str(path)) if self._state_cache else None
+        preserve_identity = context.requires_file_identity(path) if context else False
+        return await asyncio.to_thread(self._edit_local, path, params, expected, preserve_identity,
+                                       context.authorized_identity(path) if context else None)
 
-        if self._state_cache:
-            resolved = str(path.resolve())
-            ok, err_msg = self._state_cache.check(resolved)
-            if not ok:
-                return ToolResult(output=err_msg, is_error=True)
-
+    def _edit_local(self, path: Path, params: Params, expected: FileVersion | None, preserve_identity: bool = False,
+                    authorized_identity: tuple[int | None, int | None] | None = None) -> ToolResult:
         try:
-            content = path.read_text(encoding="utf-8")
+            with locked_file(path, exclusive=True, preserve_identity=preserve_identity,
+                             authorized_identity=authorized_identity) as target:
+                snapshot = target.snapshot()
+                if self._state_cache:
+                    ok, err_msg = self._state_cache.check(str(path), snapshot.version, expected=expected)
+                    if not ok:
+                        return ToolResult(output=err_msg, is_error=True)
+                content = snapshot.text
+                count = content.count(params.old_string)
+                if count == 0:
+                    return ToolResult(output="Error: old_string not found in file", is_error=True)
+                if count > 1:
+                    return ToolResult(output=f"Error: old_string found {count} times, must be unique", is_error=True)
+                new_content = content.replace(params.old_string, params.new_string, 1)
+                history_snapshot = getattr(self.file_history, "edit_snapshot", None)
+                history_edit = getattr(self.file_history, "edit", None)
+                if callable(history_snapshot):
+                    lease = history_snapshot(str(path), new_content, snapshot.data)
+                elif callable(history_edit):
+                    lease = history_edit(str(path), new_content)
+                else:
+                    if self.file_history is not None:
+                        self.file_history.track_edit(str(path))
+                    lease = nullcontext()
+                with cast(AbstractContextManager[Any], lease):
+                    version = target.write(new_content, expected=snapshot.version)
+                if self._cache is not None:
+                    self._cache.invalidate(str(path))
+                if self._state_cache:
+                    self._state_cache.update(str(path), version)
+        except FileNotFoundError:
+            return ToolResult(output=f"Error: file not found: {params.file_path}. Read it again before editing.", is_error=True)
         except Exception as e:
-            return ToolResult(output=f"Error reading file: {e}", is_error=True)
-
-        count = content.count(params.old_string)
-        if count == 0:
-            return ToolResult(output="Error: old_string not found in file", is_error=True)
-        if count > 1:
-            return ToolResult(
-                output=f"Error: old_string found {count} times, must be unique",
-                is_error=True,
-            )
-
-        new_content = content.replace(params.old_string, params.new_string, 1)
-        try:
-            history_edit = getattr(self.file_history, "edit", None)
-            if self.file_history is not None and not callable(history_edit):
-                self.file_history.track_edit(str(path))
-            lease = (
-                cast(
-                    AbstractContextManager[Any],
-                    history_edit(str(path), new_content),
-                )
-                if callable(history_edit)
-                else nullcontext()
-            )
-            with lease:
-                path.write_text(new_content, encoding="utf-8")
-            if self._cache is not None:
-                self._cache.invalidate(str(path.resolve()))
-            if self._state_cache:
-                self._state_cache.update(str(path.resolve()))
-        except Exception as e:
-            return ToolResult(output=f"Error writing file: {e}", is_error=True)
+            return ToolResult(output=f"Error editing file: {e}", is_error=True)
 
         return ToolResult(output=f"Successfully edited {params.file_path}")

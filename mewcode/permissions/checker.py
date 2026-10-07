@@ -97,6 +97,18 @@ class PermissionChecker:
                 tool, arguments
             )
         )
+        if tool.name in {"ReadFile", "WriteFile", "EditFile"}:
+            try:
+                execution_context = execution_context.bind_paths(
+                    extract_path_targets(tool.name, arguments)
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                return Decision("deny", f"File authorization failed: {exc}")
+            if prior_execution_context is not None and (
+                prior_execution_context.authorized_paths != execution_context.authorized_paths
+                or prior_execution_context.working_directory != execution_context.working_directory
+            ):
+                return Decision("deny", "Authorized file target or identity changed; request new approval")
 
         # Layer 0: 识别 Plan 模式的极少数例外，安全边界仍需继续检查。
         if self.mode == PermissionMode.PLAN:

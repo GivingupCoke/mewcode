@@ -6,19 +6,22 @@ from unittest.mock import patch
 
 import pytest
 
+from mewcode.file_access import read_snapshot
+
 from mewcode.tools.edit_file import EditFile, Params as EditParams
 from mewcode.tools.file_state_cache import FileStateCache
 from mewcode.tools.read_file import Params as ReadParams, ReadFile
 from mewcode.tools.write_file import Params as WriteParams, WriteFile
 
 
-def test_update_does_not_read_file_contents(tmp_path: Path) -> None:
+def test_update_committed_version_does_not_read_file_contents(tmp_path: Path) -> None:
     path = tmp_path / "target.txt"
     path.write_text("content", encoding="utf-8")
     cache = FileStateCache()
+    version = read_snapshot(path).version
 
-    with patch.object(Path, "read_text", side_effect=AssertionError("unexpected read")):
-        cache.update(str(path))
+    with patch("mewcode.tools.file_state_cache.read_snapshot", side_effect=AssertionError("unexpected read")):
+        cache.update(str(path), version)
 
     assert cache.check(str(path)) == (True, "")
 
@@ -48,14 +51,16 @@ def test_zero_mtime_is_a_valid_read_record(tmp_path: Path) -> None:
     assert cache.check(str(path)) == (True, "")
 
 
-def test_deleted_recorded_file_keeps_existing_check_behavior(tmp_path: Path) -> None:
+def test_deleted_recorded_file_is_a_version_conflict(tmp_path: Path) -> None:
     path = tmp_path / "target.txt"
     path.write_text("content", encoding="utf-8")
     cache = FileStateCache()
     cache.record(str(path), path.stat().st_mtime_ns)
     path.unlink()
 
-    assert cache.check(str(path)) == (True, "")
+    ok, message = cache.check(str(path))
+    assert not ok
+    assert "modified since last read" in message
 
 
 @pytest.mark.asyncio
@@ -95,10 +100,12 @@ async def test_read_before_write_gates_and_no_readback(
     assert path.read_text(encoding="utf-8") == "external"
     assert not (await reader.execute_authorized(ReadParams(file_path=str(path)))).is_error
 
-    with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as reads:
+    # Committed fingerprints are supplied by the transaction; updating the
+    # scope must not reopen the file after releasing its write lock.
+    with patch("mewcode.tools.file_state_cache.read_snapshot",
+               side_effect=AssertionError("unexpected post-write readback")):
         assert not (await replace("external", "after")).is_error
         assert not (await replace("after", "final")).is_error
-        assert reads.call_count == (2 if tool_kind == "edit" else 0)
 
     assert path.read_text(encoding="utf-8") == "final"
     assert cache.check(str(path)) == (True, "")

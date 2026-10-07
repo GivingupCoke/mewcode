@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import threading
 
@@ -50,6 +51,36 @@ class PassthroughBackend(SandboxBackend):
 
     def build_command(self, argv, *, policy, cwd):
         return tuple(argv)
+
+
+@pytest.mark.asyncio
+async def test_worker_write_uses_host_path_lock_without_blocking_event_loop(tmp_path, sandbox_manager):
+    from mewcode.locking import state_ownership_lock
+
+    path = tmp_path / "shared.txt"
+    path.write_text("before", encoding="utf-8")
+    context = _context(sandbox_manager, tmp_path)
+    worker = FileWorkerClient(sandbox_manager.backend)
+    ownership = state_ownership_lock(path).acquire()
+    pending = None
+    try:
+        await _create_main_scope(worker, context)
+        read = await worker.execute("ReadFile", {"file_path": str(path)}, context)
+        assert not read.is_error
+        pending = asyncio.create_task(worker.execute(
+            "EditFile", {"file_path": str(path), "old_string": "before", "new_string": "after"}, context,
+        ))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+        assert path.read_text(encoding="utf-8") == "before"
+        ownership.close()
+        assert not (await pending).is_error
+        assert path.read_text(encoding="utf-8") == "after"
+    finally:
+        ownership.close()
+        if pending is not None and not pending.done():
+            pending.cancel()
+        await worker.close()
 
 
 @pytest.fixture
@@ -147,6 +178,21 @@ async def test_registry_routes_all_file_tools_through_one_long_lived_worker(
         assert "notes.txt:2:gamma" in grep.output
         assert worker.start_count == 1
         assert worker.is_running
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group contract")
+async def test_file_worker_owns_a_dedicated_process_group(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _context(sandbox_manager, tmp_path)
+    try:
+        await _create_main_scope(worker, context)
+        assert worker.pid is not None
+        assert os.getpgid(worker.pid) == worker.pid
     finally:
         await worker.close()
 

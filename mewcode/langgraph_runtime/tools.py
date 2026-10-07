@@ -195,6 +195,7 @@ def _serialize_execution_context(
         "working_directory": context.working_directory,
         "sandbox_policy": policy_data,
         "execution_scope_id": context.execution_scope_id,
+        "authorized_paths": [list(row) for row in context.authorized_paths],
     }
 
 
@@ -244,7 +245,7 @@ def _deserialize_execution_context(
             if data.get("execution_scope_id") is not None
             else None
         ),
-    )
+    ).with_path_bindings(data.get("authorized_paths", []))
 
 
 def langchain_tools_from_registry(
@@ -1340,7 +1341,7 @@ class MewCodeSecureToolNode:
         request = ToolApprovalRequest(
             tool_call_id=call.tool_call_id,
             tool_name=call.tool_name,
-            description=self._permission_description(call, tool),
+            description=self._permission_description(call, tool, decision.execution_context),
             arguments=call.arguments,
             allow_session=is_mcp and decision.persistence_allowed,
             allow_always=(not is_mcp or decision.persistence_allowed),
@@ -1474,7 +1475,8 @@ class MewCodeSecureToolNode:
             error=error,
         )
 
-    def _permission_description(self, call: _ToolCall, tool: Tool) -> str:
+    def _permission_description(self, call: _ToolCall, tool: Tool,
+                                context: ToolExecutionContext | None = None) -> str:
         if getattr(tool, "authorization_kind", "generic") == "mcp":
             from mewcode.permissions.mcp_policy import describe_mcp_permission
 
@@ -1493,7 +1495,12 @@ class MewCodeSecureToolNode:
         if call.tool_name == "Bash":
             return str(call.arguments.get("command", call.tool_name))
         if call.tool_name in {"ReadFile", "WriteFile", "EditFile"}:
-            return str(call.arguments.get("file_path", call.tool_name))
+            raw = str(call.arguments.get("file_path", call.tool_name))
+            if context is not None:
+                for requested, resolved, _device, _inode in context.authorized_paths:
+                    if raw == requested and raw != resolved:
+                        return f"{raw} (resolved target: {resolved})"
+            return raw
         return str(call.arguments)
 
     @staticmethod
