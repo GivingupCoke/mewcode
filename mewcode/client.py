@@ -9,10 +9,12 @@ from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator
 
 from anthropic import AsyncAnthropic
+import httpx
 from openai import AsyncOpenAI
 
 from mewcode.config import ProviderConfig
 from mewcode.conversation import ConversationManager
+from mewcode.model_capabilities import anthropic_thinking_config
 from mewcode.serialization import (
     build_anthropic_messages,
     build_chat_completion_messages,
@@ -34,6 +36,12 @@ from mewcode.tools.base import (
 # /v1/models 端点拖延启动。超时后降级为 None（即"未知"），
 # 由下一层 context window 解析逻辑接管。
 ANTHROPIC_MODEL_FETCH_TIMEOUT = 3.0
+INTERACTIVE_HTTP_TIMEOUT: Any = httpx.Timeout(
+    connect=10.0,
+    read=None,
+    write=30.0,
+    pool=30.0,
+)
 
 
 _EPHEMERAL = {"type": "ephemeral"}
@@ -117,15 +125,6 @@ class LLMClient(ABC):
         pass
 
 
-def _supports_adaptive_thinking(model: str) -> bool:
-    for family in ("claude-opus-4-", "claude-sonnet-4-"):
-        if model.startswith(family):
-            rest = model[len(family):]
-            if rest and rest[0].isdigit() and int(rest[0]) >= 6:
-                return True
-    return False
-
-
 class AnthropicClient(LLMClient):
     def __init__(self, config: ProviderConfig) -> None:
         self.model = config.model
@@ -137,7 +136,11 @@ class AnthropicClient(LLMClient):
                 "Anthropic API key not found. "
                 "Set it in .mewcode/config.yaml or via ANTHROPIC_API_KEY env var."
             )
-        self._client = AsyncAnthropic(api_key=api_key, base_url=config.base_url)
+        self._client = AsyncAnthropic(
+            api_key=api_key,
+            base_url=config.base_url,
+            timeout=INTERACTIVE_HTTP_TIMEOUT,
+        )
 
     def set_max_output_tokens(self, tokens: int) -> None:
         self.max_output_tokens = tokens
@@ -192,14 +195,13 @@ class AnthropicClient(LLMClient):
         if tools:
             kwargs["tools"] = _mark_last_tool_for_cache(tools)
 
-        if self.thinking:
-            if _supports_adaptive_thinking(self.model):
-                kwargs["thinking"] = {"type": "enabled", "budget_tokens": 0}
-            else:
-                kwargs["thinking"] = {
-                    "type": "enabled",
-                    "budget_tokens": max(self.max_output_tokens - 1, 1024),
-                }
+        thinking = anthropic_thinking_config(
+            self.model,
+            enabled=self.thinking,
+            max_output_tokens=self.max_output_tokens,
+        )
+        if thinking is not None:
+            kwargs["thinking"] = thinking
 
         current_tool_name = ""
         current_tool_id = ""
@@ -296,7 +298,11 @@ class OpenAIClient(LLMClient):
                 "OpenAI API key not found. "
                 "Set it in .mewcode/config.yaml or via OPENAI_API_KEY env var."
             )
-        self._client = AsyncOpenAI(api_key=api_key, base_url=config.base_url)
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=config.base_url,
+            timeout=INTERACTIVE_HTTP_TIMEOUT,
+        )
 
     def set_max_output_tokens(self, tokens: int) -> None:
         self.max_output_tokens = tokens
@@ -419,7 +425,11 @@ class OpenAICompatClient(LLMClient):
                 "OpenAI-compatible API key not found. "
                 "Set it in .mewcode/config.yaml or via OPENAI_API_KEY env var."
             )
-        self._client = AsyncOpenAI(api_key=api_key, base_url=config.base_url)
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=config.base_url,
+            timeout=INTERACTIVE_HTTP_TIMEOUT,
+        )
 
     def set_max_output_tokens(self, tokens: int) -> None:
         self.max_output_tokens = tokens

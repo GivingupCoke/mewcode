@@ -83,7 +83,7 @@ def test_anthropic_opus_46_uses_adaptive_thinking() -> None:
     assert chat_model.thinking == {"type": "adaptive"}
 
 
-def test_anthropic_sonnet_46_keeps_explicit_thinking_budget() -> None:
+def test_anthropic_sonnet_46_uses_adaptive_thinking() -> None:
     chat_model = create_langchain_chat_model(
         _provider(
             "anthropic",
@@ -94,7 +94,7 @@ def test_anthropic_sonnet_46_keeps_explicit_thinking_budget() -> None:
     )
 
     assert isinstance(chat_model, ChatAnthropic)
-    assert chat_model.thinking == {"type": "enabled", "budget_tokens": 8191}
+    assert chat_model.thinking == {"type": "adaptive"}
 
 
 def test_older_anthropic_models_use_bounded_thinking_budget() -> None:

@@ -2,56 +2,49 @@
 
 from __future__ import annotations
 
-import re
+from functools import cached_property
 from typing import Any
 
+import httpx
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
 from mewcode.config import ProviderConfig
+from mewcode.model_capabilities import (
+    AnthropicThinkingConfigurationError,
+    anthropic_thinking_config,
+)
 
 
 class ModelConfigurationError(ValueError):
     """Raised when a provider cannot be represented by a LangChain model."""
 
 
-_ANTHROPIC_MODEL_VERSION = re.compile(
-    r"^claude-(?P<family>opus|sonnet)-(?P<major>\d+)"
-    r"(?:-(?P<minor>\d+))?(?:-|$)"
-)
+class _InteractiveChatAnthropic(ChatAnthropic):
+    """Use per-phase HTTP deadlines without a total streaming deadline."""
 
-
-def _supports_adaptive_thinking(model: str) -> bool:
-    match = _ANTHROPIC_MODEL_VERSION.match(model.lower())
-    if match is None:
-        return False
-    family = match.group("family")
-    major = int(match.group("major"))
-    if major >= 5:
-        return True
-    minor_text = match.group("minor")
-    if family != "opus" or major != 4 or minor_text is None:
-        return False
-    # Anthropic date suffixes are also numeric (for example 20250514), so only
-    # short version components may identify Opus 4.6+ here.
-    minor = int(minor_text)
-    return 6 <= minor < 100
+    @cached_property
+    def _client_params(self) -> dict[str, Any]:
+        params = dict(super()._client_params)
+        params["timeout"] = httpx.Timeout(
+            connect=10.0,
+            read=None,
+            write=30.0,
+            pool=30.0,
+        )
+        return params
 
 
 def _anthropic_thinking(config: ProviderConfig) -> dict[str, Any] | None:
-    if not config.thinking:
-        return None
-    if _supports_adaptive_thinking(config.model):
-        return {"type": "adaptive"}
-
-    max_tokens = config.get_max_output_tokens()
-    if max_tokens <= 1024:
-        raise ModelConfigurationError(
-            "Anthropic max_output_tokens must be greater than 1024 when "
-            "thinking is enabled for a model without adaptive thinking."
+    try:
+        return anthropic_thinking_config(
+            config.model,
+            enabled=config.thinking,
+            max_output_tokens=config.get_max_output_tokens(),
         )
-    return {"type": "enabled", "budget_tokens": max_tokens - 1}
+    except AnthropicThinkingConfigurationError as error:
+        raise ModelConfigurationError(str(error)) from error
 
 
 def create_langchain_chat_model(config: ProviderConfig) -> BaseChatModel:
@@ -81,11 +74,26 @@ def create_langchain_chat_model(config: ProviderConfig) -> BaseChatModel:
         "stream_usage": True,
     }
     if config.protocol == "openai":
-        return ChatOpenAI(**common, use_responses_api=True)
+        return ChatOpenAI(
+            **common,
+            timeout=httpx.Timeout(
+                connect=10.0, read=None, write=30.0, pool=30.0
+            ),
+            use_responses_api=True,
+        )
     if config.protocol == "openai-compat":
-        return ChatOpenAI(**common, use_responses_api=False)
+        return ChatOpenAI(
+            **common,
+            timeout=httpx.Timeout(
+                connect=10.0, read=None, write=30.0, pool=30.0
+            ),
+            use_responses_api=False,
+        )
     if config.protocol == "anthropic":
-        return ChatAnthropic(**common, thinking=_anthropic_thinking(config))
+        return _InteractiveChatAnthropic(
+            **common,
+            thinking=_anthropic_thinking(config),
+        )
     raise AssertionError("validated provider protocol was not handled")
 
 
