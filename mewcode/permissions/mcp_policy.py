@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,20 +14,9 @@ from typing import Any, Literal, TypeGuard
 
 import yaml
 
-try:  # POSIX/WSL: advisory file locks provide cross-process serialization.
-    import fcntl
-except ImportError:  # pragma: no cover - exercised only on non-POSIX hosts.
-    fcntl = None
-
-try:  # Native Windows: lock one byte in the stable sidecar file.
-    import msvcrt
-except ImportError:  # pragma: no cover - exercised only on non-Windows hosts.
-    msvcrt = None
-
+from mewcode.locking import SidecarLock
 from mewcode.path_security import (
     absolute_path,
-    ensure_secure_directory,
-    is_link_like,
     secure_atomic_write_text,
     secure_read_text,
 )
@@ -48,17 +36,6 @@ MCPServicePolicy = Literal["cautious", "balanced", "service_hints"]
 MCPEffect = Literal["read", "write", "destructive", "unknown"]
 MCPAssessmentSource = Literal["local_profile", "service_hint", "unknown"]
 MCPServerTrustState = Literal["allow", "deny", "ask"]
-
-_FALLBACK_STATE_LOCKS: dict[str, threading.Lock] = {}
-_FALLBACK_STATE_LOCKS_GUARD = threading.Lock()
-
-
-def _fallback_state_lock(path: Path) -> threading.Lock:
-    """Return a process-local lock for hosts without POSIX ``flock``."""
-    key = os.path.abspath(os.fspath(path))
-    with _FALLBACK_STATE_LOCKS_GUARD:
-        return _FALLBACK_STATE_LOCKS.setdefault(key, threading.Lock())
-
 
 @dataclass(frozen=True)
 class MCPServerIdentity:
@@ -672,49 +649,9 @@ class MCPStateStore:
 
     @contextmanager
     def _exclusive_lock(self):
-        """Serialize state read-modify-write operations across processes.
-
-        The lock is held separately from the state file because the latter is
-        atomically replaced.  POSIX ``flock`` is the authoritative Linux/WSL
-        implementation; native Windows uses ``msvcrt.locking``.  The final
-        process-local fallback only applies to unsupported hosts.
-        """
-        ensure_secure_directory(self.path.parent, root=self._root)
-        lock_path = self.path.with_name(self.path.name + ".lock")
-        if is_link_like(lock_path):
-            raise OSError(f"MCP state lock cannot be a link: {lock_path}")
-        if fcntl is not None:
-            flags = os.O_RDWR | os.O_CREAT
-            nofollow = getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(lock_path, flags | nofollow, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
-            finally:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
-            return
-
-        if msvcrt is not None:  # pragma: no cover - requires native Windows.
-            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b"\0")
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                yield
-            finally:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                finally:
-                    os.close(fd)
-            return
-
-        lock = _fallback_state_lock(lock_path)
-        with lock:
+        # Preserve the existing lock pathname for cooperating older writers.
+        path = self.path.with_name(self.path.name + ".lock")
+        with SidecarLock(path, root=self._root):
             yield
 
     def load_trusted(self) -> set[MCPServerIdentity]:

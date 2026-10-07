@@ -1,16 +1,13 @@
 """Serialize a session's index and collection across threads and processes."""
 from __future__ import annotations
 
-import os
 import threading
-from typing import Any, BinaryIO
+from typing import Any
 
 from mewcode.locking import (
     DEFAULT_LOCK_TIMEOUT,
-    acquire_file_lock,
-    release_file_lock,
+    SidecarLock,
 )
-from mewcode.path_security import is_link_like
 
 
 class HistoryLock:
@@ -18,7 +15,7 @@ class HistoryLock:
         self.owner = owner
         self.thread_lock = threading.RLock()
         self.depth = 0
-        self.handle: BinaryIO | None = None
+        self.handle: SidecarLock | None = None
         self.stamp = object()
 
     def _stamp(self):
@@ -34,16 +31,7 @@ class HistoryLock:
         try:
             if self.depth == 0:
                 path = self.owner.session_dir / ".history.lock"
-                if is_link_like(path):
-                    raise RuntimeError("history lock cannot be a symbolic link")
-                fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                self.handle = os.fdopen(fd, "r+b")
-                if os.name == "nt":
-                    if os.fstat(fd).st_size == 0:
-                        self.handle.write(b"\0")
-                        self.handle.flush()
-                    self.handle.seek(0)
-                acquire_file_lock(fd, timeout=DEFAULT_LOCK_TIMEOUT)
+                self.handle = SidecarLock(path, root=self.owner.session_dir).acquire()
                 if self._stamp() != self.stamp:
                     if self._stamp() is None and any(scope.snapshots for scope in self.owner._scopes.values()):
                         self.owner._gc_safe = False
@@ -69,9 +57,8 @@ class HistoryLock:
                 if handle is None:
                     raise RuntimeError("history file lock is not open")
                 try:
-                    release_file_lock(handle.fileno())
-                finally:
                     handle.close()
+                finally:
                     self.handle = None
         finally:
             self.thread_lock.release()

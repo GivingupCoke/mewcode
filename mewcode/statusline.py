@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os  # noqa: F401 - tests and integrations patch os.replace for failure injection
+import hashlib
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,8 +14,9 @@ import yaml
 from mewcode.path_security import (
     absolute_path,
     secure_atomic_write_text,
-    secure_read_text,
+    secure_read_bytes,
 )
+from mewcode.locking import state_file_lock
 
 DEFAULT_STATUS_ITEMS = [
     "model", "current-dir", "context-used", "run-state", "permissions", "approval-mode"
@@ -26,6 +28,8 @@ VALID_STATUS_ITEMS = frozenset(DEFAULT_STATUS_ITEMS)
 class StatusLineConfig:
     items: list[str] = field(default_factory=lambda: list(DEFAULT_STATUS_ITEMS))
     warnings: list[str] = field(default_factory=list)
+    source_version: str | None = field(default=None, repr=False, compare=False)
+    source_observed: bool = field(default=False, repr=False, compare=False)
 
 
 def _clean_items(value: Any) -> tuple[list[str], list[str]]:
@@ -58,11 +62,11 @@ def _config_root(path: str | Path | None, config_path: Path) -> Path:
 def load_statusline_config(path: str | Path | None = None) -> StatusLineConfig:
     config_path = absolute_path(_config_path(path))
     try:
-        raw = yaml.safe_load(
-            secure_read_text(config_path, root=_config_root(path, config_path))
-        )
+        data = secure_read_bytes(config_path, root=_config_root(path, config_path))
+        version = hashlib.sha256(data).hexdigest()
+        raw = yaml.safe_load(data.decode("utf-8"))
     except FileNotFoundError:
-        return StatusLineConfig()
+        return StatusLineConfig(source_observed=True)
     except PermissionError:
         return StatusLineConfig(warnings=["statusline config unreadable; using defaults"])
     except (OSError, UnicodeError) as exc:
@@ -72,17 +76,24 @@ def load_statusline_config(path: str | Path | None = None) -> StatusLineConfig:
     if not isinstance(raw, dict) or "items" not in raw:
         return StatusLineConfig(warnings=["statusline config damaged; using defaults"])
     items, warnings = _clean_items(raw["items"])
-    return StatusLineConfig(items=items, warnings=warnings)
+    return StatusLineConfig(items=items, warnings=warnings, source_version=version, source_observed=True)
 
 
 def save_statusline_config(path: str | Path | None, config: StatusLineConfig) -> None:
     config_path = absolute_path(_config_path(path))
-    payload = yaml.safe_dump({"items": list(config.items)}, sort_keys=False)
-    secure_atomic_write_text(
-        config_path,
-        payload,
-        root=_config_root(path, config_path),
-    )
+    root = _config_root(path, config_path)
+    with state_file_lock(config_path):
+        try:
+            data = secure_read_bytes(config_path, root=root)
+        except FileNotFoundError:
+            data = None
+        version = hashlib.sha256(data).hexdigest() if data is not None else None
+        if version != config.source_version or (data is not None and not config.source_observed):
+            raise ValueError("状态栏配置已变化，请重新打开后再修改")
+        raw = yaml.safe_load(data.decode("utf-8")) if data is not None else {}
+        raw = raw if isinstance(raw, dict) else {}
+        raw["items"] = list(config.items)
+        secure_atomic_write_text(config_path, yaml.safe_dump(raw, sort_keys=False), root=root)
 
 
 @dataclass(frozen=True)
@@ -104,7 +115,11 @@ class StatusLinePicker:
 
     def __init__(self, path: str | Path | None = None, items: list[str] | None = None):
         self.path = _config_path(path)
-        config = load_statusline_config(self.path) if items is None else StatusLineConfig(items)
+        config = load_statusline_config(self.path)
+        self._source_version = config.source_version
+        self._source_observed = config.source_observed
+        if items is not None:
+            config.items = items
         enabled = set(config.items)
         self._order = list(config.items)
         self._order.extend(item for item in DEFAULT_STATUS_ITEMS if item not in self._order)
@@ -154,7 +169,11 @@ class StatusLinePicker:
             try:
                 save_statusline_config(
                     self.path,
-                    StatusLineConfig([item for item in self._order if item in self._enabled]),
+                    StatusLineConfig(
+                        [item for item in self._order if item in self._enabled],
+                        source_version=self._source_version,
+                        source_observed=self._source_observed,
+                    ),
                 )
             except (OSError, ValueError) as exc:
                 self.error = str(exc)

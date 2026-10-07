@@ -102,6 +102,22 @@ class TestLoadInstructions:
         result = load_instructions(str(tmp_path))
         assert result == ""
 
+    def test_missing_worktree_local_instructions_fall_back_to_source(
+        self, tmp_path: Path
+    ) -> None:
+        workspace = tmp_path / "worktree"
+        source = tmp_path / "source"
+        workspace.mkdir()
+        local_dir = source / ".mewcode"
+        local_dir.mkdir(parents=True)
+        (local_dir / "MEWCODE.md").write_text(
+            "source-only instructions", encoding="utf-8"
+        )
+
+        result = load_instructions(str(workspace), fallback_root=str(source))
+
+        assert "source-only instructions" in result
+
 # =========================================================================
 # B. 会话记录 SessionRecord
 # =========================================================================
@@ -172,12 +188,13 @@ class TestSession:
         session = manager.create()
 
         session.update_usage(input_tokens=120, output_tokens=30)
-
+        session.close()
         resumed = manager.resume(session.session_id)
         assert resumed is not None
         assert resumed.session.meta.input_tokens == 120
         assert resumed.session.meta.output_tokens == 30
         assert resumed.session.meta.total_tokens == 150
+        resumed.session.close()
 
     def test_append_writes_human_readable_jsonl_and_updates_metadata(
         self, tmp_path: Path
@@ -288,6 +305,7 @@ class TestSessionManager:
         session = manager.create()
         session.meta.last_active = datetime.now(timezone.utc) - timedelta(days=31)
         session.meta.save(manager._sessions_dir / f"{session.session_id}.meta")
+        session.close()
         deleted_threads: list[str] = []
 
         class _Runtime:

@@ -15,6 +15,9 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import IO, Any
+from contextlib import contextmanager
+
+from mewcode.locking import DEFAULT_LOCK_TIMEOUT, SidecarLock, state_ownership_lock
 
 from mewcode.conversation import (
     ConversationManager,
@@ -497,18 +500,29 @@ class Session:
         file: IO[str] | None,
         meta: SessionMeta,
         sessions_dir: Path,
+        ownership: SidecarLock | None = None,
     ) -> None:
         self.session_id = session_id
         self._file = file
         self.meta = meta
         self._sessions_dir = sessions_dir
         self._security_root = sessions_dir.parent.parent
+        self._ownership = ownership or state_ownership_lock(
+            sessions_dir / f"{session_id}.meta"
+        ).acquire()
+        self._closed = False
+
+    def _assert_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("session is closed")
+        self._ownership.assert_owned()
 
     def append(self, message: Message) -> None:
         """Append an observational JSONL record and update catalog metadata.
 
         LangGraph checkpoint state remains the only source used for resume.
         """
+        self._assert_open()
         self.meta.message_count += 1
         self.meta.last_active = datetime.now(timezone.utc)
 
@@ -520,12 +534,14 @@ class Session:
 
     def append_record(self, record: SessionRecord) -> None:
         """Append a human-readable event without making it resume state."""
+        self._assert_open()
         self.meta.last_active = datetime.now(timezone.utc)
         self._append_records([record])
         self._save_meta()
 
     def update_usage(self, *, input_tokens: int, output_tokens: int) -> None:
         """Persist cumulative runtime usage used when resuming this session."""
+        self._assert_open()
         self.meta.input_tokens = max(input_tokens, 0)
         self.meta.output_tokens = max(output_tokens, 0)
         self.meta.total_tokens = self.meta.input_tokens + self.meta.output_tokens
@@ -541,10 +557,10 @@ class Session:
                     self._sessions_dir / f"{self.session_id}.jsonl",
                     "".join(record.to_jsonl() + "\n" for record in records),
                     root=self._security_root,
+                    locked=False,  # The session lifecycle guarantees one writer.
                 )
                 return
-            for record in records:
-                target.write(record.to_jsonl() + "\n")
+            target.write("".join(record.to_jsonl() + "\n" for record in records))
             target.flush()
         except (OSError, TypeError, ValueError) as exc:
             log.warning("Unable to append observational session JSONL: %s", exc)
@@ -553,6 +569,7 @@ class Session:
                 owned_file.close()
 
     def _save_meta(self) -> None:
+        self._assert_open()
         try:
             self.meta.save(
                 self._sessions_dir / f"{self.session_id}.meta",
@@ -562,9 +579,15 @@ class Session:
             log.warning("Unable to update session catalog metadata: %s", exc)
 
     def close(self) -> None:
-        if self._file is not None and not self._file.closed:
-            self._file.flush()
-            self._file.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._file is not None and not self._file.closed:
+                self._file.flush()
+                self._file.close()
+        finally:
+            self._ownership.close()
 
 
 # ---------------------------------------------------------------------------
@@ -643,22 +666,31 @@ class SessionManager:
         _ensure_private_directory(self._sessions_dir, root=workspace_root)
 
     def create(self) -> Session:
-        session_id = _generate_session_id()
+        # A generated name is only a candidate until ownership and publication.
+        while True:
+            session_id = _generate_session_id()
+            path = self._sessions_dir / f"{session_id}.meta"
+            ownership = state_ownership_lock(path).acquire()
+            if not path.exists():
+                break
+            ownership.close()
         meta = SessionMeta(
             id=session_id,
             repository_root=self._repository_root,
             workspace_root=self._workspace_root,
             managed_worktree_id=self._managed_worktree_id,
         )
-        meta.save(
-            self._sessions_dir / f"{session_id}.meta",
-            root=Path(self._workspace_root),
-        )
+        try:
+            meta.save(path, root=Path(self._workspace_root))
+        except BaseException:
+            ownership.close()
+            raise
         return Session(
             session_id=session_id,
             file=None,
             meta=meta,
             sessions_dir=self._sessions_dir,
+            ownership=ownership,
         )
 
     def list(self) -> list[SessionMeta]:
@@ -670,9 +702,23 @@ class SessionManager:
         metas.sort(key=lambda m: m.last_active, reverse=True)
         return metas
 
-    def resume(self, session_id: str) -> ResumeResult | None:
+    def resume(
+        self, session_id: str, *, timeout: float = DEFAULT_LOCK_TIMEOUT,
+    ) -> ResumeResult | None:
         if not _is_valid_session_id(session_id):
             return None
+        meta_path = self._sessions_dir / f"{session_id}.meta"
+        ownership = state_ownership_lock(meta_path, timeout=timeout).acquire()
+        try:
+            result = self._resume_owned(session_id, ownership)
+        except BaseException:
+            ownership.close()
+            raise
+        if result is None:
+            ownership.close()
+        return result
+
+    def _resume_owned(self, session_id: str, ownership: SidecarLock) -> ResumeResult | None:
         meta_path = self._sessions_dir / f"{session_id}.meta"
         meta = SessionMeta.load(meta_path, root=Path(self._workspace_root))
         if meta is None:
@@ -691,6 +737,7 @@ class SessionManager:
             file=None,
             meta=meta,
             sessions_dir=self._sessions_dir,
+            ownership=ownership,
         )
 
         return ResumeResult(
@@ -699,9 +746,21 @@ class SessionManager:
             last_active=meta.last_active,
         )
 
-    def delete(self, session_id: str) -> bool:
+    @contextmanager
+    def deletion_guard(self, session_id: str, *, timeout: float = DEFAULT_LOCK_TIMEOUT):
+        """Own the session before deleting either checkpoints or catalog files."""
+        if not _is_valid_session_id(session_id):
+            raise ValueError("invalid session id")
+        with state_ownership_lock(self._sessions_dir / f"{session_id}.meta", timeout=timeout):
+            yield
+
+    def delete(self, session_id: str, *, timeout: float = DEFAULT_LOCK_TIMEOUT) -> bool:
         if not _is_valid_session_id(session_id):
             return False
+        with self.deletion_guard(session_id, timeout=timeout):
+            return self._delete_owned(session_id)
+
+    def _delete_owned(self, session_id: str) -> bool:
         jsonl_path = self._sessions_dir / f"{session_id}.jsonl"
         meta_path = self._sessions_dir / f"{session_id}.meta"
 
@@ -721,7 +780,15 @@ class SessionManager:
         authoritative LangGraph checkpoint is deleted first.
         """
         expired = self.expired_session_ids(max_age_days)
-        return sum(1 for session_id in expired if self.delete(session_id))
+        removed = 0
+        for session_id in expired:
+            try:
+                with self.deletion_guard(session_id, timeout=0):
+                    if session_id in self.expired_session_ids(max_age_days):
+                        removed += self._delete_owned(session_id)
+            except TimeoutError:
+                continue
+        return removed
 
     def expired_session_ids(
         self, max_age_days: int = DEFAULT_MAX_AGE_DAYS
@@ -749,11 +816,17 @@ async def cleanup_expired_sessions(
     removed = 0
     for session_id in manager.expired_session_ids(max_age_days):
         try:
-            deleted_checkpoint = await runtime.delete_session(session_id)
+            with manager.deletion_guard(session_id, timeout=0):
+                # The catalog may have been refreshed since the initial scan.
+                if session_id not in manager.expired_session_ids(max_age_days):
+                    continue
+                deleted_checkpoint = await runtime.delete_session(session_id)
+                if deleted_checkpoint and manager._delete_owned(session_id):
+                    removed += 1
+        except TimeoutError:
+            continue
         except Exception as exc:  # noqa: BLE001 - preserve catalog on storage failure
             log.warning("Unable to delete expired checkpoint %s: %s", session_id, exc)
             continue
-        if deleted_checkpoint and manager.delete(session_id):
-            removed += 1
 
     return removed

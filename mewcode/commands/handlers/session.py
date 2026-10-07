@@ -69,24 +69,36 @@ async def handle_session(ctx: CommandContext) -> None:
             idx = int(session_id) - 1
             if 0 <= idx < len(candidates):
                 session_id = candidates[idx]
-        result = sm.resume(session_id)
+        if ctx.session and ctx.session.session_id == session_id:
+            ctx.ui.add_system_message("已经是当前会话。")
+            return
+        try:
+            result = sm.resume(session_id)
+        except TimeoutError:
+            ctx.ui.add_system_message(f"会话正被其他进程使用: {session_id}")
+            return
         if result is None:
             ctx.ui.add_system_message(f"会话未找到: {session_id}")
             return
-        if not await ctx.agent.has_session(session_id):
-            result.session.close()
-            ctx.ui.add_system_message(
-                f"会话无法恢复: {session_id}（SQLite 历史记录不存在）"
+        installed = False
+        try:
+            if not await ctx.agent.has_session(session_id):
+                ctx.ui.add_system_message(
+                    f"会话无法恢复: {session_id}（SQLite 历史记录不存在）"
+                )
+                return
+            await ctx.agent.replace_session(
+                session_id,
+                input_tokens=result.session.meta.input_tokens,
+                output_tokens=result.session.meta.output_tokens,
             )
-            return
-        if ctx.session:
-            ctx.session.close()
-        await ctx.agent.replace_session(
-            session_id,
-            input_tokens=result.session.meta.input_tokens,
-            output_tokens=result.session.meta.output_tokens,
-        )
-        ctx.config["set_session"](result.session)
+            if ctx.session:
+                ctx.session.close()
+            ctx.config["set_session"](result.session)
+            installed = True
+        finally:
+            if not installed:
+                result.session.close()
         conv = await ctx.agent.restore_conversation()
         ctx.config["set_conversation"](conv)
         await ctx.config["render_restored"](conv.history)
@@ -127,8 +139,14 @@ async def handle_session(ctx: CommandContext) -> None:
         if ctx.session and ctx.session.session_id == session_id:
             ctx.ui.add_system_message("不能删除当前活跃的会话。")
             return
-        deleted_graph = await ctx.agent.delete_session(session_id)
-        if sm.delete(session_id) or deleted_graph:
+        try:
+            with sm.deletion_guard(session_id):
+                deleted_graph = await ctx.agent.delete_session(session_id)
+                deleted_catalog = sm._delete_owned(session_id)
+        except TimeoutError:
+            ctx.ui.add_system_message(f"会话正被其他进程使用，不能删除: {session_id}")
+            return
+        if deleted_catalog or deleted_graph:
             ctx.ui.add_system_message(f"会话已删除: {session_id}")
         else:
             ctx.ui.add_system_message(f"会话未找到: {session_id}")

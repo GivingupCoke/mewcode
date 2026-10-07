@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from mewcode.conversation import ConversationManager, Message
+from mewcode.locking import state_file_lock
 from mewcode.path_security import (
     absolute_path,
     ensure_secure_directory,
@@ -178,15 +179,12 @@ class MemoryManager:
         except Exception:
             return
 
-        extracted_ids.update(message.message_id for message in recent)
-
         collected = collected.strip()
-        if not collected:
-            return
-
-        items = self._parse_extracted_items(collected, source_messages)
-        if items:
-            self._merge_memory_items(items)
+        if collected:
+            items = self._parse_extracted_items(collected, source_messages)
+            if items:
+                self._merge_memory_items(items)
+        extracted_ids.update(message.message_id for message in recent)
 
     @staticmethod
     def _parse_extracted_items(
@@ -232,41 +230,43 @@ class MemoryManager:
         return items
 
     def _merge_memory_items(self, items: list[tuple[str, str]]) -> None:
-        sections = self._load_sections()
-        existing = {
-            line.removeprefix("- ").strip()
-            for lines in sections.values()
-            for line in lines
-        }
-        for category, memory in items:
-            if memory in existing:
+        for path, allowed in (
+            (self._user_path, _USER_LEVEL_HEADERS),
+            (self._project_path, _PROJECT_LEVEL_HEADERS),
+        ):
+            path_items = [(category, memory) for category, memory in items if category in allowed]
+            if not path_items:
                 continue
-            sections.setdefault(category, []).append(f"- {memory}")
-            existing.add(memory)
-        self._write_sections(sections)
+            with state_file_lock(path):
+                sections = self._load_sections(path)
+                existing = {
+                    line.removeprefix("- ").strip()
+                    for lines in sections.values()
+                    for line in lines
+                }
+                changed = False
+                for category, memory in path_items:
+                    if memory in existing:
+                        continue
+                    sections.setdefault(category, []).append(f"- {memory}")
+                    existing.add(memory)
+                    changed = True
+                if changed:
+                    self._write(path, self._render_sections(sections, allowed))
 
-    def _load_sections(self) -> dict[str, list[str]]:
+    def _load_sections(self, path: Path) -> dict[str, list[str]]:
         sections: dict[str, list[str]] = {header: [] for header in _ALL_HEADERS}
-        for path in (self._user_path, self._project_path):
-            try:
-                content = self._read(path)
-            except (OSError, UnicodeError):
-                continue
-            current = ""
-            for line in content.splitlines():
-                if line.startswith("### "):
-                    current = line[4:].strip()
-                elif current in sections and line.startswith("- "):
-                    sections[current].append(line)
+        try:
+            content = self._read(path)
+        except FileNotFoundError:
+            return sections
+        current = ""
+        for line in content.splitlines():
+            if line.startswith("### "):
+                current = line[4:].strip()
+            elif current in sections and line.startswith("- "):
+                sections[current].append(line)
         return sections
-
-    def _write_sections(self, sections: dict[str, list[str]]) -> None:
-        user_content = self._render_sections(sections, _USER_LEVEL_HEADERS)
-        project_content = self._render_sections(sections, _PROJECT_LEVEL_HEADERS)
-        if user_content:
-            self._write(self._user_path, user_content)
-        if project_content:
-            self._write(self._project_path, project_content)
 
     @staticmethod
     def _render_sections(
@@ -280,37 +280,19 @@ class MemoryManager:
         return "\n\n".join(parts).strip() + ("\n" if parts else "")
 
     def _write_memories(self, content: str) -> None:
-        user_sections: list[str] = []
-        project_sections: list[str] = []
-
-        current_header = ""
-        current_lines: list[str] = []
-
-        for line in content.split("\n"):
+        items: list[tuple[str, str]] = []
+        current_category = ""
+        for line in content.splitlines():
             if line.startswith("### "):
-                if current_header:
-                    self._assign_section(
-                        current_header, current_lines, user_sections, project_sections
-                    )
-                current_header = line
-                current_lines = []
-            else:
-                current_lines.append(line)
-
-        if current_header:
-            self._assign_section(
-                current_header, current_lines, user_sections, project_sections
-            )
-
-        if user_sections:
-            self._write(
-                self._user_path, "\n".join(user_sections).strip() + "\n"
-            )
-
-        if project_sections:
-            self._write(
-                self._project_path, "\n".join(project_sections).strip() + "\n"
-            )
+                header = line[4:].strip()
+                current_category = next(
+                    (category for category in ("用户偏好", "纠正反馈", "项目知识", "参考资料")
+                     if category in header),
+                    "",
+                )
+            elif current_category and line.strip().startswith("- ") and not self._is_placeholder(line):
+                items.append((current_category, line.strip()[2:].strip()))
+        self._merge_memory_items(items)
 
     @staticmethod
     def _is_placeholder(line: str) -> bool:
@@ -318,42 +300,14 @@ class MemoryManager:
         return stripped in {"", "...", "…", "无", "暂无", "N/A"}
 
 
-    @staticmethod
-    def _assign_section(
-        header: str,
-        lines: list[str],
-        user_sections: list[str],
-        project_sections: list[str],
-    ) -> None:
-        real_lines = [
-            line
-            for line in lines
-            if line.strip().startswith("- ")
-            and not MemoryManager._is_placeholder(line)
-        ]
-        if not real_lines:
-            return
-
-        section_text = header + "\n" + "\n".join(real_lines)
-
-        for keyword in _USER_LEVEL_HEADERS:
-            if keyword in header:
-                user_sections.append(section_text)
-                return
-
-        for keyword in _PROJECT_LEVEL_HEADERS:
-            if keyword in header:
-                project_sections.append(section_text)
-                return
-
-
     def clear(self) -> None:
         for path in (self._user_path, self._project_path):
-            try:
-                self._read(path)
-            except (OSError, UnicodeError):
-                continue
-            self._write(path, "")
+            with state_file_lock(path):
+                try:
+                    self._read(path)
+                except FileNotFoundError:
+                    continue
+                self._write(path, "")
 
     def get_display_text(self) -> str:
         parts: list[str] = []

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from mewcode.commands.registry import Command, CommandContext, CommandType
 from mewcode.permissions import PermissionMode
+from mewcode.permissions.rules import InvalidRulesError
+from mewcode.sandbox import SandboxUnavailableError
 
 
 _MODE_NAMES = {m.value: m for m in PermissionMode}
@@ -87,7 +89,9 @@ async def handle_permission(ctx: CommandContext) -> None:
             return
         checker = ctx.agent.permission_checker
         if checker and checker.rule_engine:
-            checker.rule_engine.append_local_rule(rule)
+            if not checker.rule_engine.append_local_rule(rule):
+                ctx.ui.add_system_message("规则保存失败，请检查规则文件格式和锁占用后重试")
+                return
             ctx.ui.add_system_message(f"规则已添加: {rule.tool_name}({rule.pattern}) → {rule.effect}")
         else:
             ctx.ui.add_system_message("规则引擎未初始化")

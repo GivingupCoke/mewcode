@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from mewcode.locking import state_file_lock
 from mewcode.path_security import (
     absolute_path,
     ensure_no_link_components,
@@ -174,27 +175,29 @@ class ProjectTrustStore:
 
     def trust(self, project_root: str | Path) -> None:
         root = _canonical_project(project_root)
-        projects = self._load()
-        projects[os.path.normcase(str(root))] = ProjectTrustRecord(
+        record = ProjectTrustRecord(
             project_trust_manifest(root),
             project_trust_inventory(root),
             has_file_baseline=True,
         )
-        payload = json.dumps(
-            {
-                "version": 2,
-                "projects": {
-                    path: {
-                        "manifest_hash": record.manifest_hash,
-                        "files": record.files,
-                    }
-                    for path, record in projects.items()
+        with state_file_lock(self.path):
+            projects = self._load()
+            projects[os.path.normcase(str(root))] = record
+            payload = json.dumps(
+                {
+                    "version": 2,
+                    "projects": {
+                        path: {
+                            "manifest_hash": record.manifest_hash,
+                            "files": record.files,
+                        }
+                        for path, record in projects.items()
+                    },
                 },
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        secure_atomic_write_text(self.path, payload, root=self._root)
+                indent=2,
+                sort_keys=True,
+            )
+            secure_atomic_write_text(self.path, payload, root=self._root)
 
 
 def ensure_project_trusted(

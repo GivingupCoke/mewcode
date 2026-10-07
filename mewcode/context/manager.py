@@ -150,7 +150,10 @@ def load_replacement_records(session_dir: Path) -> list[ContentReplacementRecord
     except (OSError, UnicodeError):
         return []
     out: list[ContentReplacementRecord] = []
-    for line in content.splitlines():
+    for line in content.splitlines(keepends=True):
+        if not line.endswith("\n"):
+            # A crash or a concurrent append can leave the final record partial.
+            break
         line = line.strip()
         if not line:
             continue
@@ -225,11 +228,13 @@ def persist_tool_result(tool_use_id: str, content: str, session_dir: Path) -> Pa
     digest.update(b"\0")
     digest.update(content.encode("utf-8", errors="surrogatepass"))
     file_path = session_dir / f"{digest.hexdigest()}.txt"
-    secure_atomic_write_text(
-        file_path,
-        content,
-        root=Path(session_dir.anchor),
-    )
+    try:
+        secure_atomic_write_text(
+            file_path, content, root=Path(session_dir.anchor), overwrite=False,
+        )
+    except FileExistsError:
+        if secure_read_text(file_path, root=Path(session_dir.anchor)) != content:
+            raise ValueError(f"Content-addressed result failed integrity check: {file_path}")
     return file_path
 
 

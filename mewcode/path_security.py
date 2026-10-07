@@ -241,8 +241,9 @@ def secure_atomic_write_text(
     *,
     root: str | Path,
     mode: int = 0o600,
+    overwrite: bool = True,
 ) -> None:
-    """Atomically replace a managed text file without following links."""
+    """Publish a complete managed file, optionally refusing existing names."""
 
     anchor, relative = _relative_path(path, root)
     if not relative.parts:
@@ -273,13 +274,17 @@ def secure_atomic_write_text(
                 raise UnsafePathError(
                     f"managed temporary file changed while opening: {temporary}"
                 )
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
                 descriptor = -1
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
             ensure_no_link_components(candidate.parent, root=anchor, allow_missing=False)
-            os.replace(temporary, candidate)
+            if overwrite:
+                os.replace(temporary, candidate)
+            else:
+                # Windows rename refuses an existing destination.
+                os.rename(temporary, candidate)
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
@@ -299,6 +304,11 @@ def secure_atomic_write_text(
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        if not overwrite:
+            # Link the fully written inode without replacing an existing name.
+            os.link(temporary_name, candidate.name, src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd, follow_symlinks=False)
+            return
         try:
             os.replace(
                 temporary_name,
@@ -328,8 +338,22 @@ def secure_append_text(
     *,
     root: str | Path,
     mode: int = 0o600,
+    locked: bool = True,
 ) -> None:
     """Append to a regular managed file without following links."""
+    if locked:
+        # Local import avoids a cycle: locking uses this module's path checks.
+        from mewcode.locking import state_file_lock
+
+        with state_file_lock(path):
+            _secure_append_text(path, content, root=root, mode=mode)
+    else:
+        _secure_append_text(path, content, root=root, mode=mode)
+
+
+def _secure_append_text(
+    path: str | Path, content: str, *, root: str | Path, mode: int,
+) -> None:
 
     anchor, relative = _relative_path(path, root)
     if not relative.parts:
@@ -360,10 +384,12 @@ def secure_append_text(
                 )
         if os.name != "nt":
             os.fchmod(descriptor, mode)
-        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
-            descriptor = -1
-            handle.write(content)
-            handle.flush()
+        remaining = memoryview(content.encode("utf-8"))
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("append made no progress")
+            remaining = remaining[written:]
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -409,6 +435,40 @@ def secure_open_append_text(
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def secure_move(
+    source: str | Path, destination: str | Path, *, root: str | Path,
+    exclusive: bool = False,
+) -> None:
+    """Move within a managed root; exclusive publication never replaces a name.
+
+    Normal moves are used only into a consumer's unique processing directory.
+    Exclusive moves return claimed messages to an inbox without clobbering it.
+    """
+    anchor, source_relative = _relative_path(source, root)
+    _, destination_relative = _relative_path(destination, root)
+    origin = anchor / source_relative
+    target = anchor / destination_relative
+    ensure_no_link_components(origin, root=anchor, allow_missing=False)
+    ensure_no_link_components(target, root=anchor)
+    if os.name == "nt":
+        os.rename(origin, target)
+        return
+    source_fd = _open_directory_fd(origin.parent, anchor)
+    try:
+        target_fd = _open_directory_fd(target.parent, anchor)
+        try:
+            if exclusive:
+                os.link(origin.name, target.name, src_dir_fd=source_fd,
+                        dst_dir_fd=target_fd, follow_symlinks=False)
+                os.unlink(origin.name, dir_fd=source_fd)
+            else:
+                os.rename(origin.name, target.name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+        finally:
+            os.close(target_fd)
+    finally:
+        os.close(source_fd)
 
 
 def secure_unlink(path: str | Path, *, root: str | Path) -> bool:

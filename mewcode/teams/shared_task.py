@@ -6,40 +6,17 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from mewcode.locking import SidecarLock
 from mewcode.path_security import (
     absolute_path,
-    ensure_secure_directory,
-    is_link_like,
     secure_atomic_write_text,
     secure_read_text,
 )
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - native Windows uses msvcrt.
-    fcntl = None
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX uses fcntl.
-    msvcrt = None
-
-
-_LOCKS: dict[str, threading.Lock] = {}
-_LOCKS_GUARD = threading.Lock()
-
-
-def _fallback_lock(path: Path) -> threading.Lock:
-    key = os.path.abspath(os.fspath(path))
-    with _LOCKS_GUARD:
-        return _LOCKS.setdefault(key, threading.Lock())
-
 
 @dataclass
 class SharedTask:
@@ -85,42 +62,7 @@ class SharedTaskStore:
 
     @contextmanager
     def _file_lock(self, *, exclusive: bool):
-        ensure_secure_directory(self._lock_path.parent, root=self._root)
-        if is_link_like(self._lock_path):
-            raise OSError(f"task lock cannot be a link: {self._lock_path}")
-        if fcntl is not None:
-            fd = os.open(
-                self._lock_path,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
-            return
-
-        if msvcrt is not None:  # pragma: no cover - requires native Windows.
-            fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b"\0")
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            finally:
-                os.close(fd)
-            return
-
-        with _fallback_lock(self._lock_path):
+        with SidecarLock(self._lock_path, root=self._root, exclusive=exclusive):
             yield
 
     def _save(self) -> None:

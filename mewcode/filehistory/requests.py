@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .history import Backup, _ScopeState
 
 log = logging.getLogger(__name__)
+_READ_CURRENT = object()
 
 
 class RequestHistoryMixin:
@@ -86,7 +87,7 @@ class RequestHistoryMixin:
             self._save_locked()
             return snap.sequence
 
-    def _track_request_edit(self, scope_id, path):
+    def _track_request_edit(self, scope_id, path, preimage=_READ_CURRENT):
         scope = self._active_scope(scope_id)
         self._refresh_commits_locked()
         if self._request(scope.request_sequence) is None:
@@ -101,9 +102,16 @@ class RequestHistoryMixin:
                 raise RuntimeError("file is being modified by another active request")
         if resolved not in snap.backups:
             version = self._backup_sequence + 1
-            try:
-                data = Path(resolved).read_bytes()
-            except FileNotFoundError:
+            if preimage is _READ_CURRENT:
+                try:
+                    data = Path(resolved).read_bytes()
+                except FileNotFoundError:
+                    data = None
+            elif preimage is None or isinstance(preimage, bytes):
+                data = preimage
+            else:
+                raise TypeError("history preimage must be bytes or None")
+            if data is None:
                 backup = self._new_empty_backup_locked(resolved, scope_id=owner.scope_id, version=version)
             else:
                 backup = self._write_backup_locked(resolved, data, scope_id=owner.scope_id, version=version)
@@ -117,10 +125,10 @@ class RequestHistoryMixin:
         return snap, resolved
 
     @contextmanager
-    def edit(self, scope_id, path, content):
+    def edit(self, scope_id, path, content, *, preimage=_READ_CURRENT):
         """Hold the history lock from durable preimage to confirmed write outcome."""
         with self._lock:
-            snap, resolved = self._track_request_edit(scope_id, path)
+            snap, resolved = self._track_request_edit(scope_id, path, preimage)
             snap.after.pop(resolved, None)
             snap.pending_paths.add(resolved)
             self._save_locked()

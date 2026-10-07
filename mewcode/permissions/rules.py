@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
 
+from mewcode.locking import state_file_lock
 from mewcode.path_security import (
     absolute_path,
     ensure_no_link_components,
@@ -294,25 +295,36 @@ def _managed_root(path: Path) -> Path:
     return candidate.parent
 
 
+class InvalidRulesError(ValueError):
+    """An existing rule file could not be loaded in its entirety."""
+
+
 def _load_rules_file(path: Path) -> list[Rule]:
     try:
-        raw = yaml.safe_load(secure_read_text(path, root=_managed_root(path)))
-    except (yaml.YAMLError, OSError):
+        content = secure_read_text(path, root=_managed_root(path))
+        raw = yaml.safe_load(content)
+    except FileNotFoundError:
         return []
+    except (yaml.YAMLError, OSError, UnicodeError) as exc:
+        raise InvalidRulesError(f"Unable to load permission rules: {path}") from exc
+    if raw is None:
+        if all(not line.strip() or line.lstrip().startswith("#") for line in content.splitlines()):
+            return []
+        raise InvalidRulesError(f"Permission rules must be a list: {path}")
     if not isinstance(raw, list):
-        return []
+        raise InvalidRulesError(f"Permission rules must be a list: {path}")
     rules: list[Rule] = []
     for entry in raw:
         if not isinstance(entry, dict):
-            continue
+            raise InvalidRulesError(f"Invalid permission rule: {path}")
         rule_str = entry.get("rule", "")
         effect = entry.get("effect", "")
-        if effect not in ("allow", "deny"):
-            continue
+        if effect not in ("allow", "deny") or not isinstance(rule_str, str):
+            raise InvalidRulesError(f"Invalid permission rule: {path}")
         try:
             rules.append(parse_rule(rule_str, effect))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise InvalidRulesError(f"Invalid permission rule: {path}") from exc
     return rules
 
 
@@ -325,8 +337,10 @@ def _load_exec_rules_file(path: Path) -> list[PrefixRule]:
                 max_bytes=_MAX_POLICY_BYTES,
             )
         )
-    except (OSError, UnicodeError, ValueError):
+    except FileNotFoundError:
         return []
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise InvalidRulesError(f"Unable to load execution rules: {path}") from exc
 
 
 def _load_exec_rules_dir(
@@ -341,11 +355,13 @@ def _load_exec_rules_dir(
             path, root=_managed_root(path), allow_missing=False
         )
         candidates = sorted(path.glob("*.rules"))
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        raise InvalidRulesError(f"Unable to load rules directory: {path}") from exc
     for candidate in candidates:
         if is_link_like(candidate):
-            continue
+            raise InvalidRulesError(f"Rule file cannot be a link: {candidate}")
         if excluded is not None and _canonical_path(candidate) == excluded:
             continue
         rules.extend(_load_exec_rules_file(candidate))
@@ -463,7 +479,11 @@ class RuleEngine:
         *,
         shell_analysis: ShellAnalysis | None = None,
     ) -> PolicyEffect | None:
-        for rules in self._load_tiers():
+        try:
+            tiers = self._load_tiers()
+        except InvalidRulesError:
+            return "deny"
+        for rules in tiers:
             for rule in reversed(rules):
                 if isinstance(rule, Rule):
                     if not rule.matches(tool_name, content):
@@ -496,45 +516,44 @@ class RuleEngine:
     def append_local_rule(self, rule: Rule) -> bool:
         if self._local_path is None:
             return False
-        existing = _load_rules_file(self._local_path)
-        existing.append(rule)
-        entries = [
-            {"rule": f"{r.tool_name}({r.pattern})", "effect": r.effect}
-            for r in existing
-        ]
         try:
-            secure_atomic_write_text(
-                self._local_path,
-                yaml.dump(entries, allow_unicode=True),
-                root=_managed_root(self._local_path),
-            )
-        except OSError:
+            with state_file_lock(self._local_path):
+                existing = _load_rules_file(self._local_path)
+                existing.append(rule)
+                entries = [
+                    {"rule": f"{r.tool_name}({r.pattern})", "effect": r.effect}
+                    for r in existing
+                ]
+                secure_atomic_write_text(
+                    self._local_path,
+                    yaml.dump(entries, allow_unicode=True),
+                    root=_managed_root(self._local_path),
+                )
+        except (OSError, InvalidRulesError, UnicodeError):
             return False
         return True
 
     def append_local_prefix_rule(self, rule: PrefixRule) -> bool:
         if self._local_exec_path is None:
             return False
-        existing = _load_exec_rules_file(self._local_exec_path)
-        if os.path.lexists(self._local_exec_path) and not existing:
-            try:
-                if secure_read_text(
-                    self._local_exec_path,
-                    root=_managed_root(self._local_exec_path),
-                ).strip():
-                    return False
-            except (OSError, UnicodeError):
-                return False
-        if rule in existing:
-            return True
-        existing.append(rule)
         try:
-            secure_atomic_write_text(
-                self._local_exec_path,
-                _serialize_prefix_rules(existing),
-                root=_managed_root(self._local_exec_path),
-            )
-        except OSError:
+            with state_file_lock(self._local_exec_path):
+                existing = _load_exec_rules_file(self._local_exec_path)
+                if os.path.lexists(self._local_exec_path) and not existing:
+                    if secure_read_text(
+                        self._local_exec_path,
+                        root=_managed_root(self._local_exec_path),
+                    ).strip():
+                        return False
+                if rule in existing:
+                    return True
+                existing.append(rule)
+                secure_atomic_write_text(
+                    self._local_exec_path,
+                    _serialize_prefix_rules(existing),
+                    root=_managed_root(self._local_exec_path),
+                )
+        except (OSError, UnicodeError, InvalidRulesError):
             return False
         return True
 
@@ -546,7 +565,9 @@ class RuleEngine:
             configured = True
             if os.path.lexists(path):
                 try:
-                    secure_atomic_write_text(path, "", root=_managed_root(path))
+                    with state_file_lock(path):
+                        if os.path.lexists(path):
+                            secure_atomic_write_text(path, "", root=_managed_root(path))
                 except OSError:
                     return False
         return configured
