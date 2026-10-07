@@ -12,7 +12,7 @@ MewCode 是一个使用 Python 构建的终端 AI 编程助手。它可以在当
 - 交互式入口支持 MCP（Model Context Protocol）服务器连接与工具注册
 - 项目级、用户级和内置 Skill；项目级、用户级和内置子 Agent
 - 后台子 Agent、Agent 团队和执行追踪
-- 基于 Git Worktree 的隔离工作区管理
+- 启动时绑定的 Git Worktree 隔离会话，以及 Worktree 子 Agent
 - 可配置生命周期 Hook
 
 ## 技术架构
@@ -88,6 +88,30 @@ Windows PowerShell 使用 `$env:OPENAI_API_KEY = "你的密钥"`。Anthropic 使
 `ANTHROPIC_API_KEY`；OpenAI 兼容服务需将 `protocol` 设为 `openai-compat`，
 并填写对应的 `base_url` 和 `model`。
 
+MewCode 在完整模型响应到达后检查本批工具调用的编号。编号重复、缺失或为空时，
+本批工具不执行，异常响应不进入会话历史；调用预算允许时自动重试一次，无需用户确认。
+重试计入 `max_iterations`，再次异常或达到上限时明确报错，先前已完成的工具不会重跑。
+每次调用另有 MewCode 生成的内部唯一编号，用于隔离执行记录；返回模型的结果仍使用
+服务端提供的调用编号。正常流式参数分段不会被当成重复调用。
+
+可以配置多个 Provider。子 Agent 通过 Agent 工具的 `provider` 参数选择已配置的
+Provider；省略该参数时继承父 Agent。`model` 省略时使用所选 Provider 的默认模型，
+显式填写时只覆盖该 Provider 的模型：
+
+```yaml
+providers:
+  - name: openai
+    protocol: openai
+    base_url: https://api.openai.com/v1
+    model: gpt-5
+  - name: anthropic
+    protocol: anthropic
+    base_url: https://api.anthropic.com
+    model: claude-sonnet-4-6
+```
+
+例如子 Agent 可以请求 `provider: anthropic`、`model: claude-opus-4-6`。
+
 ### 2. 启动
 
 交互式启动：
@@ -106,11 +130,128 @@ uv run mewcode -p "检查当前项目的测试失败原因并给出修复建议"
 
 `-p` 非交互入口当前不初始化 `MCPManager`，因此不会注册 MCP 工具。
 
+也可以选择工作目录，或在仓库外创建一个托管 Git Worktree 后启动独立会话：
+
+```bash
+uv run mewcode -C /path/to/repo
+uv run mewcode -C /path/to/repo --worktree
+uv run mewcode -C /path/to/repo --worktree --worktree-base main
+```
+
+托管 Worktree 默认位于 `~/.mewcode/worktrees/<repo-id>/`，使用 detached HEAD。
+会话从启动开始绑定该目录；模型不能在运行中切换当前会话的工作区。创建 Worktree
+只检出所选基线提交中的 Git 跟踪内容，不复制 `.env`、其他 ignored 文件或依赖目录，
+也不创建跨工作区软链接。依赖需要在每个 Worktree 中独立安装；MewCode 会继续从原仓库
+读取已信任的本机配置与权限控制文件，但运行时文件、会话和沙箱都绑定新 Worktree。
+
 也可在启动时覆盖配置文件中的权限模式：
 
 ```bash
 uv run mewcode --mode acceptEdits
 ```
+
+`--mode bypassPermissions` 表示 full access：工具直接在宿主环境运行，启动时不要求
+系统沙箱可用。切回受限模式时会重新检查沙箱；若配置要求强制沙箱而后端不可用，
+模式切换会失败并保留原模式。full access 不提供工具与控制进程凭据之间的系统级隔离。
+
+Shell 前台输出的内存预览合计最多保留 1 MiB，完整标准输出和错误输出分别写入
+会话临时日志，工具结果会给出日志路径。受管理后台任务也保留日志，可在会话中按需读取。
+日志默认每次执行最多 64 MiB、每会话最多 256 MiB，并限制为 1024 组；超限、写入失败、
+超时或取消时会标明日志不完整。日志随会话临时目录清理，需要长期保留时应提前导出。
+
+## 命令 Hook 的输入
+
+项目 Hook 配置位于 `.mewcode/hooks/hooks.yaml`。命令 Hook 执行固定的
+`action.command`，上下文通过标准输入中的一行 UTF-8 JSON 传入，字段为
+`event_name`、`tool_name`、`tool_args`、`file_path`、`message` 和 `error`。
+
+例如，配置一个读取文件前显示路径的 Hook：
+
+```yaml
+version: 1
+hooks:
+  - id: report-file
+    event: pre_tool_use
+    if: 'tool == "ReadFile"'
+    action:
+      type: command
+      command: python -I .mewcode/hooks/report_file.py
+```
+
+对应的 `.mewcode/hooks/report_file.py`：
+
+```python
+import json
+import sys
+
+context = json.load(sys.stdin)
+print(context["file_path"])
+```
+
+旧式命令模板中的 `$EVENT`、`$TOOL_NAME`、`$FILE_PATH`、`$MESSAGE`、
+`$ERROR` 和 `$TOOL_ARGS.*` 已停止支持；加载配置或执行命令时会报错并提示
+改为从 stdin 读取 JSON。迁移时将模板改为固定脚本命令，由脚本读取所需字段；
+调用其他程序时使用独立参数列表，不把输入重新拼成 Shell 命令。
+修改 Hook 配置后需要重新授权。prompt 和 HTTP Hook 的文本展开方式保持原有行为。
+
+标准输入写入、输出读取同时进行，并受命令 Hook 的超时和取消控制。
+Hook 不读取输入而正常退出时仍保留其退出码和输出；无效上下文无法编码为 JSON
+时会在启动进程前报错，前置 Hook 失败会拒绝本次工具调用。
+
+## HTTP Hook 的请求传递
+
+HTTP Hook 的 URL、请求体和请求头通过专用 worker 的标准输入传入，不再生成
+`session_tmp/http-hook-*.json` 请求文件，也不把请求内容放进进程启动参数或环境变量。
+并发工具即使能读写会话临时目录，也无法通过该目录读取授权头或修改待发送请求。
+HTTP Hook 配置格式保持原有方式，仍需要执行授权和网络访问权限。
+
+worker 沿用现有沙箱执行器的超时、取消和进程树清理，不跟随重定向，响应大小仍受限制。
+请求输入不落盘；服务响应仍作为 Hook 输出处理，因此响应本身可能包含的敏感内容
+需要由配置者和服务端控制。管道输入不等于原生 Windows 已具备 OS 沙箱。
+
+## Shell 任务与独立服务
+
+`Bash.execution_mode` 保留三种模式：
+
+| 模式 | Esc / 取消当前回合 | 退出 MewCode | 管理记录 |
+| --- | --- | --- | --- |
+| `foreground` | 停止任务及受管后代 | 清理 | 前台结果和会话日志 |
+| `managed_background` | 继续运行 | 停止任务及受管后代 | 当前会话中的任务编号 |
+| `detached_background` | 启动交接完成后继续运行 | 保留服务 | 持久服务编号、状态和日志 |
+
+父进程退出、输出管道关闭和整个受管范围结束分别判断；后代关闭输出后继续运行，
+或在 Linux 上多次派生并新建进程会话，也继续受到生命周期管理。
+清理无法确认时会保留管理记录、相关句柄和会话目录，显示未确认，供后续重试。
+输出排空有单独的期限，排空失败不会被描述成程序运行超时。
+
+可在重新启动 MewCode 后管理独立服务：
+
+```text
+/processes
+/processes info <任务编号或服务编号>
+/processes output <编号> stdout
+/processes output <编号> stderr
+/processes stop <编号>
+```
+
+Agent 使用 `ProcessList`、`ProcessOutput`、`ProcessStop`，仍经过统一权限检查和 Hook。
+Agent 查询和停止范围限制在当前授权工作区；Plan 模式不能通过 `ProcessStop` 停止进程。
+这些工具也向允许执行 Bash 的异步子 Agent 和队友提供，不与团队任务板的 `TaskList`、`TaskStop` 混用。
+
+独立服务控制记录和日志存放在 `~/.mewcode/services/<service-id>/`，本次服务的可写临时
+运行目录为 `~/.mewcode/service-runs/<service-id>/`。控制记录与可写运行目录分开，
+普通受限工具无法直接读写这些控制文件或其他服务的运行目录。
+启动环境通过输入管道传给管理进程，不写入服务状态文件。
+服务停止后仍保留日志和运行目录；单个服务的 stdout/stderr 日志合计最多保留 64 MiB，
+超过上限会继续排空输出并明确标记日志不完整。
+
+工作目录仍是启动时的项目目录，不会自动复制项目。长期服务应使用不会自动删除的项目目录；
+独立服务不能从会话临时目录作为工作目录启动。
+服务身份核验目前支持 Linux/WSL 和 Windows；其他平台会拒绝启动独立服务。
+Windows 的 Job Object 用于管理进程，不代表已提供文件或网络的 OS 沙箱。
+
+本轮未增加自动转后台。`timeout` 仍是前台任务的运行期限，到期停止程序，
+不会把超时自动解释成转后台；托管后台和独立服务没有新增运行期限。
 
 ## 开发与测试
 
