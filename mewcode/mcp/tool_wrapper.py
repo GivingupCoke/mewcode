@@ -171,6 +171,11 @@ class MCPToolWrapper(Tool[BaseModel]):
         params: BaseModel,
         context: ToolExecutionContext | None = None,
     ) -> ToolResult:
+        if context is not None and context.sandbox_policy is not None:
+            try:
+                self._client.validate_execution_policy(context.sandbox_policy)
+            except RuntimeError as exc:
+                return ToolResult(output=str(exc), is_error=True)
         if not self._client.is_alive:
             try:
                 await self._client.connect()

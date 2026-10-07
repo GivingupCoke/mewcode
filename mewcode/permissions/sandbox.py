@@ -11,8 +11,6 @@ from pathlib import Path
 
 
 class PathAccessPolicy:
-
-
     def __init__(
         self,
         project_root: str,
@@ -24,37 +22,28 @@ class PathAccessPolicy:
             for p in extra_allowed:
                 self._allowed_roots.append(Path(p).resolve())
 
-
     @property
     def project_root(self) -> Path:
         return self._allowed_roots[0]
 
-
-    def check(self, path: str, dialect: str | None = None) -> tuple[bool, str]:
+    def _absolute_path(self, path: str, dialect: str | None = None) -> Path:
         if os.name == "nt" and dialect == "bash":
             match = re.match(r"^/([A-Za-z])(?:/(.*))?$", path)
             if match:
                 suffix = match.group(2) or ""
                 path = f"{match.group(1)}:/{suffix}"
-        p = Path(path).expanduser()
-        if not p.is_absolute():
-            p = self.project_root / p
-        abs_path = p.absolute()
+        candidate = Path(path).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.project_root / candidate
+        return candidate.absolute()
+
+    def check(self, path: str, dialect: str | None = None) -> tuple[bool, str]:
+        abs_path = self._absolute_path(path, dialect)
 
         try:
-            real_path = abs_path.resolve(strict=True)
-        except OSError:
-            ancestor = abs_path
-            while not ancestor.exists():
-                parent = ancestor.parent
-                if parent == ancestor:
-                    return False, f"无法解析路径: {path}"
-                ancestor = parent
-            try:
-                resolved_ancestor = ancestor.resolve(strict=True)
-            except OSError:
-                return False, f"无法解析路径: {path}"
-            real_path = resolved_ancestor / abs_path.relative_to(ancestor)
+            real_path = abs_path.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return False, f"无法解析路径: {path}"
 
         for root in self._allowed_roots:
             try:
@@ -65,15 +54,18 @@ class PathAccessPolicy:
 
         return False, f"路径 {path} 超出沙箱范围"
 
-
     def is_sensitive(self, path: str, dialect: str | None = None) -> bool:
-        if os.name == "nt" and dialect == "bash":
-            match = re.match(r"^/([A-Za-z])(?:/(.*))?$", path)
-            if match:
-                path = f"{match.group(1)}:/{match.group(2) or ''}"
-        p = Path(path).expanduser()
-        if not p.is_absolute():
-            p = self.project_root / p
+        p = self._absolute_path(path, dialect)
+        if self._is_sensitive_path(p):
+            return True
+        try:
+            resolved = p.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return True
+        return self._is_sensitive_path(resolved)
+
+    @staticmethod
+    def _is_sensitive_path(p: Path) -> bool:
         names = {part.lower() for part in p.parts}
         basename = p.name.lower()
         if basename == ".env" or basename.startswith(".env."):

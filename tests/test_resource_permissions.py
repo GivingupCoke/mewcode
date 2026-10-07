@@ -14,12 +14,12 @@ from mewcode.permissions import (
     PermissionMode,
     RuleEngine,
 )
+from mewcode.sandbox import SandboxMode, SandboxPolicy
 from mewcode.shell_analysis import (
     ShellDialect,
     analyze_shell_command,
     shell_environment,
 )
-from mewcode.sandbox import SandboxMode, SandboxPolicy
 from mewcode.tools.base import ToolExecutionContext
 from mewcode.tools.bash import Bash
 from mewcode.tools.glob import Glob
@@ -70,6 +70,7 @@ class TestDedicatedToolPaths:
         assert "visible.txt" in result.output
         assert "secret" not in result.output
         assert "outside" not in result.output
+
     @pytest.mark.parametrize(
         ("tool", "arguments"),
         [
@@ -122,6 +123,19 @@ class TestDedicatedToolPaths:
         assert decision.effect == "ask"
         assert "敏感" in decision.reason
 
+    def test_sensitive_project_file_symlink_requires_confirmation(
+        self, tmp_path: Path
+    ) -> None:
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("API_KEY=secret", encoding="utf-8")
+        alias = tmp_path / "notes.txt"
+        alias.symlink_to(sensitive)
+
+        decision = make_checker(tmp_path).check(ReadFile(), {"file_path": str(alias)})
+
+        assert decision.effect == "ask"
+        assert "敏感" in decision.reason
+
     def test_allow_rule_does_not_silently_expose_sensitive_file(
         self, tmp_path: Path
     ) -> None:
@@ -138,6 +152,21 @@ class TestDedicatedToolPaths:
 
 
 class TestShellResourceAuthorization:
+    def test_sensitive_project_file_symlink_via_shell_requires_confirmation(
+        self, tmp_path: Path
+    ) -> None:
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("API_KEY=secret", encoding="utf-8")
+        alias = tmp_path / "notes.txt"
+        alias.symlink_to(sensitive)
+
+        decision = make_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": "cat notes.txt"}
+        )
+
+        assert decision.effect == "ask"
+        assert "敏感" in decision.reason
+
     def test_host_script_environment_resolves_project_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -890,7 +919,8 @@ class TestHardenedGitReadOnlyPolicy:
         self, tmp_path: Path
     ) -> None:
         decision = make_checker(tmp_path).check(
-            Bash(ShellDialect.BASH), {"command": "git --no-optional-locks status --short"}
+            Bash(ShellDialect.BASH),
+            {"command": "git --no-optional-locks status --short"},
         )
         assert decision.effect == "ask"
 
@@ -915,7 +945,7 @@ class TestHardenedGitReadOnlyPolicy:
         "command",
         [
             "git -c core.fsmonitor=false --no-optional-locks status --short",
-            "git diff --no-ext-diff --no-textconv --stat",
+            "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --stat",
             "git log --no-ext-diff --no-textconv -1",
         ],
     )

@@ -29,7 +29,7 @@ class TestBashAstAnalysis:
         "command",
         [
             "git -c core.fsmonitor=false --no-optional-locks status | grep clean",
-            "git -c core.fsmonitor=false --no-optional-locks status && git diff --no-ext-diff --no-textconv --stat",
+            "git -c core.fsmonitor=false --no-optional-locks status && git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --stat",
             "echo 'a | b'",
         ],
     )
@@ -77,7 +77,7 @@ class TestPowerShellAstAnalysis:
         "command",
         [
             "git -c core.fsmonitor=false --no-optional-locks status | Select-String clean",
-            "git -c core.fsmonitor=false --no-optional-locks status; git diff --no-ext-diff --no-textconv --stat",
+            "git -c core.fsmonitor=false --no-optional-locks status; git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --stat",
             "Write-Output 'a | b'",
         ],
     )
@@ -185,7 +185,7 @@ class TestDialectIntegration:
 
     @pytest.mark.asyncio
     async def test_bash_tool_executes_with_the_selected_interpreter(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, fake_process_ownership
     ) -> None:
         calls: list[tuple[str, ...]] = []
         environments: list[dict[str, str]] = []
@@ -193,8 +193,16 @@ class TestDialectIntegration:
         class FakeProcess:
             returncode = 0
 
-            async def communicate(self) -> tuple[bytes, bytes]:
-                return b"ok", b""
+            def __init__(self):
+                import asyncio
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_data(b"ok")
+                self.stdout.feed_eof()
+                self.stderr = asyncio.StreamReader()
+                self.stderr.feed_eof()
+
+            async def wait(self):
+                return self.returncode
 
         async def fake_create_subprocess_exec(*argv: str, **kwargs: object) -> FakeProcess:
             calls.append(argv)
@@ -215,15 +223,23 @@ class TestDialectIntegration:
 
     @pytest.mark.asyncio
     async def test_powershell_tool_executes_with_the_selected_interpreter(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, fake_process_ownership
     ) -> None:
         calls: list[tuple[str, ...]] = []
 
         class FakeProcess:
             returncode = 0
 
-            async def communicate(self) -> tuple[bytes, bytes]:
-                return b"ok", b""
+            def __init__(self):
+                import asyncio
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_data(b"ok")
+                self.stdout.feed_eof()
+                self.stderr = asyncio.StreamReader()
+                self.stderr.feed_eof()
+
+            async def wait(self):
+                return self.returncode
 
         async def fake_create_subprocess_exec(*argv: str, **_: object) -> FakeProcess:
             calls.append(argv)

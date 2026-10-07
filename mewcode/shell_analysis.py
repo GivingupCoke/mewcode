@@ -40,6 +40,9 @@ class ShellCommandNode:
     argv: tuple[str, ...]
     dynamic: bool = False
     resource_argv: tuple[str, ...] | None = None
+    start: int = 0
+    end: int = 0
+    argument_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -387,6 +390,9 @@ def _parse_bash(
                         argv=argv,
                         dynamic=dynamic or not argv,
                         resource_argv=resource_argv.get(identity),
+                        start=node.pos[0],
+                        end=node.pos[1],
+                        argument_spans=tuple(word.pos for word in words),
                     )
                 )
 
@@ -415,7 +421,12 @@ $commands = @($ast.FindAll({
     $name = $_.GetCommandName()
     [pscustomobject]@{
         text = $_.Extent.Text
+        start = $_.Extent.StartOffset
+        end = $_.Extent.EndOffset
         argv = @($_.CommandElements | ForEach-Object { $_.Extent.Text })
+        argument_spans = @($_.CommandElements | ForEach-Object {
+            @{ start = $_.Extent.StartOffset; end = $_.Extent.EndOffset }
+        })
         dynamic = [string]::IsNullOrWhiteSpace($name)
     }
 })
@@ -538,6 +549,15 @@ def _parse_powershell(
                 _powershell_resource_argv(argv, environment)
                 if can_resolve_host_environment
                 else None
+            ),
+            start=len(source.encode("utf-16-le")[:int(item.get("start", 0)) * 2].decode("utf-16-le")),
+            end=len(source.encode("utf-16-le")[:int(item.get("end", 0)) * 2].decode("utf-16-le")),
+            argument_spans=tuple(
+                (
+                    len(source.encode("utf-16-le")[:int(span["start"]) * 2].decode("utf-16-le")),
+                    len(source.encode("utf-16-le")[:int(span["end"]) * 2].decode("utf-16-le")),
+                )
+                for span in item.get("argument_spans", [])
             ),
         )
         for item in raw_commands

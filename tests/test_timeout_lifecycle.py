@@ -293,12 +293,15 @@ async def test_bash_managed_background_is_tracked_only_in_memory(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_bash_detached_background_does_not_create_a_task_record(
+async def test_bash_detached_background_returns_a_persistent_service_record(
     tmp_path: Path,
 ) -> None:
     from mewcode.tools.bash import Bash, Params
 
     manager = AsyncMock()
+    manager.start_detached.return_value = SimpleNamespace(
+        id="service-123", name="service", run_directory=tmp_path / "run",
+    )
     context = ToolExecutionContext(
         working_directory=str(tmp_path),
         sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
@@ -311,6 +314,7 @@ async def test_bash_detached_background_does_not_create_a_task_record(
 
     assert result.is_error is False
     assert "started" in result.output.lower()
+    assert "service-123" in result.output
     manager.start_detached.assert_awaited_once()
     manager.start_managed.assert_not_called()
 

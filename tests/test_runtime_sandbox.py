@@ -1,19 +1,22 @@
 from __future__ import annotations
 
-from pathlib import Path
+import asyncio
+import os
 import platform
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from mewcode.permissions import PermissionMode
+from mewcode.config import load_config
 from mewcode.permissions import (
     DangerousCommandDetector,
     PathAccessPolicy,
     PathSandbox,
     PermissionChecker,
+    PermissionMode,
     RuleEngine,
 )
 from mewcode.sandbox import (
@@ -22,16 +25,17 @@ from mewcode.sandbox import (
     ProcessResult,
     SandboxBackend,
     SandboxConfig,
+    SandboxExecutor,
     SandboxManager,
     SandboxMode,
     SandboxPolicy,
     SandboxUnavailableError,
 )
+from mewcode.tools import create_default_registry
 from mewcode.tools.base import ToolExecutionContext
 from mewcode.tools.bash import Bash, Params
-from mewcode.tools import create_default_registry
-from mewcode.config import load_config
 from mewcode.validator import ConfigError, validate_config_structure
+from mewcode.worktree.manager import WorktreeManager
 
 
 class StubBackend(SandboxBackend):
@@ -75,6 +79,92 @@ def test_default_registry_injects_the_shared_process_executor() -> None:
     bash = registry.get("Bash")
     assert isinstance(bash, Bash)
     assert bash.process_executor is executor
+
+
+@pytest.mark.asyncio
+async def test_unsandboxed_executor_timeout_kills_descendant_processes(
+    tmp_path: Path,
+) -> None:
+    marker = tmp_path / "descendant-finished.txt"
+    started = tmp_path / "descendant-started.txt"
+    child_code = (
+        "import pathlib, sys, time; "
+        "time.sleep(1.0); "
+        "pathlib.Path(sys.argv[1]).write_text('late', encoding='utf-8')"
+    )
+    parent_code = (
+        "import pathlib, subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
+        "pathlib.Path(sys.argv[3]).write_text('started', encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+
+    with pytest.raises(TimeoutError):
+        await SandboxExecutor().run(
+            (
+                sys.executable,
+                "-c",
+                parent_code,
+                child_code,
+                str(marker),
+                str(started),
+            ),
+            policy=SandboxPolicy.unrestricted(tmp_path),
+            cwd=tmp_path,
+            env=os.environ,
+            timeout=0.5,
+        )
+
+    await asyncio.sleep(0.8)
+    assert started.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_unsandboxed_executor_cancellation_kills_descendant_processes(
+    tmp_path: Path,
+) -> None:
+    marker = tmp_path / "cancelled-descendant-finished.txt"
+    started = tmp_path / "cancelled-descendant-started.txt"
+    child_code = (
+        "import pathlib, sys, time; "
+        "time.sleep(1.0); "
+        "pathlib.Path(sys.argv[1]).write_text('late', encoding='utf-8')"
+    )
+    parent_code = (
+        "import pathlib, subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
+        "pathlib.Path(sys.argv[3]).write_text('started', encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    running = asyncio.create_task(
+        SandboxExecutor().run(
+            (
+                sys.executable,
+                "-c",
+                parent_code,
+                child_code,
+                str(marker),
+                str(started),
+            ),
+            policy=SandboxPolicy.unrestricted(tmp_path),
+            cwd=tmp_path,
+            env=os.environ,
+            timeout=30,
+        )
+    )
+    for _ in range(100):
+        if started.exists():
+            break
+        await asyncio.sleep(0.01)
+    assert started.exists()
+
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    await asyncio.sleep(1.1)
+    assert not marker.exists()
 
 
 def test_optional_fallback_is_explicit_and_does_not_claim_enforcement(
@@ -158,7 +248,7 @@ def test_agent_boundary_changes_notify_long_lived_processes(tmp_path: Path) -> N
         manager.close()
 
 
-def test_bubblewrap_policy_keeps_host_read_only_and_network_unshared(
+def test_bubblewrap_policy_exposes_runtime_without_the_host_root(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
@@ -184,13 +274,16 @@ def test_bubblewrap_policy_keeps_host_read_only_and_network_unshared(
 
     assert command[:2] == ("/usr/bin/bwrap", "--die-with-parent")
     assert "--unshare-net" in command
-    assert ("--dev-bind", "/dev/null", "/dev/null") == tuple(
-        command[command.index("--dev-bind") : command.index("--dev-bind") + 3]
+    assert ("--ro-bind", "/", "/") not in zip(command, command[1:], command[2:])
+    assert ("--ro-bind", "/usr", "/usr") in zip(command, command[1:], command[2:])
+    assert command[command.index("--proc") + 1] == "/proc"
+    assert command[command.index("--dev") + 1] == "/dev"
+    assert ("--bind", str(workspace), str(workspace)) in zip(
+        command, command[1:], command[2:]
     )
-    assert ("--ro-bind", "/", "/") == tuple(command[command.index("--ro-bind") : command.index("--ro-bind") + 3])
-    workspace_index = command.index(str(workspace))
-    assert command[workspace_index - 1] == "--bind"
-    protected_indexes = [i for i, value in enumerate(command) if value == str(protected)]
+    protected_indexes = [
+        i for i, value in enumerate(command) if value == str(protected)
+    ]
     assert any(command[i - 1] == "--ro-bind" for i in protected_indexes)
     assert command[-3:] == ("/bin/sh", "-lc", "python malicious.py")
 
@@ -274,14 +367,12 @@ def test_bubblewrap_folds_protected_directories_before_plan_bind(
     mewcode_ro_bind = next(
         index
         for index in range(len(command) - 2)
-        if command[index : index + 3]
-        == ("--ro-bind", str(mewcode), str(mewcode))
+        if command[index : index + 3] == ("--ro-bind", str(mewcode), str(mewcode))
     )
     plan_bind = max(
         index
         for index in range(len(command) - 2)
-        if command[index : index + 3]
-        == ("--bind", str(plan), str(plan))
+        if command[index : index + 3] == ("--bind", str(plan), str(plan))
     )
     assert command[mewcode_ro_bind : mewcode_ro_bind + 3] == (
         "--ro-bind",
@@ -610,7 +701,11 @@ async def test_live_bubblewrap_blocks_permission_checker_bypass(tmp_path: Path) 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.txt"
+    outside.write_text("host-secret", encoding="utf-8")
     inside = workspace / "inside.txt"
+    leaked = workspace / "leaked.txt"
+    outside_alias = workspace / "outside-alias.txt"
+    outside_alias.symlink_to(outside)
     manager = SandboxManager(
         workspace,
         SandboxConfig(enabled=True, required=True),
@@ -621,6 +716,16 @@ async def test_live_bubblewrap_blocks_permission_checker_bypass(tmp_path: Path) 
         script = (
             "from pathlib import Path\n"
             f"Path({str(inside)!r}).write_text('inside')\n"
+            "try:\n"
+            f"    secret = Path({str(outside)!r}).read_text()\n"
+            f"    Path({str(leaked)!r}).write_text(secret)\n"
+            "except OSError:\n"
+            "    print('outside-read-blocked')\n"
+            "try:\n"
+            f"    secret = Path({str(outside_alias)!r}).read_text()\n"
+            f"    Path({str(leaked)!r}).write_text(secret)\n"
+            "except OSError:\n"
+            "    print('outside-symlink-read-blocked')\n"
             "try:\n"
             f"    Path({str(outside)!r}).write_text('escape')\n"
             "except OSError:\n"
@@ -637,9 +742,11 @@ async def test_live_bubblewrap_blocks_permission_checker_bypass(tmp_path: Path) 
         manager.close()
 
     assert result.returncode == 0
-    assert b"outside-blocked" in result.stdout
+    assert b"outside-read-blocked" in result.stdout
+    assert b"outside-symlink-read-blocked" in result.stdout
     assert inside.read_text(encoding="utf-8") == "inside"
-    assert not outside.exists()
+    assert not leaked.exists()
+    assert outside.read_text(encoding="utf-8") == "host-secret"
 
 
 @pytest.mark.asyncio

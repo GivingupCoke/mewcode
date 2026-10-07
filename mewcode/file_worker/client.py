@@ -16,6 +16,7 @@ from typing import Any
 from mewcode.permissions.protected import is_exact_project_hook_config_path
 from mewcode.sandbox.backend import SandboxBackend
 from mewcode.sandbox.executor import (
+    close_process_status,
     close_process_tree_handle,
     spawn_process,
     terminate_process_tree,
@@ -527,6 +528,8 @@ class FileWorkerClient:
                     process_tree_handle=self._process_tree_handle,
                 )
         close_process_tree_handle(self._process_tree_handle)
+        if process is not None:
+            close_process_status(process)
         self._process_tree_handle = None
 
     async def _acquire_boundary(self, boundary: _Boundary) -> None:
@@ -743,6 +746,8 @@ class FileWorkerClient:
                 )
         finally:
             close_process_tree_handle(process_tree_handle)
+            if process is not None:
+                close_process_status(process)
         current = asyncio.current_task()
         for task in (reader, stderr):
             if task is not None and task is not current:

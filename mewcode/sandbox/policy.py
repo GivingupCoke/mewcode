@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-import tempfile
+
+_GIT_MAINTENANCE_ENVIRONMENT = {
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "gc.auto",
+    "GIT_CONFIG_VALUE_0": "0",
+    "GIT_CONFIG_KEY_1": "maintenance.auto",
+    "GIT_CONFIG_VALUE_1": "false",
+}
 
 
 class SandboxMode(str, Enum):
@@ -26,12 +35,21 @@ class SandboxPolicy:
     protected_paths: tuple[Path, ...] = ()
     protected_directories: tuple[Path, ...] = ()
     deny_read: tuple[Path, ...] = ()
+    git_readable_paths: tuple[Path, ...] = ()
+    git_writable_paths: tuple[Path, ...] = ()
+    git_maintenance_disabled: bool = False
     additional_writable_paths: tuple[Path, ...] = ()
     network_access: bool = False
     mode: SandboxMode = SandboxMode.WORKSPACE_WRITE
 
     def with_mode(self, mode: SandboxMode) -> SandboxPolicy:
         return replace(self, mode=mode)
+
+    def apply_environment(self, environment: Mapping[str, str]) -> dict[str, str]:
+        result = dict(environment)
+        if self.git_maintenance_disabled:
+            result.update(_GIT_MAINTENANCE_ENVIRONMENT)
+        return result
 
     @property
     def writable_roots(self) -> tuple[Path, ...]:
@@ -42,6 +60,7 @@ class SandboxPolicy:
         return (
             *self.workspace_roots,
             self.session_tmp,
+            *self.git_writable_paths,
             *self.additional_writable_paths,
         )
 
@@ -66,6 +85,9 @@ class SandboxPolicy:
             protected_paths=(),
             protected_directories=(),
             deny_read=(),
+            git_readable_paths=(),
+            git_writable_paths=(),
+            git_maintenance_disabled=False,
             network_access=True,
             mode=SandboxMode.FULL_ACCESS,
         )

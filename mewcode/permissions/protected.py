@@ -11,8 +11,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from mewcode.shell_analysis import ShellAnalysis
@@ -198,6 +199,9 @@ def shell_may_modify_protected_rules(
     command: str,
     analysis: ShellAnalysis | None,
     project_root: str | Path,
+    *,
+    control_roots: Iterable[str | Path] | None = None,
+    working_root: str | Path | None = None,
 ) -> bool:
     """Conservatively detect a Bash/PowerShell write to policy files.
 
@@ -222,10 +226,21 @@ def shell_may_modify_protected_rules(
                 return True
 
     root = Path(project_root).expanduser().resolve(strict=False)
+    roots = tuple(
+        Path(candidate).expanduser().resolve(strict=False)
+        for candidate in (control_roots or (root,))
+    )
+    cwd = Path(working_root or root).expanduser().resolve(strict=False)
     for token in _static_tokens(analysis):
         # Check every static token, not only slash-containing strings: an
         # existing symlink such as ``policy`` may resolve to a protected file.
-        if is_protected_rule_path(root, token):
+        candidate = Path(str(token).strip("'\"")).expanduser()
+        if not candidate.is_absolute():
+            candidate = cwd / candidate
+        if any(
+            is_protected_rule_path(control_root, candidate)
+            for control_root in roots
+        ):
             return True
 
     # This catches absolute paths, quoted paths, path traversal, and inline

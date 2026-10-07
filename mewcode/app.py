@@ -94,7 +94,7 @@ from mewcode.runtime.events import (
     UsageEvent,
 )
 from mewcode.runtime.process_tasks import ProcessTaskManager
-from mewcode.sandbox import SandboxExecutor, SandboxManager
+from mewcode.sandbox import SandboxExecutor, SandboxManager, SandboxUnavailableError
 from mewcode.skills.executor import SkillExecutor
 from mewcode.skills.loader import SkillLoader
 from mewcode.teammate_tree import TeammateTree
@@ -834,7 +834,7 @@ class MewCodeApp(App):
             project_root=work_dir,
             process_executor=(
                 self._sandbox_manager.executor
-                if self._sandbox_manager and self._sandbox_manager.status.enforced
+                if self._sandbox_manager is not None
                 else None
             ),
         )
@@ -1345,7 +1345,11 @@ class MewCodeApp(App):
         except ValueError:
             idx = 0
         next_mode = _MODE_CYCLE[(idx + 1) % len(_MODE_CYCLE)]
-        self.agent.set_permission_mode(next_mode)
+        try:
+            self.agent.set_permission_mode(next_mode)
+        except SandboxUnavailableError as exc:
+            self._show_error(f"权限模式未切换，沙箱不可用：{exc}")
+            return
         self._update_mode_label()
 
     def action_toggle_tool_blocks(self) -> None:
@@ -2007,11 +2011,11 @@ class MewCodeApp(App):
             return "not applicable (remote HTTP service)"
         if self._sandbox_manager is None or self.agent is None:
             return "unavailable"
-        status = self._sandbox_manager.status
         policy = self._sandbox_manager.policy_for(
             self.agent.permission_mode,
             workspace_root=self.agent.work_dir,
         )
+        status = self._sandbox_manager.status
         enforcement = "enforced" if status.enforced else "not enforced"
         network = "allowed" if policy.network_access else "denied"
         return (
@@ -2275,11 +2279,18 @@ class MewCodeApp(App):
         self._exit_requested = True
 
         async def _cleanup() -> None:
+            pending_processes = await self.process_task_manager.shutdown()
+            for task in pending_processes:
+                log.warning(
+                    "Managed process did not stop during exit: %s (%s)",
+                    task.name,
+                    task.id,
+                )
             pending_subagents = await self.task_manager.shutdown(timeout=1.0)
             for task_id in pending_subagents:
                 log.warning("Sub-agent did not stop during exit: %s", task_id)
 
-            # Stop producers and all previously detached work before finalizers.
+            # Stop internal producers before finalizers.
             await self._shutdown_background_tasks(timeout=2.0)
 
             agent = self.agent
@@ -2322,7 +2333,11 @@ class MewCodeApp(App):
                 self._sandbox_manager.close()
 
         try:
-            await _cleanup()
+            await asyncio.wait_for(_cleanup(), timeout=15.0)
+        except asyncio.TimeoutError:
+            if self._file_worker is not None:
+                self._file_worker.terminate_nowait()
+            log.error("Application cleanup timed out after 15 seconds")
         except Exception:
             log.exception("Application cleanup failed")
         self.exit()

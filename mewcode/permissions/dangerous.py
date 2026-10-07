@@ -171,10 +171,16 @@ def _is_safe_git(args: list[str]) -> bool:
     if subcommand == "status":
         # status 可以刷新 index；显式禁用 optional locks 才可自动放行。
         return no_optional_locks and fsmonitor_disabled
-    if subcommand in {"diff", "log", "show", "blame"}:
+    if subcommand in {"diff", "blame"}:
         # 同时禁止外部 diff 驱动和 textconv 过滤器执行任意程序。
+        return fsmonitor_disabled and _contains_all(
+            rest, frozenset({"--no-ext-diff", "--no-textconv"})
+        )
+    if subcommand in {"log", "show"}:
         return _contains_all(rest, frozenset({"--no-ext-diff", "--no-textconv"}))
-    if subcommand in {"rev-parse", "ls-files"}:
+    if subcommand == "ls-files":
+        return fsmonitor_disabled
+    if subcommand == "rev-parse":
         return True
     if subcommand in {"branch", "tag"}:
         return _is_safe_git_list_command(subcommand, rest)

@@ -11,6 +11,7 @@ from mewcode.tools.base import Tool
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
     from mewcode.file_worker import FileWorkerClient
+    from mewcode.runtime.process_tasks import ProcessTaskManager
     from mewcode.sandbox import ProcessExecutor
     from mewcode.shell_analysis import ShellDialect
 
@@ -150,6 +151,7 @@ def create_default_registry(
     shell_dialect: ShellDialect | str | None = None,
     process_executor: ProcessExecutor | None = None,
     file_worker: FileWorkerClient | None = None,
+    process_task_manager: ProcessTaskManager | None = None,
 ) -> ToolRegistry:
     from mewcode.tools.bash import Bash
     from mewcode.tools.edit_file import EditFile
@@ -158,6 +160,7 @@ def create_default_registry(
     from mewcode.tools.grep import Grep
     from mewcode.tools.read_file import ReadFile
     from mewcode.tools.write_file import WriteFile
+    from mewcode.tools.process import ProcessList, ProcessOutput, ProcessStop
 
     file_state_cache = FileStateCache()
 
@@ -165,7 +168,15 @@ def create_default_registry(
     registry.register(ReadFile(file_cache=file_cache, file_state_cache=file_state_cache, file_worker=file_worker))
     registry.register(WriteFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache, file_worker=file_worker))
     registry.register(EditFile(file_cache=file_cache, file_history=file_history, file_state_cache=file_state_cache, file_worker=file_worker))
-    registry.register(Bash(shell_dialect, process_executor=process_executor))
+    bash = Bash(
+        shell_dialect,
+        process_executor=process_executor,
+        process_task_manager=process_task_manager,
+    )
+    registry.register(bash)
+    registry.register(ProcessList(bash.process_task_manager))
+    registry.register(ProcessOutput(bash.process_task_manager))
+    registry.register(ProcessStop(bash.process_task_manager))
     registry.register(Glob(file_worker=file_worker))
     registry.register(Grep(file_worker=file_worker))
     return registry

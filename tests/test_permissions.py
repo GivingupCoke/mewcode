@@ -242,6 +242,21 @@ class TestPathSandbox:
         ok, _ = self.sandbox.check(str(deep))
         assert ok
 
+    def test_missing_directory_parent_traversal_is_denied(self) -> None:
+        escaping = self.tmpdir / "missing" / ".." / ".." / "outside.txt"
+
+        ok, reason = self.sandbox.check(str(escaping))
+
+        assert not ok
+        assert "沙箱" in reason
+
+    def test_missing_directory_parent_traversal_stays_inside_project(self) -> None:
+        inside = self.tmpdir / "missing" / ".." / "inside.txt"
+
+        ok, _ = self.sandbox.check(str(inside))
+
+        assert ok
+
 # ===========================================================================
 # 第三层：RuleEngine（规则引擎）
 # ===========================================================================
@@ -363,6 +378,28 @@ class TestRuleEngine:
             local_rules_path=local_file,
         )
         assert engine.evaluate("ReadFile", "README.md") == "allow"
+
+    def test_worktree_derivation_keeps_source_local_rules(
+        self, tmp_path: Path
+    ) -> None:
+        source_local = tmp_path / "source" / ".mewcode" / "permissions.local.yaml"
+        worktree_shared = tmp_path / "worktree" / ".mewcode" / "permissions.yaml"
+        source_local.parent.mkdir(parents=True)
+        worktree_shared.parent.mkdir(parents=True)
+        source_local.write_text(
+            yaml.dump([{"rule": "ReadFile(*)", "effect": "deny"}]),
+            encoding="utf-8",
+        )
+        worktree_shared.write_text(
+            yaml.dump([{"rule": "WriteFile(*)", "effect": "deny"}]),
+            encoding="utf-8",
+        )
+        parent = RuleEngine(local_rules_path=source_local)
+
+        derived = parent.derive_for_worktree(tmp_path / "worktree")
+
+        assert derived.evaluate("ReadFile", "README.md") == "deny"
+        assert derived.evaluate("WriteFile", "README.md") == "deny"
 
     def test_legacy_bash_allow_requires_static_ast(self) -> None:
         tmpdir = Path(tempfile.mkdtemp())
@@ -547,6 +584,72 @@ class TestPermissionChecker:
             },
         )
         assert decision.effect == "deny"
+
+    def test_worktree_checker_protects_source_and_target_control_roots(self) -> None:
+        from mewcode.tools.bash import Bash
+        from mewcode.tools.write_file import WriteFile
+
+        source_root = self.tmpdir / "source"
+        worktree_root = self.tmpdir / "worktree"
+        source_root.mkdir()
+        worktree_root.mkdir()
+        allow_rules = worktree_root / ".mewcode" / "permissions.yaml"
+        allow_rules.parent.mkdir()
+        allow_rules.write_text(
+            yaml.dump(
+                [
+                    {"rule": "WriteFile(*)", "effect": "allow"},
+                    {"rule": "Bash(*)", "effect": "allow"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(worktree_root)),
+            rule_engine=RuleEngine(project_rules_path=allow_rules),
+            mode=PermissionMode.DEFAULT,
+            control_roots=(source_root, worktree_root),
+        )
+
+        source_write = checker.check(
+            WriteFile(),
+            {
+                "file_path": str(source_root / ".mewcode" / "config.yaml"),
+                "content": "changed",
+            },
+        )
+        target_write = checker.check(
+            WriteFile(),
+            {"file_path": ".mewcode/permissions.yaml", "content": "changed"},
+        )
+        source_shell = checker.check(
+            Bash(),
+            {
+                "command": (
+                    "echo changed > "
+                    f"'{source_root / '.mewcode' / 'permissions.local.yaml'}'"
+                )
+            },
+        )
+
+        assert source_write.effect == "deny"
+        assert target_write.effect == "deny"
+        assert source_shell.effect == "deny"
+
+    def test_derived_checker_keeps_control_roots(self) -> None:
+        source_root = self.tmpdir / "source"
+        worktree_root = self.tmpdir / "worktree"
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(source_root)),
+            rule_engine=RuleEngine(),
+            control_roots=(source_root,),
+        )
+
+        derived = checker.derive(project_root=worktree_root)
+
+        assert derived.control_roots == (source_root.resolve(),)
 
     @pytest.mark.parametrize(
         "command",
@@ -1070,8 +1173,16 @@ async def test_e2e_shell_uses_environment_snapshot_authorized_before_prompt(
     class FakeProcess:
         returncode = 0
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"ok", b""
+        def __init__(self):
+            import asyncio
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"ok")
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            return self.returncode
 
     async def fake_create_subprocess_exec(*_: str, **kwargs: object) -> FakeProcess:
         environments.append(kwargs["env"])  # type: ignore[arg-type]
@@ -1123,13 +1234,21 @@ async def test_e2e_shell_uses_environment_snapshot_authorized_before_prompt(
 
 @pytest.mark.asyncio
 async def test_e2e_plan_runs_read_only_shell_without_permission_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_process_ownership
 ) -> None:
     class FakeProcess:
         returncode = 0
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"project\n", b""
+        def __init__(self):
+            import asyncio
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"project\n")
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            return self.returncode
 
     async def fake_create_subprocess_exec(*_: str, **__: object) -> FakeProcess:
         return FakeProcess()

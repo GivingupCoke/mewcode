@@ -162,6 +162,11 @@ class MCPClient:
         self._sandbox_backend = backend
         self._sandbox_policy = policy
 
+    def validate_execution_policy(self, policy: SandboxPolicy) -> None:
+        """A queued boundary update must not leave a live host client usable."""
+        if self.config.is_stdio and self._sandbox_policy != policy:
+            raise RuntimeError("MCP sandbox boundary update is pending; retry after synchronization")
+
     async def _connect_http(self) -> tuple[Any, Any]:
         assert self._stack is not None
         assert self.config.url is not None

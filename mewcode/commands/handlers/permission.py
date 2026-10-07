@@ -27,7 +27,11 @@ async def handle_permission(ctx: CommandContext) -> None:
         checker = ctx.agent.permission_checker
         rule_count = 0
         if checker and checker.rule_engine:
-            tiers = checker.rule_engine._load_tiers()
+            try:
+                tiers = checker.rule_engine._load_tiers()
+            except InvalidRulesError as error:
+                ctx.ui.add_system_message(f"权限规则加载失败，已拒绝自动放行：{error}")
+                return
             rule_count = sum(len(t) for t in tiers)
         ctx.ui.add_system_message(
             f"权限状态\n"
@@ -46,7 +50,11 @@ async def handle_permission(ctx: CommandContext) -> None:
             modes = ", ".join(_MODE_NAMES.keys())
             ctx.ui.add_system_message(f"未知模式: {mode_str}\n可选: {modes}")
             return
-        ctx.agent.set_permission_mode(mode)
+        try:
+            ctx.agent.set_permission_mode(mode)
+        except SandboxUnavailableError as exc:
+            ctx.ui.add_system_message(f"权限模式未切换，沙箱不可用：{exc}")
+            return
         ctx.ui.refresh_status()
         ctx.ui.add_system_message(f"权限模式已切换为: {mode.value}")
 
@@ -57,7 +65,11 @@ async def handle_permission(ctx: CommandContext) -> None:
             return
         from mewcode.permissions.rules import format_policy_rule
 
-        tiers = checker.rule_engine._load_tiers()
+        try:
+            tiers = checker.rule_engine._load_tiers()
+        except InvalidRulesError as error:
+            ctx.ui.add_system_message(f"权限规则加载失败，已拒绝自动放行：{error}")
+            return
         names = ["用户级", "项目级", "本地级"]
         lines: list[str] = ["权限规则："]
         for name, rules in zip(names, tiers):

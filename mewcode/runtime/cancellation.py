@@ -53,6 +53,8 @@ class CancellationResult:
             text = f"{tool_name} · 取消状态未知"
         if self.task_id:
             text += f"\n任务 ID：{self.task_id}"
+        if self.message:
+            text += f"\n{self.message.rstrip('.')}"
         return text
 
     def _confirmation_text(self) -> str:

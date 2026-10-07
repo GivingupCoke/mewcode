@@ -3,14 +3,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel
 
 from mewcode.config import ConfigError, UntrustedProjectError, load_config
-from mewcode.langgraph_runtime.tools import MewCodeToolPreparationMiddleware
+from mewcode.langgraph_runtime.tools import (
+    MewCodeSecureToolNode,
+    MewCodeToolPreparationMiddleware,
+)
 from mewcode.permissions import (
     DangerousCommandDetector,
     Decision,
@@ -174,6 +177,167 @@ async def test_invalid_parameters_stop_before_hooks_and_permission_check(
     assert "Parameter validation error" in prepared["reason"]
 
 
+def _mcp_wrapper_with_optional_limit() -> Tool:
+    from mcp import types as mcp_types
+
+    from mewcode.mcp.tool_wrapper import MCPToolWrapper
+
+    return MCPToolWrapper(
+        "github",
+        mcp_types.Tool(
+            name="search",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["query"],
+            },
+        ),
+        MagicMock(),
+        server_fingerprint="sha256:test-server",
+    )
+
+
+@pytest.mark.asyncio
+async def test_mcp_omitted_optional_arguments_are_not_added_to_prepared_payload() -> None:
+    class AllowChecker:
+        mode = PermissionMode.DEFAULT
+        mcp_policy = MagicMock()
+        mcp_policy.policy_for.return_value = "cautious"
+
+        def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+            return Decision("allow", "test")
+
+    registry = ToolRegistry()
+    wrapper = _mcp_wrapper_with_optional_limit()
+    registry.register(wrapper)
+    middleware = MewCodeToolPreparationMiddleware(
+        registry,
+        permission_checker=AllowChecker(),  # type: ignore[arg-type]
+    )
+
+    update = await middleware.aafter_model(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "mcp-1",
+                            "name": wrapper.name,
+                            "args": {"query": "hello"},
+                        }
+                    ],
+                )
+            ],
+            "tool_events": [],
+            "prepared_calls": {},
+            "interrupt_responses": {},
+        },
+        None,
+    )
+
+    assert update is not None
+    assert update["prepared_calls"]["mcp-1"]["arguments"] == {"query": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_explicit_null_optional_argument_is_rejected() -> None:
+    registry = ToolRegistry()
+    wrapper = _mcp_wrapper_with_optional_limit()
+    registry.register(wrapper)
+    middleware = MewCodeToolPreparationMiddleware(registry)
+
+    update = await middleware.aafter_model(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "mcp-2",
+                            "name": wrapper.name,
+                            "args": {"query": "hello", "limit": None},
+                        }
+                    ],
+                )
+            ],
+            "tool_events": [],
+            "prepared_calls": {},
+            "interrupt_responses": {},
+        },
+        None,
+    )
+
+    assert update is not None
+    prepared = update["prepared_calls"]["mcp-2"]
+    assert prepared["status"] == "rejected"
+    assert "Parameter validation error" in prepared["reason"]
+
+
+@pytest.mark.asyncio
+async def test_secure_tool_node_omits_unset_mcp_arguments() -> None:
+    from mcp import types as mcp_types
+
+    from mewcode.mcp.tool_wrapper import MCPToolWrapper
+
+    class AllowChecker:
+        mode = PermissionMode.DEFAULT
+
+        def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+            return Decision("allow", "test")
+
+    client = MagicMock()
+    client.is_alive = True
+    client.call_tool = AsyncMock(
+        return_value=mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="ok")]
+        )
+    )
+    wrapper = MCPToolWrapper(
+        "github",
+        mcp_types.Tool(
+            name="search",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["query"],
+            },
+        ),
+        client,
+        server_fingerprint="sha256:test-server",
+    )
+    registry = ToolRegistry()
+    registry.register(wrapper)
+    node = MewCodeSecureToolNode(
+        registry, permission_checker=AllowChecker()  # type: ignore[arg-type]
+    )
+
+    await node(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "mcp-3",
+                            "name": wrapper.name,
+                            "args": {"query": "hello"},
+                        }
+                    ],
+                )
+            ]
+        }
+    )
+
+    client.call_tool.assert_awaited_once_with("search", {"query": "hello"})
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -203,15 +367,22 @@ def test_dont_ask_still_allows_proven_read_only_shell(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_authorized_bash_uses_checked_working_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_process_ownership
 ) -> None:
     calls: list[dict[str, object]] = []
 
     class FakeProcess:
         returncode = 0
+        def __init__(self):
+            import asyncio
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"ok")
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"ok", b""
+        async def wait(self):
+            return self.returncode
 
     async def fake_create_subprocess_exec(*_: str, **kwargs: object) -> FakeProcess:
         calls.append(kwargs)

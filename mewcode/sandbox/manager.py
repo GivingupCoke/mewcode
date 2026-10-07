@@ -2,18 +2,28 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from mewcode.permissions.modes import PermissionMode
+from mewcode.path_security import ensure_secure_directory
 from mewcode.permissions.protected import protected_control_paths
 from mewcode.sandbox.backend import (
+    BackendAvailability,
     SandboxBackend,
     UnsandboxedBackend,
     select_backend,
 )
 from mewcode.sandbox.executor import SandboxExecutor
 from mewcode.sandbox.policy import SandboxConfig, SandboxMode, SandboxPolicy
+from mewcode.worktree.metadata import (
+    MANAGED_METADATA_FILE,
+    WorktreeMetadataError,
+    read_managed_metadata,
+    validate_git_worktree_metadata,
+)
 
 
 class SandboxUnavailableError(RuntimeError):
@@ -25,6 +35,52 @@ class SandboxStatus:
     backend: str
     enforced: bool
     warning: str = ""
+
+
+class _ModeBackend(SandboxBackend):
+    """Keep existing executor, worker and MCP references valid across mode changes."""
+
+    def __init__(self, manager: SandboxManager) -> None:
+        self.manager = manager
+        self.name = "unsandboxed"
+        self.enforced = False
+
+    def probe(self) -> BackendAvailability:
+        assert self.manager._candidate_backend is not None
+        return self.manager._candidate_backend.probe()
+
+    def build_command(self, argv: Sequence[str], *, policy: SandboxPolicy,
+                      cwd: str | Path) -> tuple[str, ...]:
+        if policy.mode is SandboxMode.FULL_ACCESS:
+            self.manager._activate_mode(PermissionMode.BYPASS)
+            return tuple(argv)
+        backend = self.manager._restricted_execution_backend()
+        return backend.build_command(argv, policy=policy, cwd=cwd)
+
+    def build_detached_command(self, argv: Sequence[str], *, policy: SandboxPolicy,
+                               cwd: str | Path) -> tuple[str, ...]:
+        if policy.mode is SandboxMode.FULL_ACCESS:
+            self.manager._activate_mode(PermissionMode.BYPASS)
+            return tuple(argv)
+        backend = self.manager._restricted_execution_backend()
+        return backend.build_detached_command(argv, policy=policy, cwd=cwd)
+
+
+def _managed_worktree_git_boundary(workspace: Path):
+    for root in (workspace, *workspace.parents):
+        git_file = root / ".git"
+        if not git_file.exists() and not git_file.is_symlink():
+            continue
+        try:
+            metadata = validate_git_worktree_metadata(root)
+            read_managed_metadata(metadata.git_dir, expected_id=root.name)
+            objects = metadata.common_dir / "objects"
+            if objects.is_symlink() or not objects.is_dir():
+                return None
+            return metadata
+        except WorktreeMetadataError:
+            return None
+    return None
 
 
 class SandboxManager:
@@ -41,14 +97,52 @@ class SandboxManager:
         self._backend: SandboxBackend | None = None
         self._executor: SandboxExecutor | None = None
         self._session_tmp: Path | None = None
+        self._control_tmp: Path | None = None
         self._policy: SandboxPolicy | None = None
         self._status: SandboxStatus | None = None
+        self._restricted_backend: SandboxBackend | None = None
+        self._restricted_ready = False
 
-    def initialize(self) -> SandboxStatus:
+    def initialize(self, mode: PermissionMode | str = PermissionMode.DEFAULT) -> SandboxStatus:
         if self._status is not None:
+            self._activate_mode(PermissionMode(mode))
             return self._status
+        self._candidate_backend = self._candidate_backend or select_backend()
+        self._backend = _ModeBackend(self)
+        self._activate_mode(PermissionMode(mode))
+        self._session_tmp = Path(tempfile.mkdtemp(prefix="mewcode-session-"))
+        self._executor = SandboxExecutor(self._backend)
+        self._policy = self._build_policy()
+        assert self._status is not None
+        return self._status
 
-        candidate = self._candidate_backend or select_backend()
+    def _activate_mode(self, mode: PermissionMode) -> None:
+        if mode is PermissionMode.BYPASS:
+            self._restricted_ready = False
+            self._status = SandboxStatus("unsandboxed", False)
+        elif not self._restricted_ready:
+            backend, warning = self._select_restricted_backend()
+            self._restricted_backend = backend
+            self._restricted_ready = True
+            self._status = SandboxStatus(backend.name, backend.enforced, warning)
+        if self._backend is not None and self._status is not None:
+            self._backend.name = self._status.backend
+            self._backend.enforced = self._status.enforced
+
+    def _restricted_execution_backend(self) -> SandboxBackend:
+        self._activate_mode(PermissionMode.DEFAULT)
+        assert self._restricted_backend is not None
+        return self._restricted_backend
+
+    @property
+    def file_worker_enabled(self) -> bool:
+        """Create the lazy worker even when startup deliberately skips the probe."""
+        return bool(self.config.enabled and self._candidate_backend
+                    and self._candidate_backend.enforced)
+
+    def _select_restricted_backend(self) -> tuple[SandboxBackend, str]:
+        assert self._candidate_backend is not None
+        candidate = self._candidate_backend
         warning = ""
         if not self.config.enabled:
             backend: SandboxBackend = UnsandboxedBackend("sandbox disabled by config")
@@ -69,16 +163,7 @@ class SandboxManager:
                 )
                 backend = UnsandboxedBackend(warning)
 
-        self._session_tmp = Path(tempfile.mkdtemp(prefix="mewcode-session-"))
-        self._backend = backend
-        self._executor = SandboxExecutor(backend)
-        self._policy = self._build_policy()
-        self._status = SandboxStatus(
-            backend=backend.name,
-            enforced=backend.enforced,
-            warning=warning,
-        )
-        return self._status
+        return backend, warning
 
     @property
     def executor(self) -> SandboxExecutor:
@@ -99,6 +184,17 @@ class SandboxManager:
         return self._session_tmp
 
     @property
+    def control_tmp(self) -> Path:
+        """Host-only launch state, never exposed as the tools' scratch area."""
+        if self._session_tmp is None:
+            raise RuntimeError("SandboxManager.initialize() must be called first")
+        if self._control_tmp is None:
+            home = Path.home().resolve(strict=False)
+            root = ensure_secure_directory(home / ".mewcode" / "launches", root=home)
+            self._control_tmp = Path(tempfile.mkdtemp(prefix="session-", dir=root))
+        return self._control_tmp
+
+    @property
     def status(self) -> SandboxStatus:
         if self._status is None:
             raise RuntimeError("SandboxManager.initialize() must be called first")
@@ -113,6 +209,7 @@ class SandboxManager:
         if self._policy is None:
             raise RuntimeError("SandboxManager.initialize() must be called first")
         permission_mode = PermissionMode(mode)
+        self._activate_mode(permission_mode)
         if permission_mode is PermissionMode.BYPASS:
             root = workspace_root if workspace_root is not None else self._workspace_root
             return SandboxPolicy.unrestricted(root, session_tmp=self._session_tmp)
@@ -133,6 +230,19 @@ class SandboxManager:
             self._policy = self._build_policy()
 
     def close(self) -> None:
+        if self._executor is not None and self._session_tmp in self._executor._owned_task_dirs.values():
+            logging.getLogger(__name__).warning(
+                "Retaining session directories because managed process exit is unconfirmed: %s",
+                self._session_tmp,
+            )
+            return
+        if self._control_tmp is not None:
+            path = self._control_tmp
+            root = Path.home().resolve(strict=False) / ".mewcode" / "launches"
+            if path.parent != root or not path.name.startswith("session-"):
+                raise RuntimeError(f"Refusing to remove unexpected launch control path: {path}")
+            shutil.rmtree(path)
+            self._control_tmp = None
         path = self._session_tmp
         if path is None or not path.exists():
             return
@@ -153,14 +263,38 @@ class SandboxManager:
         home = Path.home().resolve(strict=False)
         user_mewcode_dir = home / ".mewcode"
         control_paths = protected_control_paths(workspace)
+        git_boundary = _managed_worktree_git_boundary(workspace)
+        git_protected_paths: tuple[Path, ...] = ()
+        git_protected_directories: tuple[Path, ...] = ()
+        git_readable_paths: tuple[Path, ...] = ()
+        git_writable_paths: tuple[Path, ...] = ()
+        git_maintenance_disabled = False
+        if git_boundary is not None:
+            git_protected_paths = (
+                git_boundary.git_file,
+                git_boundary.git_dir / "gitdir",
+                git_boundary.git_dir / "commondir",
+                git_boundary.git_dir / MANAGED_METADATA_FILE,
+                git_boundary.common_dir / "config",
+                git_boundary.common_dir / "index",
+            )
+            git_protected_directories = (git_boundary.common_dir / "refs",)
+            git_readable_paths = (git_boundary.common_dir,)
+            git_writable_paths = (
+                git_boundary.git_dir,
+                git_boundary.common_dir / "objects",
+            )
+            git_maintenance_disabled = True
         protected = (
             mewcode_dir / "rules",
             mewcode_dir / "hooks",
-            workspace / "AGENTS.md",
-            workspace / "MEWCODE.md",
             *control_paths,
+            *git_protected_paths,
         )
         deny_read = (
+            user_mewcode_dir / "launches",
+            user_mewcode_dir / "services",
+            user_mewcode_dir / "service-runs",
             home / ".ssh",
             home / ".aws",
             home / ".kube",
@@ -177,7 +311,15 @@ class SandboxManager:
             protected_directories=(
                 mewcode_dir.resolve(strict=False),
                 user_mewcode_dir.resolve(strict=False),
+                *(path.resolve(strict=False) for path in git_protected_directories),
             ),
             deny_read=tuple(path.resolve(strict=False) for path in deny_read),
+            git_readable_paths=tuple(
+                path.resolve(strict=False) for path in git_readable_paths
+            ),
+            git_writable_paths=tuple(
+                path.resolve(strict=False) for path in git_writable_paths
+            ),
+            git_maintenance_disabled=git_maintenance_disabled,
             network_access=self.config.network_access,
         )

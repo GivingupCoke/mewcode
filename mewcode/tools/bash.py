@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from mewcode.git_status import guard_git_status
 from mewcode.runtime.process_tasks import (
     ProcessStartOutcomeUnknownError,
     ProcessTaskManager,
@@ -52,7 +53,7 @@ class Params(BaseModel):
     )
     task_name: str = Field(
         default="shell task",
-        description="Short display name for a managed background task",
+        description="Short display name for a managed task or independent service",
     )
 
 
@@ -115,7 +116,13 @@ class Bash(Tool[Params]):
                         ),
                         is_error=True,
                     )
-            argv = shell_argv(self.dialect, params.command)
+            command = params.command
+            if context is not None:
+                command = await guard_git_status(
+                    command, dialect=self.dialect, executor=self.process_executor,
+                    policy=policy, cwd=working_directory, environment=environment,
+                )
+            argv = shell_argv(self.dialect, command)
             if params.execution_mode == "managed_background":
                 record = await self.process_task_manager.start_managed(
                     argv,
@@ -131,17 +138,26 @@ class Bash(Tool[Params]):
                 return ToolResult(
                     output=(
                         f"Managed background task started: {record.name} "
-                        f"(task_id={record.id})"
+                        f"(task_id={record.id})\n"
+                        f"Output logs (capture in progress): stdout: {record.stdout_log or 'unavailable'}; "
+                        f"stderr: {record.stderr_log or 'unavailable'}; retained until session cleanup"
                     )
                 )
             if params.execution_mode == "detached_background":
-                await self.process_task_manager.start_detached(
+                service = await self.process_task_manager.start_detached(
                     argv,
                     policy=policy,
                     cwd=working_directory,
                     env=environment,
+                    command=params.command,
+                    name=params.task_name,
                 )
-                return ToolResult(output="Detached background process started")
+                return ToolResult(output=(
+                    f"Independent service started: {service.name} (service_id={service.id})\n"
+                    f"Persistent run directory: {service.run_directory}\n"
+                    "Survives MewCode exit. Use ProcessList, ProcessOutput and ProcessStop, "
+                    "or /processes, to inspect and stop it."
+                ))
 
             run_kwargs = {
                 "policy": policy,
@@ -175,6 +191,7 @@ class Bash(Tool[Params]):
                     if exc.confirmed
                     else "The owned local process tree did not confirm exit"
                 ),
+                task_id=getattr(exc, "task_id", None),
             )
             raise
         except asyncio.CancelledError:
@@ -185,13 +202,20 @@ class Bash(Tool[Params]):
             raise
         except ProcessStartOutcomeUnknownError as exc:
             return ToolResult(output=f"Error: {exc}", is_error=True)
-        except TimeoutError:
+        except TimeoutError as exc:
+            capture = getattr(exc, "output_logs", None)
+            detail = "\n" + capture.notice() if capture is not None else ""
+            retained_task_id = getattr(exc, "task_id", None)
+            if retained_task_id:
+                detail += f"\nCleanup unconfirmed; retained task_id={retained_task_id}"
             return ToolResult(
-                output=f"Error: command timed out after {params.timeout}s",
+                output=f"Error: command timed out after {params.timeout}s{detail}",
                 is_error=True,
             )
         except Exception as e:  # noqa: BLE001 - tool failures become ToolResult
-            return ToolResult(output=f"Error executing command: {e}", is_error=True)
+            capture = getattr(e, "output_logs", None)
+            detail = "\n" + capture.notice() if capture is not None else ""
+            return ToolResult(output=f"Error executing command: {e}{detail}", is_error=True)
 
         parts: list[str] = []
         if completed.stdout:
@@ -200,6 +224,17 @@ class Bash(Tool[Params]):
             parts.append(f"STDERR:\n{completed.stderr.decode(errors='replace')}")
         if not parts:
             parts.append("(no output)")
+        if getattr(completed, "output_truncated", False):
+            parts.append("[Output truncated: process output exceeded the capture limit]")
+        stdout_log = getattr(completed, "stdout_log", None)
+        stderr_log = getattr(completed, "stderr_log", None)
+        log_error = getattr(completed, "log_error", "")
+        if stdout_log or stderr_log or log_error:
+            label = "Output logs" if getattr(completed, "logs_complete", True) else "Output logs incomplete"
+            paths = "; ".join(f"{name}: {path}" for name, path in
+                              (("stdout", stdout_log), ("stderr", stderr_log)) if path)
+            parts.append(f"[{label}: {paths or 'unavailable'}"
+                         f"{'; ' + log_error if log_error else ''}; retained until session cleanup]")
 
         output = "\n".join(parts)
         return ToolResult(output=output, is_error=completed.returncode != 0)

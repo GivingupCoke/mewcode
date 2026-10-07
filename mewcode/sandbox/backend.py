@@ -3,13 +3,29 @@ from __future__ import annotations
 import platform
 import shutil
 import subprocess
+import sys
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 from mewcode.permissions.protected import is_exact_project_hook_config_path
 from mewcode.sandbox.policy import SandboxMode, SandboxPolicy
+
+_SYSTEM_RUNTIME_PATHS = (
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/etc/ld.so.cache"),
+    Path("/etc/passwd"),
+    Path("/etc/group"),
+    Path("/etc/nsswitch.conf"),
+    Path("/etc/alternatives"),
+    Path("/etc/localtime"),
+    Path("/etc/ssl/certs"),
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +50,15 @@ class SandboxBackend(ABC):
         cwd: str | Path,
     ) -> tuple[str, ...]: ...
 
+    def build_detached_command(
+        self,
+        argv: Sequence[str],
+        *,
+        policy: SandboxPolicy,
+        cwd: str | Path,
+    ) -> tuple[str, ...]:
+        return self.build_command(argv, policy=policy, cwd=cwd)
+
 
 class UnsandboxedBackend(SandboxBackend):
     name = "unsandboxed"
@@ -57,17 +82,13 @@ class UnsandboxedBackend(SandboxBackend):
 
 
 class InheritedSandboxBackend(SandboxBackend):
-    """Represent an OS boundary already applied by the parent launcher.
-
-    This backend is only selected by the private team-child entrypoint. It must
-    never be selected from ordinary user-controlled configuration or environment.
-    """
+    """Retired controller boundary; tools need their own real isolation."""
 
     name = "inherited"
-    enforced = True
+    enforced = False
 
     def probe(self) -> BackendAvailability:
-        return BackendAvailability(True, "sandbox inherited from parent launcher")
+        return BackendAvailability(False, "inherited controller sandbox cannot isolate tools")
 
     def build_command(
         self,
@@ -76,8 +97,8 @@ class InheritedSandboxBackend(SandboxBackend):
         policy: SandboxPolicy,
         cwd: str | Path,
     ) -> tuple[str, ...]:
-        del policy, cwd
-        return tuple(argv)
+        del argv, policy, cwd
+        raise RuntimeError("inherited controller sandbox cannot isolate tools")
 
 
 class UnavailableBackend(SandboxBackend):
@@ -171,17 +192,32 @@ class BubblewrapBackend(SandboxBackend):
 
         additional_writable_paths = _validate_additional_writable_paths(policy)
 
-        # 先把主机根目录只读挂载，再只对精确授权根提升为可写。
-        command.extend(("--ro-bind", "/", "/"))
-        command.extend(("--dev-bind", "/dev/null", "/dev/null"))
+        # 从空文件系统开始，只暴露运行时和本次任务明确需要的路径。
+        for path in _runtime_paths():
+            value = str(path)
+            command.extend(("--ro-bind", value, value))
+        command.extend(("--proc", "/proc"))
+        command.extend(("--dev", "/dev"))
+        command.extend(("--tmpfs", "/tmp"))
+
+        for root in (*policy.workspace_roots, *policy.git_readable_paths):
+            if root.exists():
+                value = str(root)
+                command.extend(("--ro-bind", value, value))
         for root in policy.writable_roots:
             if root.exists():
                 value = str(root)
                 command.extend(("--bind", value, value))
 
+        visible_roots = (
+            *policy.workspace_roots,
+            *policy.git_readable_paths,
+            *policy.writable_roots,
+        )
+
         # workspace 变为可写后，再把 Agent 自身策略覆盖回只读。
         for path in policy.protected_paths:
-            if path.exists():
+            if path.exists() and _is_inside_any(path, visible_roots):
                 value = str(path)
                 command.extend(("--ro-bind", value, value))
 
@@ -189,6 +225,8 @@ class BubblewrapBackend(SandboxBackend):
         # their already protected ancestor so a readonly parent is not
         # followed by an attempt to create a child below that mount.
         for path in _fold_protected_directories(policy.protected_directories):
+            if not _is_inside_any(path, visible_roots):
+                continue
             value = str(path)
             if path.exists():
                 command.extend(("--ro-bind", value, value))
@@ -203,9 +241,18 @@ class BubblewrapBackend(SandboxBackend):
             value = str(path)
             command.extend(("--bind", value, value))
 
-        # 只读根仍可读取宿主文件；敏感资源必须显式遮蔽。
+        # An independent service's dedicated temp may be below a readonly
+        # user control tree. Reopen only that authorized directory, preserving
+        # the readonly ancestor and all credential/control-file protections.
+        if policy.session_tmp.exists() and any(
+            policy.session_tmp.is_relative_to(path) for path in policy.protected_directories
+        ):
+            value = str(policy.session_tmp)
+            command.extend(("--bind", value, value))
+
+        # 对工作区内部的敏感资源继续显式遮蔽。
         for path in policy.deny_read:
-            if not path.exists():
+            if not path.exists() or not _is_inside_any(path, visible_roots):
                 continue
             value = str(path)
             if path.is_dir():
@@ -213,9 +260,69 @@ class BubblewrapBackend(SandboxBackend):
             else:
                 command.extend(("--ro-bind", "/dev/null", value))
 
+        # Hide the entire persistent runtime parent, including services created
+        # later, then expose only this task's already-authorized dedicated temp.
+        # Reapply denies inside that temp so the exception cannot expose a
+        # specifically denied file. An exact deny of the temp itself still wins.
+        hidden_ancestors = [
+            path for path in policy.deny_read
+            if path.is_dir() and path != policy.session_tmp
+            and policy.session_tmp.is_relative_to(path)
+            and _is_inside_any(path, visible_roots)
+        ]
+        if hidden_ancestors and policy.session_tmp not in policy.deny_read:
+            value = str(policy.session_tmp)
+            command.extend(("--bind", value, value))
+            for path in hidden_ancestors:
+                command.extend(("--remount-ro", str(path)))
+            for path in policy.deny_read:
+                if not path.exists() or not path.is_relative_to(policy.session_tmp):
+                    continue
+                value = str(path)
+                if path.is_dir():
+                    command.extend(("--tmpfs", value))
+                else:
+                    command.extend(("--ro-bind", "/dev/null", value))
+
+        # Mount-point scaffolding must not become a writable shadow filesystem.
+        command.extend(("--remount-ro", "/tmp", "--remount-ro", "/"))
         command.extend(("--chdir", str(Path(cwd).resolve(strict=False)), "--"))
         command.extend(str(part) for part in argv)
         return tuple(command)
+
+    def build_detached_command(
+        self,
+        argv: Sequence[str],
+        *,
+        policy: SandboxPolicy,
+        cwd: str | Path,
+    ) -> tuple[str, ...]:
+        command = list(self.build_command(argv, policy=policy, cwd=cwd))
+        with_parent = command.index("--die-with-parent") if "--die-with-parent" in command else -1
+        if with_parent >= 0:
+            command.pop(with_parent)
+        return tuple(command)
+
+
+def _runtime_paths() -> tuple[Path, ...]:
+    """Return host runtime roots that are required to start sandboxed commands."""
+    package_root = Path(__file__).resolve().parents[1]
+    candidates = (*_SYSTEM_RUNTIME_PATHS, Path(sys.prefix), package_root)
+    selected: list[Path] = []
+    for path in candidates:
+        if not path.exists() or path in selected:
+            continue
+        selected.append(path)
+    return tuple(selected)
+
+
+def _is_inside_any(path: Path, roots: Sequence[Path]) -> bool:
+    resolved = path.resolve(strict=False)
+    return any(
+        resolved == root.resolve(strict=False)
+        or resolved.is_relative_to(root.resolve(strict=False))
+        for root in roots
+    )
 
 
 def _fold_protected_directories(

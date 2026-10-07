@@ -1152,6 +1152,9 @@ class LangChainRuntimeAgent:
         self._sync_execution_boundary()
 
     def set_permission_mode(self, mode: PermissionMode) -> None:
+        # Validate before changing any agent, permission or Hook state.
+        if self.permission_checker is not None and self.permission_checker.sandbox_manager is not None:
+            self.permission_checker.sandbox_manager.policy_for(mode, workspace_root=self.work_dir)
         self.permission_mode = mode
         if self.permission_checker is not None:
             self.permission_checker.mode = mode

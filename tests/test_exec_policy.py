@@ -177,7 +177,7 @@ prefix_rule(
         assert allowed.effect == "allow"
         assert denied.effect == "ask"
 
-    def test_invalid_policy_is_ignored_without_executing_python(
+    def test_invalid_policy_fails_closed_without_executing_python(
         self, tmp_path: Path
     ) -> None:
         marker = tmp_path / "executed.txt"
@@ -194,7 +194,7 @@ prefix_rule(
             Bash(ShellDialect.BASH), {"command": "mew --version"}
         )
 
-        assert decision.effect == "ask"
+        assert decision.effect == "deny"
         assert marker.exists() is False
 
     @pytest.mark.parametrize(

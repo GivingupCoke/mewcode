@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -55,6 +56,7 @@ class PermissionChecker:
         shell_dialect: ShellDialect | str | None = None,
         mcp_policy: MCPToolPolicy | None = None,
         sandbox_manager: SandboxManager | None = None,
+        control_roots: Iterable[str | Path] | None = None,
     ) -> None:
         self.detector = detector
         self.sandbox = sandbox
@@ -63,6 +65,12 @@ class PermissionChecker:
         self.shell_dialect = ShellDialect(shell_dialect or default_shell_dialect())
         self.mcp_policy = mcp_policy or MCPToolPolicy()
         self.sandbox_manager = sandbox_manager
+        self.control_roots = tuple(
+            dict.fromkeys(
+                Path(root).expanduser().resolve(strict=False)
+                for root in (control_roots or (sandbox.project_root,))
+            )
+        )
         self.plan_file_path: str = ""
 
 
@@ -209,7 +217,7 @@ class PermissionChecker:
         # 权限文件是权限系统自身的安全边界，普通工具不能写入。
         # ALLOW_ALWAYS 的内部持久化不经过 ToolCall/PermissionChecker 路径。
         if tool.name in {"WriteFile", "EditFile"} and any(
-            is_protected_rule_path(self._rule_project_root(), target)
+            self._is_protected_control_path(target)
             for target in extract_path_targets(tool.name, arguments)
         ):
             return Decision(effect="deny", reason="MewCode 权限规则文件禁止由工具修改")
@@ -218,6 +226,8 @@ class PermissionChecker:
         sensitive_resource = False
         for target in extract_path_targets(tool.name, arguments):
             ok, reason = self.sandbox.check(target)
+            if not ok and tool.name in {"ReadFile", "Grep", "Glob"}:
+                ok = self._is_session_output_log(target)
             if not ok and not bypass_permissions:
                 return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}")
             sensitive_resource = sensitive_resource or self.sandbox.is_sensitive(target)
@@ -269,7 +279,11 @@ class PermissionChecker:
                 environment=authorized_environment,
             )
             if shell_may_modify_protected_rules(
-                content or "", shell_analysis, self._rule_project_root()
+                content or "",
+                shell_analysis,
+                self.sandbox.project_root,
+                control_roots=self.control_roots,
+                working_root=self.sandbox.project_root,
             ):
                 return Decision(
                     effect="deny",
@@ -281,6 +295,8 @@ class PermissionChecker:
                     ok, reason = self.sandbox.check(
                         access.target, self.shell_dialect.value
                     )
+                    if not ok and access.kind is AccessKind.FILE_READ:
+                        ok = self._is_session_output_log(access.target)
                     if not ok and not bypass_permissions:
                         return Decision(
                             effect="deny", reason=f"路径沙箱拦截: {reason}"
@@ -312,6 +328,21 @@ class PermissionChecker:
                 return Decision(
                     effect="deny",
                     reason="权限模式 dontAsk 拒绝无法证明为只读的 Shell 命令",
+                    execution_context=execution_context,
+                )
+
+            if arguments.get("execution_mode") == "detached_background":
+                if self.mode in {PermissionMode.PLAN, PermissionMode.DONT_ASK}:
+                    return Decision(
+                        effect="deny",
+                        reason=(
+                            f"权限模式 {self.mode.value} 不允许启动独立后台进程"
+                        ),
+                        execution_context=execution_context,
+                    )
+                return Decision(
+                    effect="ask",
+                    reason="独立后台进程将在 MewCode 退出后继续运行，需要用户确认",
                     execution_context=execution_context,
                 )
 
@@ -441,9 +472,24 @@ class PermissionChecker:
             workspace_root=self.sandbox.project_root,
         )
 
-    def _rule_project_root(self) -> Path:
-        configured = self.rule_engine.project_root
-        return configured or self.sandbox.project_root
+    def _is_session_output_log(self, target: str) -> bool:
+        if self.sandbox_manager is None:
+            return False
+        from mewcode.sandbox.output_logs import is_session_output_log
+
+        path = Path(target).expanduser()
+        if not path.is_absolute():
+            path = self.sandbox.project_root / path
+        return is_session_output_log(path, self.sandbox_manager.session_tmp)
+
+    def _is_protected_control_path(self, target: str | Path) -> bool:
+        candidate = Path(str(target).strip("'\"")).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.sandbox.project_root / candidate
+        return any(
+            is_protected_rule_path(control_root, candidate)
+            for control_root in self.control_roots
+        )
 
     def _additional_writable_paths(
         self, tool: Tool, arguments: dict[str, Any]
@@ -491,7 +537,7 @@ class PermissionChecker:
         sanitized["TMPDIR"] = session_tmp
         sanitized["TMP"] = session_tmp
         sanitized["TEMP"] = session_tmp
-        return sanitized
+        return policy.apply_environment(sanitized)
 
     def _authorized_environment(
         self,
@@ -522,4 +568,5 @@ class PermissionChecker:
             shell_dialect=self.shell_dialect,
             mcp_policy=self.mcp_policy,
             sandbox_manager=self.sandbox_manager,
+            control_roots=self.control_roots,
         )

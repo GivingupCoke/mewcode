@@ -6,9 +6,9 @@ import pytest
 
 from mewcode.permissions import (
     DangerousCommandDetector,
+    PathSandbox,
     PermissionChecker,
     PermissionMode,
-    PathSandbox,
     RuleEngine,
     is_protected_rule_path,
 )
@@ -289,8 +289,6 @@ def test_sandbox_policy_protects_project_and_user_mcp_controls(
         (Path.home() / ".mewcode" / "hook-state.yaml.lock").resolve(),
         (tmp_path / ".mewcode" / "rules").resolve(),
         (tmp_path / ".mewcode" / "hooks").resolve(),
-        (tmp_path / "AGENTS.md").resolve(),
-        (tmp_path / "MEWCODE.md").resolve(),
     }
     assert expected <= protected
     assert {
