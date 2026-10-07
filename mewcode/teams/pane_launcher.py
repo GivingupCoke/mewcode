@@ -37,6 +37,20 @@ def _validate_stat(mode: os.stat_result, path: Path) -> None:
 def _validate_spec_path(path: Path) -> os.stat_result:
     if not path.is_absolute():
         raise PaneLaunchError("launch spec path must be absolute")
+    root = Path.home().resolve(strict=False) / ".mewcode" / "launches"
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise PaneLaunchError("launch spec is outside the host control directory") from exc
+    if len(relative.parts) != 2 or not relative.parts[0].startswith("session-"):
+        raise PaneLaunchError("invalid launch control directory")
+    for parent in (root.parent, root, path.parent):
+        info = os.lstat(parent)
+        if not stat.S_ISDIR(info.st_mode):
+            raise PaneLaunchError("launch control directory must not be a link")
+        _validate_owner(info, parent)
+        if parent != root.parent and stat.S_IMODE(info.st_mode) != 0o700:
+            raise PaneLaunchError("launch control directory must have mode 0700")
     try:
         mode = os.lstat(path)
     except OSError as exc:
@@ -98,6 +112,9 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[list[str], dict[str, str
         or not all(isinstance(part, str) and part and "\x00" not in part for part in raw_argv)
     ):
         raise PaneLaunchError("launch spec argv is invalid")
+    expected_argv = [str(Path(sys.executable).absolute()), "-I", "-m", "mewcode", "--internal-team-child"]
+    if raw_argv != expected_argv:
+        raise PaneLaunchError("launch spec must use the fixed team controller entrypoint")
 
     raw_env = payload.get("env")
     if not isinstance(raw_env, dict):

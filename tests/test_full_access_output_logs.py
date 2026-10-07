@@ -167,6 +167,20 @@ async def test_background_task_preserves_full_output(tmp_path):
         await manager.shutdown()
 
 
+def test_full_access_child_requires_sandbox_only_after_leaving_full_access(tmp_path):
+    from mewcode.__main__ import _team_child_sandbox_config
+
+    config = _team_child_sandbox_config(
+        {"permission_mode": PermissionMode.BYPASS.value, "tool_network_access": False},
+        SandboxConfig(enabled=False),
+    )
+    manager = SandboxManager(tmp_path, config, backend=ChangingBackend())
+    try:
+        manager.initialize(PermissionMode.BYPASS)
+        with pytest.raises(SandboxUnavailableError):
+            manager.policy_for(PermissionMode.DEFAULT)
+    finally:
+        manager.close()
 
 
 def test_log_count_quota_also_bounds_empty_commands(tmp_path):

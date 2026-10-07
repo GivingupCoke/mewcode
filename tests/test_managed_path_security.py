@@ -179,7 +179,7 @@ def test_project_permission_rule_symlink_is_not_loaded(tmp_path: Path) -> None:
     )
     _symlink(outside, rules_path)
 
-    assert RuleEngine(project_rules_path=rules_path).evaluate("Bash", "rm -rf build") is None
+    assert RuleEngine(project_rules_path=rules_path).evaluate("Bash", "rm -rf build") == "deny"
 
 
 @pytest.mark.parametrize(

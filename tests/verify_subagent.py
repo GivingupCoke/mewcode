@@ -125,7 +125,7 @@ def verify_loader():
 
     # 属性验证
     explore = loader.get("Explore")
-    check("Explore model=haiku", explore is not None and explore.model == "haiku")
+    check("Explore model=inherit", explore is not None and explore.model == "inherit")
     check("Explore maxTurns=30", explore is not None and explore.max_turns == 30)
     check(
         "Explore disallowedTools 包含 Agent",

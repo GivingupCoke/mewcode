@@ -214,6 +214,23 @@ class TestSkillLoader:
         assert skills["commit"].description == "Custom commit"
         assert "Custom prompt" in skills["commit"].prompt_body
 
+    def test_worktree_skills_fall_back_to_source_project(self, tmp_path: Path) -> None:
+        workspace = tmp_path / "worktree"
+        source = tmp_path / "source"
+        workspace.mkdir()
+        skills_dir = source / ".mewcode" / "skills"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "local.md").write_text(
+            "---\nname: local\ndescription: Source local\n---\nLocal prompt\n",
+            encoding="utf-8",
+        )
+
+        skills = SkillLoader(
+            str(workspace), fallback_project_root=str(source)
+        ).load_all()
+
+        assert skills["local"].description == "Source local"
+
     def test_catalog(self) -> None:
         loader = SkillLoader("/nonexistent")
         loader.load_all()

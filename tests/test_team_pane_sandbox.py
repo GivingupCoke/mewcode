@@ -37,6 +37,8 @@ class _FakeSandboxManager:
         self.backend = backend
         self.session_tmp = (root / "session").resolve()
         self.session_tmp.mkdir(parents=True)
+        self.control_tmp = (root / "control").resolve()
+        self.control_tmp.mkdir()
         self.policies: list[SandboxPolicy] = []
         self.network_access = network_access
 
@@ -125,7 +127,7 @@ def test_empty_interactive_mode_fails_when_no_pane_backend_exists() -> None:
         detect_backend("", is_interactive=True)
 
 
-def test_non_bypass_pane_launch_is_wrapped_and_uses_exact_writable_team_dir(
+def test_non_bypass_pane_launch_uses_host_controller_and_required_tool_sandbox(
     tmp_path: Path,
 ) -> None:
     backend = _RecordingBackend(enforced=True)
@@ -133,28 +135,28 @@ def test_non_bypass_pane_launch_is_wrapped_and_uses_exact_writable_team_dir(
 
     assert launch.permission_mode is PermissionMode.DEFAULT
     assert launch.sandboxed is True
-    assert backend.calls
-    _argv, policy, cwd = backend.calls[0]
+    assert backend.calls == []
+    policy = manager.policies[0]
     assert policy.workspace_roots == (worktree.resolve(),)
-    assert policy.additional_writable_paths == (team_dir.resolve(),)
-    assert cwd == worktree.resolve()
     assert launch.command.startswith("'") or "python" in launch.command
 
     raw = json.loads(launch.spec_path.read_text(encoding="utf-8"))
-    assert raw["argv"][0] == "sandbox-wrapper"
+    assert raw["argv"][0] != "sandbox-wrapper"
+    assert raw["cwd"] == str(worktree.resolve())
+    assert raw["env"]["MEWCODE_TEAM_DIR"] == str(team_dir.resolve())
     assert "--internal-team-child" in raw["argv"]
     assert "secret prompt" not in raw["argv"]
     assert raw["env"]["MEWCODE_PERMISSION_MODE"] == "default"
     assert raw["env"]["MEWCODE_INTERNAL_TEAM_CHILD"] == "1"
     assert raw["env"]["MEWCODE_TEAM_PROMPT"].startswith("secret prompt")
-    assert raw["env"]["MEWCODE_INHERITED_SANDBOX"] == "1"
-    assert raw["env"]["MEWCODE_OUTER_SANDBOX_BACKEND"] == "recording"
+    assert "MEWCODE_INHERITED_SANDBOX" not in raw["env"]
+    assert raw["env"]["MEWCODE_TEAM_TOOL_NETWORK_ACCESS"] == "0"
     assert raw["env"]["TMPDIR"] == str(manager.session_tmp)
     assert raw["env"]["OPENAI_API_KEY"] == "sk-test-secret"
     assert "UNRELATED_SECRET" not in raw["env"]
     assert policy.network_access is False
-    assert launch.spec_path.parent == manager.session_tmp
-    assert launch.ready_path.parent == manager.session_tmp
+    assert launch.spec_path.parent == manager.control_tmp
+    assert launch.ready_path.parent == manager.control_tmp
 
 
 def test_pane_launch_inherits_explicit_parent_network_access(tmp_path: Path) -> None:
@@ -165,6 +167,7 @@ def test_pane_launch_inherits_explicit_parent_network_access(tmp_path: Path) -> 
     )
 
     assert manager.policies[0].network_access is True
+    assert json.loads(launch.spec_path.read_text())["env"]["MEWCODE_TEAM_TOOL_NETWORK_ACCESS"] == "1"
 
 
 def test_pane_shell_command_contains_no_prompt_credentials_or_identity_text(
@@ -235,11 +238,32 @@ def test_production_teammate_request_preserves_explicit_parent_bypass() -> None:
     )
 
 
+def test_child_instruction_sections_keep_project_role_and_team_order() -> None:
+    from mewcode.tools.agent_tool import (
+        TEAMMATE_ADDENDUM,
+        compose_child_instructions,
+    )
+
+    instructions = compose_child_instructions(
+        "PROJECT_INSTRUCTIONS_UNIQUE",
+        "ROLE_INSTRUCTIONS_UNIQUE",
+        TEAMMATE_ADDENDUM,
+    )
+
+    assert instructions.index("PROJECT_INSTRUCTIONS_UNIQUE") < instructions.index(
+        "ROLE_INSTRUCTIONS_UNIQUE"
+    )
+    assert instructions.index("ROLE_INSTRUCTIONS_UNIQUE") < instructions.index(
+        "You are running as an agent in a team"
+    )
+
+
 def test_private_child_context_requires_marker_and_absolute_paths(tmp_path: Path) -> None:
     from mewcode.__main__ import (
         _load_internal_team_child_context,
-        _verify_inherited_team_sandbox,
+        _team_child_sandbox_config,
     )
+    from mewcode.sandbox import SandboxConfig
 
     environment = {
         "MEWCODE_INTERNAL_TEAM_CHILD": "1",
@@ -255,15 +279,17 @@ def test_private_child_context_requires_marker_and_absolute_paths(tmp_path: Path
         "MEWCODE_MODEL": "gpt-test",
         "MEWCODE_TEAM_PROMPT": "review this",
         "MEWCODE_TEAM_READY_FILE": str(tmp_path / "ready"),
-        "MEWCODE_INHERITED_SANDBOX": "1",
-        "MEWCODE_OUTER_SANDBOX_BACKEND": "bubblewrap",
+        "MEWCODE_TEAM_TOOL_NETWORK_ACCESS": "0",
     }
     for name in ("worktree", "team", "project"):
         (tmp_path / name).mkdir()
     context = _load_internal_team_child_context(environment)
-    assert context["inherited_sandbox"] is True
-    with pytest.raises(ValueError, match="parent project read-only"):
-        _verify_inherited_team_sandbox(context)
+    config = _team_child_sandbox_config(context, SandboxConfig(enabled=False, network_access=True))
+    assert config.enabled and config.required
+    assert config.network_access is False
+    with patch.dict(environment, {"MEWCODE_INHERITED_SANDBOX": "1"}):
+        with pytest.raises(ValueError, match="no longer supported"):
+            _load_internal_team_child_context(environment)
 
     environment["MEWCODE_TEAM_WORKTREE"] = "relative"
     with pytest.raises(ValueError, match="absolute"):

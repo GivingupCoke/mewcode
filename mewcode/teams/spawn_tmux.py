@@ -27,6 +27,7 @@ def _run_tmux(*args: str) -> str:
         capture_output=True,
         text=True,
         timeout=10,
+        check=False,
     )
     if result.returncode != 0:
         raise TmuxSpawnError(f"tmux {' '.join(args)} failed: {result.stderr.strip()}")
@@ -97,7 +98,4 @@ def send_keys_to_pane(pane_id: str, keys: str = "") -> None:
 
 
 def kill_pane(pane_id: str) -> None:
-    try:
-        _run_tmux("kill-pane", "-t", pane_id)
-    except TmuxSpawnError:
-        pass
+    _run_tmux("kill-pane", "-t", pane_id)

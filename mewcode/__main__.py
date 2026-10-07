@@ -9,6 +9,8 @@ from mewcode.teams.mailbox import consume_messages
 
 import argparse
 import asyncio
+from dataclasses import replace
+from contextlib import ExitStack
 import logging
 import os
 import sys
@@ -26,11 +28,76 @@ from mewcode.path_security import (
     absolute_path,
     ensure_secure_directory,
     is_link_like,
+    secure_atomic_write_text,
     secure_open_append_text,
 )
 from mewcode.permissions import PermissionMode
 from mewcode.project_trust import ProjectTrustStore, ensure_project_trusted
-from mewcode.sandbox import SandboxManager, SandboxUnavailableError
+from mewcode.sandbox import SandboxConfig, SandboxManager, SandboxUnavailableError
+from mewcode.worktree.launch import (
+    LaunchContext,
+    prepare_launch_context,
+    resume_launch_context,
+)
+from mewcode.worktree.manager import WorktreeError, WorktreeManager
+from mewcode.worktree.paths import managed_worktree_root
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mewcode", description="MewCode AI coding assistant"
+    )
+    parser.add_argument(
+        "-C",
+        "--cd",
+        metavar="DIR",
+        help="Use DIR as the workspace root",
+    )
+    parser.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Run the session in a new managed Git worktree",
+    )
+    parser.add_argument(
+        "--worktree-base",
+        default="HEAD",
+        metavar="REF",
+        help="Git ref used to create the managed worktree (default: HEAD)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=[m.value for m in PermissionMode],
+        default=None,
+        help="Permission mode (overrides config.yaml)",
+    )
+    parser.add_argument(
+        "--trust-project",
+        action="store_true",
+        help="Trust the selected project's executable configuration after review",
+    )
+    parser.add_argument(
+        "-p",
+        metavar="PROMPT",
+        default=None,
+        help="Run non-interactively: execute the prompt and print the result to stdout",
+    )
+    parser.add_argument(
+        "--internal-team-child", action="store_true", help=argparse.SUPPRESS
+    )
+    commands = parser.add_subparsers(dest="command")
+    worktree_command = commands.add_parser(
+        "worktree", help="Manage existing MewCode worktrees"
+    )
+    worktree_actions = worktree_command.add_subparsers(
+        dest="worktree_action", required=True
+    )
+    worktree_actions.add_parser("list", help="List managed worktrees")
+    resume = worktree_actions.add_parser("resume", help="Resume a managed worktree")
+    resume.add_argument("worktree_id")
+    remove = worktree_actions.add_parser("remove", help="Remove a managed worktree")
+    remove.add_argument("worktree_id")
+    remove.add_argument("--force", action="store_true")
+    return parser
 
 
 def _configure_project_logging(project_dir: Path) -> None:
@@ -51,45 +118,96 @@ def _configure_project_logging(project_dir: Path) -> None:
     )
 
 
-def main() -> None:
+class _LaunchTransaction:
+    def __init__(self) -> None:
+        self.context: LaunchContext | None = None
 
-    parser = argparse.ArgumentParser(prog="mewcode", description="MewCode AI coding assistant")
-    parser.add_argument(
-        "--mode",
-        choices=[m.value for m in PermissionMode],
-        default=None,
-        help="Permission mode (overrides config.yaml)",
-    )
-    parser.add_argument(
-        "--trust-project",
-        action="store_true",
-        help="Trust the current project's executable configuration after review",
-    )
-    parser.add_argument(
-        "-p",
-        metavar="PROMPT",
-        default=None,
-        help="Run non-interactively: execute the prompt and print the result to stdout",
-    )
-    parser.add_argument("--internal-team-child", action="store_true", help=argparse.SUPPRESS)
+    def track(self, context: LaunchContext) -> LaunchContext:
+        self.context = context
+        return context
+
+    def rollback(self) -> None:
+        if self.context is not None:
+            _discard_failed_launch(self.context)
+
+
+def main() -> None:
+    transaction = _LaunchTransaction()
+    try:
+        _main(transaction)
+    finally:
+        transaction.rollback()
+
+
+def _main(transaction: _LaunchTransaction) -> None:
+    parser = _build_parser()
     args = parser.parse_args()
 
     child_context = None
-    project_root = Path.cwd()
+    launch_context: LaunchContext | None = None
+    selected_dir = Path(args.cd).expanduser() if args.cd else Path.cwd()
+    try:
+        selected_dir = selected_dir.resolve(strict=True)
+        if not selected_dir.is_dir():
+            raise NotADirectoryError(str(selected_dir))
+        os.chdir(selected_dir)
+    except OSError as e:
+        parser.error(f"cannot use workspace {selected_dir}: {e}")
+
+    if args.command == "worktree" and args.worktree_action in {"list", "remove"}:
+        try:
+            repository_root = prepare_launch_context_sync(selected_dir).repository_root
+            manager = WorktreeManager(
+                str(repository_root),
+                worktree_dir=str(managed_worktree_root(repository_root)),
+            )
+            if args.worktree_action == "list":
+                for worktree in manager.list_worktrees():
+                    print(
+                        f"{worktree.id}\t{worktree.logical_name}\t"
+                        f"{worktree.head_commit}\t{worktree.path}"
+                    )
+            else:
+                asyncio.run(manager.remove(args.worktree_id, force=args.force))
+        except (OSError, ValueError, WorktreeError) as e:
+            print(f"Worktree error: {e}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    project_root = selected_dir
+    hooks = []
+    config = None
     if args.internal_team_child:
         try:
             child_context = _load_internal_team_child_context(os.environ)
-            worktree = Path(child_context["worktree"])
+            worktree = Path(str(child_context["worktree"]))
             os.chdir(worktree)
-            project_root = Path(child_context["parent_project_root"])
-            if (
-                child_context["inherited_sandbox"]
-                and child_context["permission_mode"] != PermissionMode.BYPASS.value
-            ):
-                _verify_inherited_team_sandbox(child_context)
+            project_root = Path(str(child_context["parent_project_root"]))
+            launch_context = transaction.track(
+                LaunchContext(
+                    repository_root=project_root.resolve(),
+                    workspace_root=worktree.resolve(),
+                    repository_id="",
+                    managed_worktree_id=worktree.name,
+                    worktree_root=worktree.resolve(),
+                    source_cwd=project_root.resolve(),
+                )
+            )
         except (KeyError, ValueError, OSError) as e:
             print(f"Internal team child error: {e}", file=sys.stderr)
             sys.exit(2)
+    else:
+        try:
+            source_context = asyncio.run(
+                prepare_launch_context(
+                    selected_dir,
+                    use_worktree=False,
+                )
+            )
+            project_root = source_context.repository_root
+        except (OSError, ValueError, WorktreeError) as e:
+            print(f"Worktree error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     try:
         trust_store = ProjectTrustStore()
@@ -97,14 +215,76 @@ def main() -> None:
             trust_store.trust(project_root)
         else:
             ensure_project_trusted(project_root, store=trust_store)
-        config = load_config(project_root=project_root, trust_store=trust_store)
+        if child_context is not None:
+            config_root = Path(str(child_context["worktree"]))
+            config = load_config(
+                project_root=config_root,
+                local_project_root=project_root,
+                trust_store=trust_store,
+            )
+            hooks = load_project_hooks(config_root)
+        elif not args.worktree and args.command != "worktree":
+            config = load_config(project_root=project_root, trust_store=trust_store)
+            hooks = load_project_hooks(project_root)
     except (ConfigError, UntrustedProjectError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+    except HookConfigError as e:
+        print(f"Hook config error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if not args.internal_team_child:
+        try:
+            if args.command == "worktree" and args.worktree_action == "resume":
+                launch_context = transaction.track(
+                    asyncio.run(
+                        resume_launch_context(selected_dir, args.worktree_id)
+                    )
+                )
+            else:
+                launch_context = transaction.track(
+                    asyncio.run(
+                        prepare_launch_context(
+                            selected_dir,
+                            use_worktree=args.worktree,
+                            base_ref=args.worktree_base,
+                        )
+                    )
+                )
+            os.chdir(launch_context.workspace_root)
+            if launch_context.managed_worktree_id is not None:
+                assert launch_context.worktree_root is not None
+                config = load_config(
+                    project_root=launch_context.worktree_root,
+                    local_project_root=project_root,
+                    trust_store=trust_store,
+                )
+                hooks = load_project_hooks(launch_context.worktree_root)
+        except (OSError, ValueError, WorktreeError) as e:
+            if launch_context is not None:
+                _discard_failed_launch(launch_context)
+            print(f"Worktree error: {e}", file=sys.stderr)
+            sys.exit(1)
+        except (ConfigError, UntrustedProjectError) as e:
+            assert launch_context is not None
+            _discard_failed_launch(launch_context)
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        except HookConfigError as e:
+            assert launch_context is not None
+            _discard_failed_launch(launch_context)
+            print(f"Hook config error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if launch_context is None:
+        raise RuntimeError("launch context was not initialized")
+    if config is None:
+        raise RuntimeError("runtime config was not initialized")
 
     try:
         _configure_project_logging(Path.cwd())
     except OSError as e:
+        _discard_failed_launch(launch_context)
         print(f"Error: cannot safely open project log: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -123,80 +303,110 @@ def main() -> None:
         if selected is None:
             print("Internal team child error: configured provider was not found", file=sys.stderr)
             sys.exit(2)
-        selected.model = child_context["model"] or selected.model
+        selected.model = str(child_context["model"] or selected.model)
         config.providers = [selected]
 
+    sandbox_config = config.sandbox
+    if child_context is not None:
+        sandbox_config = _team_child_sandbox_config(child_context, sandbox_config)
     try:
-        hooks = load_project_hooks(project_root)
-    except HookConfigError as e:
-        print(f"Hook config error: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    inherited_backend = None
-    if child_context is not None and child_context["inherited_sandbox"]:
-        from mewcode.sandbox import InheritedSandboxBackend
-
-        inherited_backend = InheritedSandboxBackend()
-    elif child_context is not None and permission_mode is not PermissionMode.BYPASS:
-        print("Internal team child error: required inherited sandbox is missing", file=sys.stderr)
-        sys.exit(2)
-    sandbox_manager = SandboxManager(Path.cwd(), config.sandbox, backend=inherited_backend)
-    try:
-        sandbox_status = sandbox_manager.initialize()
+        sandbox_manager = SandboxManager(
+            Path.cwd(), sandbox_config
+        )
+        sandbox_status = sandbox_manager.initialize(permission_mode)
     except SandboxUnavailableError as e:
+        _discard_failed_launch(launch_context)
         print(f"Sandbox error: {e}", file=sys.stderr)
         sys.exit(1)
+    except BaseException:
+        _discard_failed_launch(launch_context)
+        raise
     if sandbox_status.warning:
         print(f"Warning: {sandbox_status.warning}", file=sys.stderr)
-
-    from mewcode.file_worker import FileWorkerClient
-    file_worker = (
-        FileWorkerClient(sandbox_manager.backend)
-        if sandbox_status.enforced
-        else None
-    )
-
-    hook_engine = (
-        HookEngine(
-            hooks,
-            process_executor=sandbox_manager.executor,
-            sandbox_policy=sandbox_manager.policy_for(permission_mode),
-            working_directory=Path.cwd(),
-            shell_dialect=config.shell_dialect,
-            authorization_required=True,
-            project_root=project_root,
-            state_store=HookStateStore(),
+    try:
+        from mewcode.file_worker import FileWorkerClient
+        file_worker = (
+            FileWorkerClient(sandbox_manager.backend)
+            if sandbox_manager.file_worker_enabled
+            else None
         )
-        if hooks
-        else None
-    )
+        hook_engine = (
+            HookEngine(
+                hooks,
+                process_executor=sandbox_manager.executor,
+                sandbox_policy=sandbox_manager.policy_for(permission_mode),
+                working_directory=Path.cwd(),
+                shell_dialect=config.shell_dialect,
+                authorization_required=True,
+                project_root=(launch_context.worktree_root or project_root),
+                state_store=HookStateStore(),
+            )
+            if hooks
+            else None
+        )
+    except BaseException:
+        _discard_failed_launch(launch_context)
+        sandbox_manager.close()
+        raise
 
-    prompt = child_context["prompt"] if child_context is not None else args.p
+    prompt = (
+        str(child_context["prompt"])
+        if child_context is not None
+        else args.p
+    )
     if prompt is not None:
         try:
-            asyncio.run(
-                _run_prompt_with_worker_cleanup(
-                    config,
-                    permission_mode,
-                    hook_engine,
-                    sandbox_manager,
-                    prompt,
-                    file_worker,
-                    child_context=child_context,
+            try:
+                asyncio.run(
+                    _run_prompt_with_worker_cleanup(
+                        config,
+                        permission_mode,
+                        hook_engine,
+                        sandbox_manager,
+                        prompt,
+                        file_worker,
+                        child_context=child_context,
+                        launch_context=launch_context,
+                    )
                 )
-            )
+            except BaseException:
+                _discard_failed_launch(launch_context)
+                raise
         finally:
             sandbox_manager.close()
         return
 
     try:
-        asyncio.run(_run_line_terminal(
-            config, permission_mode, hook_engine, sandbox_manager, file_worker
-        ))
+        try:
+            asyncio.run(_run_line_terminal(
+                config,
+                permission_mode,
+                hook_engine,
+                sandbox_manager,
+                file_worker,
+                launch_context=launch_context,
+            ))
+        except BaseException:
+            _discard_failed_launch(launch_context)
+            raise
     finally:
         if file_worker is not None:
             file_worker.terminate_nowait()
         sandbox_manager.close()
+
+
+def _discard_failed_launch(context: LaunchContext) -> None:
+    try:
+        asyncio.run(context.discard_if_unclaimed())
+    except (OSError, WorktreeError) as e:
+        print(
+            f"Warning: failed to remove incomplete worktree: {e}",
+            file=sys.stderr,
+        )
+
+
+def prepare_launch_context_sync(selected_dir: Path) -> LaunchContext:
+    return asyncio.run(prepare_launch_context(selected_dir, use_worktree=False))
 
 
 def _load_internal_team_child_context(environment) -> dict[str, str | bool]:
@@ -226,25 +436,19 @@ def _load_internal_team_child_context(environment) -> dict[str, str | bool]:
         if not Path(str(result[key])).is_absolute():
             raise ValueError(f"{key} must be an absolute path")
     PermissionMode(str(result["permission_mode"]))
-    result["inherited_sandbox"] = environment.get("MEWCODE_INHERITED_SANDBOX") == "1"
-    result["outer_sandbox_backend"] = environment.get(
-        "MEWCODE_OUTER_SANDBOX_BACKEND", ""
-    )
+    if environment.get("MEWCODE_INHERITED_SANDBOX") == "1":
+        raise ValueError("inherited controller sandbox is no longer supported")
+    network = environment.get("MEWCODE_TEAM_TOOL_NETWORK_ACCESS", "0")
+    if network not in {"0", "1"}:
+        raise ValueError("invalid team tool network policy")
+    result["tool_network_access"] = network == "1"
     return result
 
 
-def _verify_inherited_team_sandbox(context) -> None:
-    """Reject a forged inherited marker outside the current Bubblewrap boundary."""
-    if context.get("outer_sandbox_backend") != "bubblewrap" or not sys.platform.startswith("linux"):
-        raise ValueError("unsupported inherited sandbox boundary")
-    readonly_flag = getattr(os, "ST_RDONLY", 1)
-    project_flags = os.statvfs(str(context["parent_project_root"])).f_flag
-    worktree_flags = os.statvfs(str(context["worktree"])).f_flag
-    team_flags = os.statvfs(str(context["team_dir"])).f_flag
-    if not project_flags & readonly_flag:
-        raise ValueError("inherited sandbox did not make the parent project read-only")
-    if worktree_flags & readonly_flag or team_flags & readonly_flag:
-        raise ValueError("inherited sandbox did not expose required writable roots")
+def _team_child_sandbox_config(context, config: SandboxConfig) -> SandboxConfig:
+    """Prepare a required tool boundary, including a later exit from full access."""
+    return replace(config, enabled=True, required=True,
+                   network_access=bool(context.get("tool_network_access", config.network_access)))
 
 
 class _ExecutionBoundarySync:
@@ -275,7 +479,7 @@ class _ExecutionBoundarySync:
 
                 await self.file_worker.rebind(
                     ToolExecutionContext(
-                        working_directory=work_dir,
+                        working_directory=str(work_dir),
                         sandbox_policy=policy,
                     )
                 )
@@ -359,7 +563,6 @@ def _write_team_child_event(
     )
 
 
-
 async def _run_team_child_mailbox_loop(
     agent,
     conversation,
@@ -420,8 +623,27 @@ async def _run_team_child_mailbox_loop(
             )
 
 
+async def _run_line_terminal(
+    config, permission_mode, hook_engine, sandbox_manager, file_worker,
+    *, launch_context: LaunchContext | None = None,
+) -> None:
+    with ExitStack() as ownership_stack:
+        await _run_line_terminal_owned(
+            config, permission_mode, hook_engine, sandbox_manager, file_worker,
+            launch_context=launch_context, ownership_stack=ownership_stack,
+        )
 
-async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manager, file_worker) -> None:
+
+async def _run_line_terminal_owned(
+    config,
+    permission_mode,
+    hook_engine,
+    sandbox_manager,
+    file_worker,
+    *,
+    launch_context: LaunchContext | None = None,
+    ownership_stack: ExitStack,
+) -> None:
     """Build the normal Agent execution chain behind the append-only frontend."""
     from mewcode.line_terminal import LineTerminalRunner
 
@@ -435,8 +657,6 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     from mewcode.commands.handlers.skill_register import register_skill_commands
     from mewcode.commands.handlers.tasks import create_tasks_command
     from mewcode.commands.handlers.trace import create_trace_command
-    from mewcode.commands.handlers.worktree import create_worktree_command
-    from mewcode.config import WorktreeConfig
     from mewcode.file_worker.history import RemoteFileHistory
     from mewcode.filehistory import (
         FileHistory,
@@ -456,40 +676,65 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         RuleEngine,
     )
     from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
+    from mewcode.runtime.process_tasks import ProcessTaskManager
     from mewcode.skills import SkillExecutor, SkillLoader
     from mewcode.teams.manager import TeamManager
     from mewcode.tools import create_default_registry
     from mewcode.tools.agent_tool import AgentTool
-    from mewcode.tools.enter_worktree import EnterWorktreeTool
     from mewcode.tools.exit_plan_mode import ExitPlanModeTool
-    from mewcode.tools.exit_worktree import ExitWorktreeTool
     from mewcode.tools.impl.tool_search import ToolSearchTool
     from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
+    from mewcode.tools.task_stop import TaskStopTool
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
     from mewcode.worktree import WorktreeManager
 
     task_supervisor = BackgroundTaskSupervisor()
+    process_task_manager = ProcessTaskManager(sandbox_manager.executor)
     if hook_engine is not None:
         hook_engine.set_task_supervisor(task_supervisor)
 
     client = create_client(provider)
     await resolve_context_window(provider)
     work_dir = os.getcwd()
+    source_root = (
+        str(launch_context.repository_root)
+        if launch_context is not None
+        and launch_context.managed_worktree_id is not None
+        else work_dir
+    )
+    source_workspace = (
+        str(launch_context.source_cwd)
+        if launch_context is not None
+        and launch_context.managed_worktree_id is not None
+        and launch_context.source_cwd is not None
+        else source_root
+    )
+    target_control_root = (
+        str(launch_context.worktree_root)
+        if launch_context is not None and launch_context.worktree_root is not None
+        else work_dir
+    )
     checker = PermissionChecker(
         detector=DangerousCommandDetector(), sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
             project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
-            local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
+            local_rules_path=Path(source_root)
+            / ".mewcode"
+            / "permissions.local.yaml",
         ), mode=permission_mode, shell_dialect=config.shell_dialect,
         mcp_policy=MCPToolPolicy(config.mcp_policy), sandbox_manager=sandbox_manager,
+        control_roots=(source_root, target_control_root),
     )
     registry = create_default_registry(
         shell_dialect=config.shell_dialect, process_executor=sandbox_manager.executor,
+        process_task_manager=process_task_manager,
         file_worker=file_worker,
     )
     # Keep the normal tool lifecycle complete in the line frontend.
-    skill_loader = SkillLoader(work_dir)
+    skill_loader = SkillLoader(
+        work_dir, fallback_project_root=source_workspace
+    )
     skill_loader.load_all()
     load_skill = LoadSkill()
     load_skill_tools = LoadSkillTools(project_root=work_dir)
@@ -501,8 +746,19 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
     exit_plan = ExitPlanModeTool()
     registry.register(exit_plan)
     memory_manager = MemoryManager(work_dir)
-    session_manager = SessionManager(work_dir)
+    session_manager = SessionManager(
+        work_dir,
+        repository_root=(
+            launch_context.repository_root if launch_context is not None else work_dir
+        ),
+        managed_worktree_id=(
+            launch_context.managed_worktree_id
+            if launch_context is not None
+            else None
+        ),
+    )
     session = session_manager.create()
+    ownership_stack.callback(session.close)
     if file_worker is not None:
         file_history = RemoteFileHistory(
             file_worker,
@@ -529,7 +785,9 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         model=create_langchain_chat_model(provider),
         client=client, registry=registry, protocol=provider.protocol, work_dir=work_dir,
         permission_checker=checker, context_window=provider.get_context_window(),
-        instructions_content=load_instructions(work_dir), hook_engine=hook_engine,
+        instructions_content=load_instructions(
+            work_dir, fallback_root=source_workspace
+        ), hook_engine=hook_engine,
         memory_manager=memory_manager, session_id=session.session_id,
         task_supervisor=task_supervisor,
         max_iterations=config.max_iterations,
@@ -568,25 +826,26 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
             "You can use the following Skills:\n\n"
             + "\n".join(f"- {name}: {desc}" for name, desc in catalog)
         )
-    wt_cfg = config.worktree or WorktreeConfig()
-    wt_manager = WorktreeManager(repo_root=work_dir, symlink_directories=wt_cfg.symlink_directories)
-    restored = wt_manager.restore_session()
-    if restored:
-        agent.set_work_dir(restored.worktree_path)
-    registry.register(EnterWorktreeTool(worktree_manager=wt_manager, on_work_dir_changed=agent.set_work_dir))
-    registry.register(ExitWorktreeTool(worktree_manager=wt_manager, on_work_dir_changed=agent.set_work_dir))
+    wt_manager = WorktreeManager(repo_root=work_dir)
     task_manager = TaskManager(task_supervisor)
     trace_manager = TraceManager()
-    loader = AgentLoader(work_dir, enable_verification=config.enable_verification_agent)
+    loader = AgentLoader(
+        work_dir,
+        enable_verification=config.enable_verification_agent,
+        fallback_project_root=source_workspace,
+    )
     loader.load_all()
     team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
+    ownership_stack.callback(team_manager.close)
     registry.register(AgentTool(agent_loader=loader, task_manager=task_manager, trace_manager=trace_manager,
                                 parent_agent=agent, enable_fork=config.enable_fork, provider_config=provider,
+                                provider_configs=config.providers,
                                 worktree_manager=wt_manager, team_manager=team_manager))
     registry.register(TeamCreateTool(team_manager=team_manager, parent_agent=agent,
                                      teammate_mode=config.teammate_mode, is_interactive=True,
                                      enable_coordinator_mode=config.enable_coordinator_mode))
     registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
+    registry.register(TaskStopTool(team_manager))
     agent._team_manager = team_manager
     _configure_agent_notifications(
         agent,
@@ -641,57 +900,85 @@ async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manag
         )
     command_registry = CommandRegistry()
     register_all_commands(command_registry)
-    command_registry.register_sync(create_worktree_command(wt_manager))
     command_registry.register_sync(create_tasks_command(task_manager))
     command_registry.register_sync(create_trace_command(trace_manager, agent.agent_id))
     register_skill_commands(command_registry, skill_loader, skill_executor)
+    runner = LineTerminalRunner(
+        agent,
+        session=session,
+        session_manager=session_manager,
+        memory_manager=memory_manager,
+        mcp_manager=mcp_manager,
+        file_worker=file_worker,
+        hook_engine=hook_engine,
+        command_registry=command_registry,
+        config={
+            "skill_loader": skill_loader,
+            "skill_executor": skill_executor,
+            "task_supervisor": task_supervisor,
+            "process_task_manager": process_task_manager,
+        },
+        project_path=work_dir,
+        model=provider.model,
+        permission_mode=permission_mode.value,
+    )
+    if launch_context is not None:
+        launch_context.claim()
     try:
-        await LineTerminalRunner(
-            agent,
-            session=session,
-            session_manager=session_manager,
-            memory_manager=memory_manager,
-            mcp_manager=mcp_manager,
-            file_worker=file_worker,
-            hook_engine=hook_engine,
-            command_registry=command_registry,
-            config={
-                "skill_loader": skill_loader,
-                "skill_executor": skill_executor,
-                "task_supervisor": task_supervisor,
-            },
-            project_path=work_dir,
-            model=provider.model,
-            permission_mode=permission_mode.value,
-        ).run()
+        await runner.run()
     finally:
-        pending_tasks = await task_manager.shutdown()
-        pending_tasks.extend(
-            task.id for task in await task_supervisor.shutdown()
-        )
-        if pending_tasks:
-            logging.getLogger(__name__).warning(
-                "Preserving team state because %d background task(s) did not stop",
-                len(pending_tasks),
+        async def cleanup_line_runtime() -> None:
+            await process_task_manager.shutdown()
+            pending_tasks = await task_manager.shutdown()
+            pending_tasks.extend(
+                task.id for task in await task_supervisor.shutdown()
             )
-        await agent.close()
-        for team_name in list(team_manager._teams):
-            try:
-                team_manager.delete_team(team_name)
-            except Exception as e:
+            if pending_tasks:
                 logging.getLogger(__name__).warning(
-                    "Preserving team '%s' during shutdown: %s", team_name, e
+                    "Preserving team state because %d background task(s) did not stop",
+                    len(pending_tasks),
                 )
-        session.close()
-        if boundary_sync is not None:
-            await boundary_sync.close()
-        if mcp_manager is not None:
-            await mcp_manager.shutdown()
-        if file_worker is not None:
-            await file_worker.close()
+            await agent.close()
+            for team_name in list(team_manager._teams):
+                try:
+                    await team_manager.delete_team(team_name)
+                except Exception as e:
+                    logging.getLogger(__name__).warning(
+                        "Preserving team '%s' during shutdown: %s", team_name, e
+                    )
+            if boundary_sync is not None:
+                await boundary_sync.close()
+            if mcp_manager is not None:
+                await mcp_manager.shutdown()
+            if file_worker is not None:
+                await file_worker.close()
+
+        try:
+            await asyncio.wait_for(cleanup_line_runtime(), timeout=15.0)
+        except TimeoutError:
+            logging.getLogger(__name__).error(
+                "Line runtime cleanup timed out after 15 seconds"
+            )
+            if file_worker is not None:
+                file_worker.terminate_nowait()
+        finally:
+            session.close()
 
 
 async def _run_prompt(
+    config, permission_mode, hook_engine, sandbox_manager, prompt: str,
+    file_worker, task_supervisor, child_context=None,
+    launch_context: LaunchContext | None = None,
+) -> None:
+    with ExitStack() as ownership_stack:
+        await _run_prompt_owned(
+            config, permission_mode, hook_engine, sandbox_manager, prompt,
+            file_worker, task_supervisor, child_context, launch_context,
+            ownership_stack=ownership_stack,
+        )
+
+
+async def _run_prompt_owned(
     config,
     permission_mode,
     hook_engine,
@@ -700,12 +987,13 @@ async def _run_prompt(
     file_worker,
     task_supervisor,
     child_context=None,
+    launch_context: LaunchContext | None = None,
+    *, ownership_stack: ExitStack,
 ) -> None:
     from mewcode.agents.loader import AgentLoader
     from mewcode.agents.task_manager import TaskManager
     from mewcode.agents.trace import TraceManager
     from mewcode.client import create_client, resolve_context_window
-    from mewcode.config import WorktreeConfig
     from mewcode.conversation import ConversationManager
     from mewcode.file_worker.history import RemoteFileHistory
     from mewcode.filehistory import (
@@ -723,10 +1011,12 @@ async def _run_prompt(
         PermissionChecker,
         RuleEngine,
     )
+    from mewcode.runtime.process_tasks import ProcessTaskManager
     from mewcode.teams.manager import TeamManager
     from mewcode.tools import create_default_registry
     from mewcode.tools.agent_tool import AgentTool
     from mewcode.tools.impl.tool_search import ToolSearchTool
+    from mewcode.tools.task_stop import TaskStopTool
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
     from mewcode.worktree import WorktreeManager
@@ -740,6 +1030,23 @@ async def _run_prompt(
     project_root = (
         str(child_context["parent_project_root"])
         if child_context is not None
+        else (
+            str(launch_context.repository_root)
+            if launch_context is not None
+            and launch_context.managed_worktree_id is not None
+            else work_dir
+        )
+    )
+    source_workspace = (
+        str(launch_context.source_cwd)
+        if launch_context is not None
+        and launch_context.managed_worktree_id is not None
+        and launch_context.source_cwd is not None
+        else project_root
+    )
+    target_control_root = (
+        str(launch_context.worktree_root)
+        if launch_context is not None and launch_context.worktree_root is not None
         else work_dir
     )
     mcp_policy = MCPToolPolicy(config.mcp_policy)
@@ -747,24 +1054,43 @@ async def _run_prompt(
         detector=DangerousCommandDetector(),
         sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
-            project_rules_path=Path(project_root) / ".mewcode" / "permissions.yaml",
+            project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
             local_rules_path=Path(project_root) / ".mewcode" / "permissions.local.yaml",
         ),
         mode=permission_mode,
         shell_dialect=config.shell_dialect,
         mcp_policy=mcp_policy,
         sandbox_manager=sandbox_manager,
+        control_roots=(project_root, target_control_root),
     )
 
-    instructions = load_instructions(project_root)
+    project_instructions = load_instructions(
+        work_dir, fallback_root=source_workspace
+    )
+    instructions = project_instructions
+    process_task_manager = ProcessTaskManager(sandbox_manager.executor)
     registry = create_default_registry(
         shell_dialect=config.shell_dialect,
         process_executor=sandbox_manager.executor,
+        process_task_manager=process_task_manager,
         file_worker=file_worker,
     )
     registry.register(ToolSearchTool(registry, protocol=provider.protocol))
-    session_manager = SessionManager(work_dir)
+    session_manager = SessionManager(
+        work_dir,
+        repository_root=(
+            launch_context.repository_root
+            if launch_context is not None
+            else project_root
+        ),
+        managed_worktree_id=(
+            launch_context.managed_worktree_id
+            if launch_context is not None
+            else None
+        ),
+    )
     session = session_manager.create()
+    ownership_stack.callback(session.close)
     if file_worker is not None:
         file_history = RemoteFileHistory(
             file_worker,
@@ -785,25 +1111,31 @@ async def _run_prompt(
     else:
         file_history = FileHistory(work_dir, session.session_id)
 
-    wt_cfg = config.worktree or WorktreeConfig()
-    wt_manager = WorktreeManager(
-        repo_root=work_dir,
-        symlink_directories=wt_cfg.symlink_directories,
-    )
+    wt_manager = WorktreeManager(repo_root=work_dir)
     trace_manager = TraceManager()
     task_manager = TaskManager(task_supervisor)
-    agent_loader = AgentLoader(project_root, enable_verification=config.enable_verification_agent)
+    agent_loader = AgentLoader(
+        work_dir,
+        enable_verification=config.enable_verification_agent,
+        fallback_project_root=source_workspace,
+    )
     agent_loader.load_all()
     team_manager = TeamManager(worktree_manager=wt_manager, trace_manager=trace_manager)
+    ownership_stack.callback(team_manager.close)
 
     runtime_max_iterations = config.max_iterations
     if child_context is not None:
         from mewcode.agents.parser import AgentDef
         from mewcode.agents.tool_filter import build_teammate_tools
         from mewcode.teams.registry import AgentNameRegistry
-        from mewcode.tools.agent_tool import TEAMMATE_ADDENDUM
+        from mewcode.tools.agent_tool import (
+            TEAMMATE_ADDENDUM,
+            compose_child_instructions,
+        )
 
-        loaded_team = team_manager.get_team(str(child_context["team_name"]))
+        loaded_team = team_manager.get_team(
+            str(child_context["team_name"]), recover_orphans=False
+        )
         if loaded_team is None:
             raise RuntimeError("independent teammate team metadata is unavailable")
         names = AgentNameRegistry.instance()
@@ -830,7 +1162,11 @@ async def _run_prompt(
             backend_type="tmux",
             definition=definition,
         )
-        instructions = (definition.system_prompt or instructions) + TEAMMATE_ADDENDUM
+        instructions = compose_child_instructions(
+            project_instructions,
+            definition.system_prompt,
+            TEAMMATE_ADDENDUM,
+        )
         runtime_max_iterations = definition.max_turns
 
     agent = LangChainRuntimeAgent(
@@ -842,6 +1178,7 @@ async def _run_prompt(
         permission_checker=checker,
         context_window=provider.get_context_window(),
         instructions_content=instructions,
+        project_instructions_content=project_instructions,
         hook_engine=hook_engine,
         task_supervisor=task_supervisor,
         session_id=session.session_id,
@@ -880,6 +1217,7 @@ async def _run_prompt(
             parent_agent=agent,
             enable_fork=config.enable_fork,
             provider_config=provider,
+            provider_configs=config.providers,
             worktree_manager=wt_manager,
             team_manager=team_manager,
         )
@@ -892,12 +1230,11 @@ async def _run_prompt(
             enable_coordinator_mode=config.enable_coordinator_mode,
         ))
         registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
+        registry.register(TaskStopTool(team_manager))
 
     if child_context is not None:
         ready = Path(str(child_context["ready_file"]))
-        temporary = ready.with_name(f".{ready.name}.{os.getpid()}.tmp")
-        temporary.write_text("ready\n", encoding="utf-8")
-        os.replace(temporary, ready)
+        secure_atomic_write_text(ready, "ready\n", root=ready.parent)
 
     drain_notifications = _configure_agent_notifications(
         agent,
@@ -905,46 +1242,60 @@ async def _run_prompt(
         team_manager,
         consume_lead_mailbox=child_context is None,
     )
-
     conv = ConversationManager()
+    if launch_context is not None:
+        launch_context.claim()
     try:
         last_result = await agent.run_to_completion(prompt, conv)
-    except BaseException:
+    except BaseException as error:
+        if child_context is not None:
+            _write_team_child_event(
+                team_manager,
+                child_context,
+                event_type="turn_failed",
+                result=f"Error: {error}",
+            )
         session.close()
+        await process_task_manager.shutdown()
         await agent.close()
         raise
     print(last_result, flush=True)
 
     if child_context is not None:
-        from mewcode.teams.mailbox import create_message
-
-        team = team_manager.get_team(str(child_context["team_name"]))
-        mailbox = team_manager.get_mailbox(str(child_context["team_name"]))
-        if team is not None and mailbox is not None:
-            mailbox.write(
-                team.lead_agent_id,
-                create_message(
-                    from_agent=str(child_context["teammate_name"]),
-                    to_agent=team.lead_agent_id,
-                    content=last_result or "(teammate returned no output)",
-                    summary=f"{child_context['teammate_name']} completed",
-                ),
+        try:
+            await _run_team_child_mailbox_loop(
+                agent,
+                conv,
+                team_manager,
+                child_context,
+                last_result,
             )
-        session.close()
-        await agent.close()
+        finally:
+            session.close()
+            await process_task_manager.shutdown()
+            await agent.close()
         return
 
     if not team_manager._teams:
         session.close()
+        await process_task_manager.shutdown()
         await agent.close()
         return
 
     for _ in range(90):
         await asyncio.sleep(2)
-        running = {k: not t.done() for k, t in task_manager._async_tasks.items()}
+        running = {
+            task_id: not task.done()
+            for task_id, task in task_manager._async_tasks.items()
+            if not getattr(
+                getattr(task_manager.get(task_id), "agent", None),
+                "team_name",
+                "",
+            )
+        }
         notes = drain_notifications()
         if not notes:
-            has_running = any(v for v in running.values())
+            has_running = any(running.values()) or team_manager.has_running_members()
             if not has_running:
                 break
             continue
@@ -955,6 +1306,7 @@ async def _run_prompt(
         )
         print(last_result, flush=True)
     session.close()
+    await process_task_manager.shutdown()
     await agent.close()
 
 
@@ -966,6 +1318,7 @@ async def _run_prompt_with_worker_cleanup(
     prompt: str,
     file_worker,
     child_context=None,
+    launch_context: LaunchContext | None = None,
 ) -> None:
     from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
 
@@ -982,6 +1335,7 @@ async def _run_prompt_with_worker_cleanup(
             file_worker,
             task_supervisor,
             child_context=child_context,
+            launch_context=launch_context,
         )
     finally:
         await task_supervisor.shutdown(timeout=3.0)

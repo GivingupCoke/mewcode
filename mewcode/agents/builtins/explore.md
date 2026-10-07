@@ -8,7 +8,7 @@ disallowedTools:
   - NotebookEdit
   - EnterPlanMode
   - ExitPlanMode
-model: haiku
+model: inherit
 maxTurns: 30
 ---
 

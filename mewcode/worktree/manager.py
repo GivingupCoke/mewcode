@@ -7,30 +7,44 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 import subprocess
-import time
-from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from mewcode.cache import FileCache
-
-from mewcode.worktree.changes import (
-    CleanupResult,
-    Changes,
-    count_worktree_changes,
-    has_worktree_changes,
-    is_commit_ancestor,
+from mewcode.git_filters import FILTER_CONFIG_QUERY, disabled_filter_args
+from mewcode.sandbox.executor import run_process
+from mewcode.worktree.changes import Changes, CleanupResult
+from mewcode.worktree.metadata import (
+    WorktreeMetadataError,
+    read_managed_metadata,
+    validate_git_worktree_metadata,
+    write_managed_metadata,
 )
-from mewcode.worktree.models import Worktree, WorktreeSession
-from mewcode.worktree.session import load_worktree_session, save_worktree_session
-from mewcode.worktree.setup import perform_post_creation_setup
-from mewcode.worktree.slug import flatten_slug, validate_slug
+from mewcode.worktree.models import Worktree
+from mewcode.worktree.paths import managed_worktree_root
+from mewcode.worktree.slug import validate_slug
 
 log = logging.getLogger(__name__)
 
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
+GIT_SELECTOR_ENV = {
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+}
 
 
 class WorktreeError(Exception):
@@ -41,31 +55,79 @@ class WorktreeManager:
     def __init__(
         self,
         repo_root: str,
-        file_cache: FileCache | None = None,
-        symlink_directories: list[str] | None = None,
         worktree_dir: str | None = None,
     ) -> None:
         self.repo_root = repo_root
-        self.file_cache = file_cache
-        self.symlink_directories = symlink_directories or []
-        self.worktree_dir = worktree_dir or str(
-            Path(repo_root) / ".mewcode" / "worktrees"
-        )
-        self._mewcode_dir = Path(repo_root) / ".mewcode"
+        self.worktree_dir = worktree_dir or str(managed_worktree_root(repo_root))
         self._lock = asyncio.Lock()
         self.active: dict[str, Worktree] = {}
-        self.current_session: WorktreeSession | None = None
 
-    def _run_git(self, args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+    def _git_environment(self) -> dict[str, str]:
         env = {**os.environ, **GIT_ENV}
+        for name in GIT_SELECTOR_ENV:
+            env.pop(name, None)
+        env["GIT_LFS_SKIP_SMUDGE"] = "1"
+        return env
+
+    @staticmethod
+    def _git_command(args: list[str]) -> list[str]:
+        disabled_hooks = "NUL" if os.name == "nt" else "/dev/null"
+        base_args = [
+            "git",
+            "-c",
+            "safe.bareRepository=explicit",
+            "-c",
+            f"core.hooksPath={disabled_hooks}",
+            "-c",
+            "core.fsmonitor=",
+            "-c",
+            "attr.tree=",
+            "-c",
+            "core.attributesFile=",
+        ]
+        return base_args + args
+
+    def _run_git(
+        self, args: list[str], cwd: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        execution_args = args
+        if args[:1] == ["status"]:
+            filters = self._run_git(list(FILTER_CONFIG_QUERY), cwd=cwd)
+            if filters.returncode not in {0, 1}:
+                raise WorktreeError(f"cannot inspect Git status filters: {filters.stderr.strip()}")
+            execution_args = disabled_filter_args(filters.stdout) + args
         return subprocess.run(
-            ["git"] + args,
+            self._git_command(execution_args),
             cwd=cwd or self.repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8" if tuple(args) == FILTER_CONFIG_QUERY else None,
             timeout=60,
             stdin=subprocess.DEVNULL,
-            env=env,
+            env=self._git_environment(),
+            check=False,
+        )
+
+    async def _run_git_async(
+        self, args: list[str], cwd: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        execution_args = args
+        if args[:1] == ["status"]:
+            filters = await self._run_git_async(list(FILTER_CONFIG_QUERY), cwd=cwd)
+            if filters.returncode not in {0, 1}:
+                raise WorktreeError(f"cannot inspect Git status filters: {filters.stderr.strip()}")
+            execution_args = disabled_filter_args(filters.stdout) + args
+        result = await run_process(
+            self._git_command(execution_args),
+            cwd=cwd or self.repo_root,
+            env=self._git_environment(),
+            timeout=60,
+        )
+        return subprocess.CompletedProcess(
+            args=self._git_command(execution_args),
+            returncode=result.returncode,
+            stdout=result.stdout.decode(errors="strict" if tuple(args) == FILTER_CONFIG_QUERY else "replace"),
+            stderr=result.stderr.decode(errors="replace"),
         )
 
     # ------------------------------------------------------------------
@@ -122,140 +184,370 @@ class WorktreeManager:
     # 创建 worktree
     # ------------------------------------------------------------------
 
+    def _resolve_commit(self, base_ref: str) -> str:
+        result = self._run_git(
+            ["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"]
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip() or "unknown ref"
+            raise WorktreeError(
+                f"cannot resolve base ref {base_ref!r} as a commit: {detail}"
+            )
+        return result.stdout.strip()
+
+    async def _resolve_commit_async(self, base_ref: str) -> str:
+        result = await self._run_git_async(
+            ["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"]
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip() or "unknown ref"
+            raise WorktreeError(
+                f"cannot resolve base ref {base_ref!r} as a commit: {detail}"
+            )
+        return result.stdout.strip()
+
+    def _checkout_config_args(self) -> list[str]:
+        result = self._run_git(list(FILTER_CONFIG_QUERY))
+        if result.returncode not in {0, 1}:
+            raise WorktreeError(
+                f"cannot inspect Git checkout filters: {result.stderr.strip()}"
+            )
+        return disabled_filter_args(result.stdout)
+
+    async def _checkout_config_args_async(self) -> list[str]:
+        result = await self._run_git_async(list(FILTER_CONFIG_QUERY))
+        if result.returncode not in {0, 1}:
+            raise WorktreeError(
+                f"cannot inspect Git checkout filters: {result.stderr.strip()}"
+            )
+        return disabled_filter_args(result.stdout)
+
+    def _registered_worktrees(self) -> tuple[Path, ...]:
+        listed = self._run_git(["worktree", "list", "--porcelain"])
+        if listed.returncode != 0:
+            raise WorktreeError(
+                f"cannot inspect registered worktrees: {listed.stderr.strip()}"
+            )
+        return tuple(
+            Path(line.removeprefix("worktree ")).resolve()
+            for line in listed.stdout.splitlines()
+            if line.startswith("worktree ")
+        )
+
+    def _source_common_dir(self) -> Path:
+        source_common = self._run_git(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+        )
+        if source_common.returncode != 0:
+            raise WorktreeError(
+                f"cannot resolve source Git common dir: {source_common.stderr.strip()}"
+            )
+        return Path(source_common.stdout.strip()).resolve(strict=True)
+
+    async def _registered_worktrees_async(self) -> tuple[Path, ...]:
+        listed = await self._run_git_async(["worktree", "list", "--porcelain"])
+        if listed.returncode != 0:
+            raise WorktreeError(
+                f"cannot inspect registered worktrees: {listed.stderr.strip()}"
+            )
+        return tuple(
+            Path(line.removeprefix("worktree ")).resolve()
+            for line in listed.stdout.splitlines()
+            if line.startswith("worktree ")
+        )
+
+    async def _source_common_dir_async(self) -> Path:
+        source_common = await self._run_git_async(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+        )
+        if source_common.returncode != 0:
+            raise WorktreeError(
+                f"cannot resolve source Git common dir: {source_common.stderr.strip()}"
+            )
+        return Path(source_common.stdout.strip()).resolve(strict=True)
+
+    def _load_managed_worktree(self, physical_id: str) -> Worktree:
+        err = validate_slug(physical_id)
+        if err or "/" in physical_id or "\\" in physical_id:
+            raise WorktreeError(f"invalid worktree id: {physical_id}")
+        path = Path(self.worktree_dir) / physical_id
+        if not path.exists() and not path.is_symlink():
+            raise WorktreeError(f"worktree not found: {physical_id}")
+        try:
+            git_metadata = validate_git_worktree_metadata(
+                path,
+                expected_common_dir=self._source_common_dir(),
+                registered_worktrees=self._registered_worktrees(),
+            )
+            managed = read_managed_metadata(
+                git_metadata.git_dir, expected_id=physical_id
+            )
+        except WorktreeMetadataError as error:
+            raise WorktreeError(f"invalid worktree metadata: {error}") from error
+        return Worktree(
+            name=managed["logical_name"],
+            physical_id=physical_id,
+            path=str(git_metadata.worktree_root),
+            branch="",
+            based_on=managed["based_on"],
+            head_commit=managed["head_commit"],
+        )
+
+    async def _load_managed_worktree_async(self, physical_id: str) -> Worktree:
+        err = validate_slug(physical_id)
+        if err or "/" in physical_id or "\\" in physical_id:
+            raise WorktreeError(f"invalid worktree id: {physical_id}")
+        path = Path(self.worktree_dir) / physical_id
+        if not path.exists() and not path.is_symlink():
+            raise WorktreeError(f"worktree not found: {physical_id}")
+        try:
+            git_metadata = validate_git_worktree_metadata(
+                path,
+                expected_common_dir=await self._source_common_dir_async(),
+                registered_worktrees=await self._registered_worktrees_async(),
+            )
+            managed = read_managed_metadata(
+                git_metadata.git_dir, expected_id=physical_id
+            )
+        except WorktreeMetadataError as error:
+            raise WorktreeError(f"invalid worktree metadata: {error}") from error
+        return Worktree(
+            name=managed["logical_name"],
+            physical_id=physical_id,
+            path=str(git_metadata.worktree_root),
+            branch="",
+            based_on=managed["based_on"],
+            head_commit=managed["head_commit"],
+        )
+
+    async def _count_changes_async(self, wt: Worktree) -> Changes:
+        try:
+            status = await self._run_git_async(["status", "--porcelain"], cwd=wt.path)
+        except (OSError, subprocess.SubprocessError, TimeoutError, WorktreeError, UnicodeError) as error:
+            return Changes(inspection_error=f"git status failed: {error}")
+        if status.returncode != 0:
+            detail = (
+                status.stderr.strip()
+                or status.stdout.strip()
+                or f"exit code {status.returncode}"
+            )
+            return Changes(inspection_error=f"git status failed: {detail}")
+        changes = Changes(
+            uncommitted=sum(1 for line in status.stdout.splitlines() if line.strip())
+        )
+        if not wt.head_commit:
+            changes.inspection_error = (
+                "commit inspection failed: baseline commit is missing"
+            )
+            return changes
+        try:
+            ancestor = await self._run_git_async(
+                ["merge-base", "--is-ancestor", wt.head_commit, "HEAD"],
+                cwd=wt.path,
+            )
+        except (OSError, subprocess.SubprocessError, TimeoutError) as error:
+            changes.inspection_error = f"commit ancestry inspection failed: {error}"
+            return changes
+        if ancestor.returncode == 1:
+            changes.new_commits = 1
+            return changes
+        if ancestor.returncode != 0:
+            detail = (
+                ancestor.stderr.strip()
+                or ancestor.stdout.strip()
+                or f"exit code {ancestor.returncode}"
+            )
+            changes.inspection_error = f"commit ancestry inspection failed: {detail}"
+            return changes
+        try:
+            rev_list = await self._run_git_async(
+                ["rev-list", "--count", f"{wt.head_commit}..HEAD"],
+                cwd=wt.path,
+            )
+        except (OSError, subprocess.SubprocessError, TimeoutError) as error:
+            changes.inspection_error = f"commit count inspection failed: {error}"
+            return changes
+        if rev_list.returncode != 0:
+            detail = (
+                rev_list.stderr.strip()
+                or rev_list.stdout.strip()
+                or f"exit code {rev_list.returncode}"
+            )
+            changes.inspection_error = f"commit count inspection failed: {detail}"
+            return changes
+        try:
+            changes.new_commits = int(rev_list.stdout.strip())
+        except ValueError:
+            changes.inspection_error = (
+                "commit count inspection failed: Git returned a non-integer count"
+            )
+        return changes
+
+    async def inspect_changes(
+        self, physical_id: str, *, expected_path: str | Path | None = None
+    ) -> tuple[Worktree, Changes]:
+        loaded = await self._load_managed_worktree_async(physical_id)
+        wt = self.active.get(physical_id, loaded)
+        if (
+            expected_path is not None
+            and Path(wt.path).resolve() != Path(expected_path).resolve()
+        ):
+            raise WorktreeError("managed worktree path does not match")
+        self.active[physical_id] = wt
+        return wt, await self._count_changes_async(wt)
+
     async def create(self, name: str, base_branch: str = "HEAD") -> Worktree:
         async with self._lock:
             err = validate_slug(name)
             if err:
                 raise WorktreeError(err)
 
-            if name in self.active:
-                raise WorktreeError(f"worktree already exists: {name}")
+            commit_sha = await self._resolve_commit_async(base_branch)
 
-            flat_slug = flatten_slug(name)
-            wt_path = os.path.join(self.worktree_dir, flat_slug)
-            branch_name = f"worktree-{flat_slug}"
-            branch_exists = self._run_git(
-                ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"]
-            ).returncode == 0
-
-            if branch_exists:
-                self._ensure_existing_branch_compatible(branch_name, base_branch)
-
-            head_sha = self.read_worktree_head_sha(wt_path)
-            if head_sha is not None:
-                log.info("Fast recovery: reusing existing worktree at %s", wt_path)
-                wt = Worktree(
-                    name=name,
-                    path=wt_path,
-                    branch=branch_name,
-                    based_on=base_branch,
-                    head_commit="",
-                )
-                self.active[name] = wt
-                return wt
-
-            os.makedirs(self.worktree_dir, exist_ok=True)
-
-            if branch_exists:
-                git_args = ["worktree", "add", wt_path, branch_name]
-            else:
-                git_args = ["worktree", "add", "-b", branch_name, wt_path, base_branch]
-
-            result = self._run_git(git_args)
-            if result.returncode != 0:
+            worktree_dir = Path(self.worktree_dir)
+            worktree_dir.mkdir(parents=True, exist_ok=True)
+            if worktree_dir.is_symlink():
                 raise WorktreeError(
-                    f"git worktree add failed: {result.stderr.strip()}"
+                    f"refusing symlinked worktree directory: {worktree_dir}"
                 )
+            physical_id = f"wt-{secrets.token_hex(16)}"
+            wt_path_obj = worktree_dir / physical_id
+            if wt_path_obj.is_symlink():
+                raise WorktreeError(f"refusing symlinked worktree path: {wt_path_obj}")
+            wt_path = str(wt_path_obj)
+            if wt_path_obj.exists():
+                raise WorktreeError(f"worktree path already exists: {wt_path}")
 
-            perform_post_creation_setup(
-                self.repo_root,
-                wt_path,
-                symlink_directories=self.symlink_directories,
-            )
+            checkout_config = await self._checkout_config_args_async()
+            try:
+                result = await self._run_git_async(
+                    checkout_config
+                    + [
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "--no-checkout",
+                        wt_path,
+                        commit_sha,
+                    ]
+                )
+            except asyncio.CancelledError:
+                await self._rollback_cancelled_create(checkout_config, wt_path)
+                raise
+            if result.returncode != 0:
+                raise WorktreeError(f"git worktree add failed: {result.stderr.strip()}")
 
-            head_sha = self.read_worktree_head_sha(wt_path) or ""
+            try:
+                result = await self._run_git_async(
+                    checkout_config
+                    + ["reset", "--hard", "--no-recurse-submodules", commit_sha],
+                    cwd=wt_path,
+                )
+            except asyncio.CancelledError:
+                await self._rollback_cancelled_create(checkout_config, wt_path)
+                raise
+            if result.returncode != 0:
+                rollback = await self._run_git_async(
+                    checkout_config + ["worktree", "remove", "--force", wt_path]
+                )
+                detail = result.stderr.strip() or f"exit code {result.returncode}"
+                if rollback.returncode != 0:
+                    detail += f"; rollback failed: {rollback.stderr.strip()}"
+                raise WorktreeError(f"git checkout failed: {detail}")
+
+            try:
+                git_metadata = validate_git_worktree_metadata(
+                    wt_path_obj,
+                    expected_common_dir=await self._source_common_dir_async(),
+                    registered_worktrees=await self._registered_worktrees_async(),
+                )
+                write_managed_metadata(
+                    git_metadata.git_dir,
+                    physical_id=physical_id,
+                    logical_name=name,
+                    based_on=commit_sha,
+                    head_commit=commit_sha,
+                )
+            except asyncio.CancelledError:
+                await self._rollback_cancelled_create(checkout_config, wt_path)
+                raise
+            except (OSError, WorktreeMetadataError, WorktreeError) as error:
+                rollback = await self._run_git_async(
+                    checkout_config + ["worktree", "remove", "--force", wt_path]
+                )
+                detail = str(error)
+                if rollback.returncode != 0:
+                    detail += f"; rollback failed: {rollback.stderr.strip()}"
+                raise WorktreeError(
+                    f"cannot initialize worktree metadata: {detail}"
+                ) from error
+
             wt = Worktree(
                 name=name,
+                physical_id=physical_id,
                 path=wt_path,
-                branch=branch_name,
-                based_on=base_branch,
-                head_commit=head_sha,
+                branch="",
+                based_on=commit_sha,
+                head_commit=commit_sha,
             )
-            self.active[name] = wt
+            self.active[physical_id] = wt
             return wt
 
-    # ------------------------------------------------------------------
-    # 进入 worktree
-    # ------------------------------------------------------------------
-
-    async def enter(self, name: str) -> WorktreeSession:
-        wt = self.active.get(name)
-        if wt is None:
-            raise WorktreeError(f"worktree not found: {name}")
-
-        original_cwd = os.getcwd()
-        original_branch = self._get_current_branch()
-        original_head = self._get_head_commit()
-
-        session = WorktreeSession(
-            original_cwd=original_cwd,
-            worktree_path=wt.path,
-            worktree_name=name,
-            original_branch=original_branch,
-            original_head_commit=original_head,
-            worktree_head_commit=wt.head_commit,
-        )
-        self.current_session = session
-        if self.file_cache is not None:
-            self.file_cache.clear()
-        save_worktree_session(self._mewcode_dir, session)
-        return session
-
-    # ------------------------------------------------------------------
-    # 退出 worktree
-    # ------------------------------------------------------------------
-
-
-    async def exit(
-        self,
-        name: str,
-        action: str = "keep",
-        discard_changes: bool = False,
+    async def _rollback_cancelled_create(
+        self, checkout_config: list[str], wt_path: str
     ) -> None:
-        wt = self.active.get(name)
-        if wt is None:
-            raise WorktreeError(f"worktree not found: {name}")
+        rollback = asyncio.create_task(
+            self._run_git_async(
+                checkout_config + ["worktree", "remove", "--force", wt_path]
+            )
+        )
+        try:
+            result = await asyncio.shield(rollback)
+        except Exception as error:  # noqa: BLE001 - preserve original cancellation
+            log.warning("Cancelled worktree rollback failed for %s: %s", wt_path, error)
+            return
+        if result.returncode != 0:
+            log.warning(
+                "Cancelled worktree rollback failed for %s: %s",
+                wt_path,
+                result.stderr.strip() or f"exit code {result.returncode}",
+            )
 
-        if action == "remove" and not discard_changes:
-            changes = count_worktree_changes(wt.path, wt.head_commit)
-            if changes.uncommitted > 0 or changes.new_commits > 0:
+    def resume(self, physical_id: str) -> Worktree:
+        wt = self._load_managed_worktree(physical_id)
+        self.active[physical_id] = wt
+        return wt
+
+    async def remove(self, name: str, *, force: bool = False) -> None:
+        loaded = await self._load_managed_worktree_async(name)
+        wt = self.active.get(name, loaded)
+        self.active[name] = wt
+        if not force:
+            changes = await self._count_changes_async(wt)
+            if changes.status == "unknown":
+                raise WorktreeError(
+                    "worktree status is unknown; preserving it without removal: "
+                    f"{changes.inspection_error}"
+                )
+            if changes.status == "dirty":
                 raise WorktreeError(
                     f"worktree has changes ({changes.uncommitted} uncommitted, "
                     f"{changes.new_commits} new commits). "
-                    "Set discard_changes=True to force removal."
+                    "Set force=True to remove it anyway."
                 )
-
-        if action == "remove":
-            await self._remove_worktree(name, wt)
-
-        self.current_session = None
-        save_worktree_session(self._mewcode_dir, None)
+        await self._remove_worktree(name, wt)
 
     # ------------------------------------------------------------------
     # 删除 worktree（内部方法）
     # ------------------------------------------------------------------
 
     async def _remove_worktree(self, name: str, wt: Worktree) -> None:
-        result = self._run_git(["worktree", "remove", "--force", wt.path])
+        result = await self._run_git_async(["worktree", "remove", "--force", wt.path])
         if result.returncode != 0:
             detail = result.stderr.strip() or f"exit code {result.returncode}"
             raise WorktreeError(f"git worktree remove failed: {detail}")
 
         await asyncio.sleep(0.1)
-
-        flat_slug = flatten_slug(name)
-        branch_name = f"worktree-{flat_slug}"
-        self._run_git(["branch", "-D", branch_name])
 
         self.active.pop(name, None)
 
@@ -263,13 +555,28 @@ class WorktreeManager:
     # 自动清理
     # ------------------------------------------------------------------
 
-
     async def auto_cleanup(self, name: str, head_commit: str) -> CleanupResult:
-        wt = self.active.get(name)
-        if wt is None:
-            return CleanupResult(kept=False)
-
-        if has_worktree_changes(wt.path, head_commit):
+        try:
+            wt, changes = await self.inspect_changes(name)
+        except WorktreeError as error:
+            log.warning("Preserving worktree with invalid metadata: %s", error)
+            active = self.active.get(name)
+            return CleanupResult(
+                kept=True,
+                path=active.path if active is not None else "",
+                branch=active.branch if active is not None else "",
+            )
+        if head_commit != wt.head_commit:
+            changes.inspection_error = (
+                "cleanup baseline does not match managed metadata"
+            )
+        if changes.status == "unknown":
+            log.warning(
+                "Preserving worktree because its status is unknown: %s",
+                changes.inspection_error,
+            )
+            return CleanupResult(kept=True, path=wt.path, branch=wt.branch)
+        if changes.status == "dirty":
             return CleanupResult(kept=True, path=wt.path, branch=wt.branch)
 
         try:
@@ -284,85 +591,12 @@ class WorktreeManager:
     # ------------------------------------------------------------------
 
     def list_worktrees(self) -> list[Worktree]:
-        return list(self.active.values())
-
-
-    def get_current_session(self) -> WorktreeSession | None:
-        return self.current_session
-
-    # ------------------------------------------------------------------
-    # 从持久化的 session 中恢复
-    # ------------------------------------------------------------------
-
-    def restore_session(self) -> WorktreeSession | None:
-        session = load_worktree_session(self._mewcode_dir)
-        if session is None:
-            return None
-        wt_path = session.worktree_path
-        head_sha = self.read_worktree_head_sha(wt_path)
-        if head_sha is None:
-            save_worktree_session(self._mewcode_dir, None)
-            return None
-
-        baseline = session.worktree_head_commit
-        if not baseline and is_commit_ancestor(
-            wt_path,
-            session.original_head_commit,
-            head_sha,
-        ):
-            baseline = session.original_head_commit
-            session.worktree_head_commit = baseline
-            save_worktree_session(self._mewcode_dir, session)
-
-        wt = Worktree(
-            name=session.worktree_name,
-            path=wt_path,
-            branch=f"worktree-{flatten_slug(session.worktree_name)}",
-            based_on="unknown",
-            head_commit=baseline,
-        )
-        self.active[session.worktree_name] = wt
-        self.current_session = session
-        return session
-
-    # ------------------------------------------------------------------
-    # 辅助方法
-    # ------------------------------------------------------------------
-
-    def _resolve_commit(self, ref: str) -> str:
-        result = self._run_git(
-            ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]
-        )
-        if result.returncode != 0:
-            detail = result.stderr.strip() or f"exit code {result.returncode}"
-            raise WorktreeError(f"invalid git base {ref!r}: {detail}")
-        return result.stdout.strip()
-
-    def _ensure_existing_branch_compatible(
-        self, branch_name: str, base_branch: str
-    ) -> None:
-        base_commit = self._resolve_commit(base_branch)
-        branch_commit = self._resolve_commit(branch_name)
-        ancestry = self._run_git(
-            ["merge-base", "--is-ancestor", base_commit, branch_commit]
-        )
-        if ancestry.returncode != 0:
-            raise WorktreeError(
-                f"existing branch {branch_name!r} is not based on "
-                f"requested base {base_branch!r}; refusing to reset it"
-            )
-
-
-    def _get_current_branch(self) -> str:
-        try:
-            result = self._run_git(["rev-parse", "--abbrev-ref", "HEAD"])
-            return result.stdout.strip() if result.returncode == 0 else "HEAD"
-        except (subprocess.SubprocessError, OSError):
-            return "HEAD"
-
-    def _get_head_commit(self) -> str:
-        try:
-            result = self._run_git(["rev-parse", "HEAD"])
-            return result.stdout.strip() if result.returncode == 0 else ""
-        except (subprocess.SubprocessError, OSError):
-            return ""
+        root = Path(self.worktree_dir)
+        if not root.exists():
+            return []
+        worktrees: list[Worktree] = []
+        for entry in root.iterdir():
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            worktrees.append(self._load_managed_worktree(entry.name))
+        return worktrees

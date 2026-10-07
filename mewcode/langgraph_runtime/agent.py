@@ -131,6 +131,7 @@ class LangChainRuntimeAgent:
         permission_checker: PermissionChecker | None = None,
         context_window: int = 200_000,
         instructions_content: str = "",
+        project_instructions_content: str | None = None,
         memory_manager: MemoryManager | None = None,
         hook_engine: HookEngine | None = None,
         task_supervisor: BackgroundTaskSupervisor | None = None,
@@ -150,6 +151,11 @@ class LangChainRuntimeAgent:
         )
         self.context_window = context_window
         self.instructions_content = instructions_content
+        self.project_instructions_content = (
+            instructions_content
+            if project_instructions_content is None
+            else project_instructions_content
+        )
         self.memory_manager = memory_manager
         self.hook_engine = hook_engine
         self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()

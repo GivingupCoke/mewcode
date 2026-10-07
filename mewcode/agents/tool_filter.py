@@ -47,6 +47,9 @@ ASYNC_AGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({
     "WebFetch",
     "Glob",
     "Bash",
+    "ProcessList",
+    "ProcessOutput",
+    "ProcessStop",
     "EditFile",
     "WriteFile",
     "NotebookEdit",
@@ -54,8 +57,6 @@ ASYNC_AGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({
     "LoadSkill",
     "SyntheticOutput",
     "ToolSearch",
-    "EnterWorktree",
-    "ExitWorktree",
 })
 
 TEAMMATE_COORDINATION_TOOLS: frozenset[str] = frozenset({

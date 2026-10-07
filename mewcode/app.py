@@ -47,7 +47,6 @@ from mewcode.commands.completion import CompletionPopup
 from mewcode.commands.handlers import register_all_commands
 from mewcode.commands.handlers.skill_register import register_skill_commands
 from mewcode.commands.handlers.tasks import create_tasks_command
-from mewcode.commands.handlers.worktree import create_worktree_command
 from mewcode.config import MCPServerConfig, ProviderConfig
 from mewcode.conversation import ConversationManager, Message
 from mewcode.file_worker import FileWorkerClient, RemoteFileHistory
@@ -938,30 +937,8 @@ class MewCodeApp(App):
         # --- Worktree 系统初始化 ---
         from mewcode.config import WorktreeConfig
         wt_cfg = self._worktree_config or WorktreeConfig()
-        worktree_manager = WorktreeManager(
-            repo_root=work_dir,
-            file_cache=self.file_cache,
-            symlink_directories=wt_cfg.symlink_directories,
-        )
+        worktree_manager = WorktreeManager(repo_root=work_dir)
         self.worktree_manager = worktree_manager
-        restored = worktree_manager.restore_session()
-        if restored:
-            self.agent.set_work_dir(restored.worktree_path)
-
-        wt_command = create_worktree_command(worktree_manager)
-        self.command_registry.register_sync(wt_command)
-
-        from mewcode.tools.enter_worktree import EnterWorktreeTool
-        from mewcode.tools.exit_worktree import ExitWorktreeTool
-        self.registry.register(EnterWorktreeTool(
-            worktree_manager=worktree_manager,
-            on_work_dir_changed=agent.set_work_dir,
-        ))
-        self.registry.register(ExitWorktreeTool(
-            worktree_manager=worktree_manager,
-            on_work_dir_changed=agent.set_work_dir,
-        ))
-
         self._stale_cleanup_task = self._start_background_task(
             lambda: start_stale_cleanup_task(
                 worktree_manager,
@@ -980,6 +957,7 @@ class MewCodeApp(App):
 
         # --- Agent 团队系统初始化 ---
         from mewcode.teams.manager import TeamManager
+        from mewcode.tools.task_stop import TaskStopTool
         from mewcode.tools.team_create import TeamCreateTool
         from mewcode.tools.team_delete import TeamDeleteTool
 
@@ -994,6 +972,7 @@ class MewCodeApp(App):
             parent_agent=agent,
             enable_fork=self._enable_fork,
             provider_config=provider,
+            provider_configs=self.providers,
             worktree_manager=worktree_manager,
             team_manager=self.team_manager,
         )
@@ -1013,6 +992,7 @@ class MewCodeApp(App):
             parent_agent=agent,
         )
         self.registry.register(team_delete_tool)
+        self.registry.register(TaskStopTool(self.team_manager))
 
         agent_catalog = self.agent_loader.list_agents()
         if agent_catalog:
@@ -2313,7 +2293,7 @@ class MewCodeApp(App):
                         team = self.team_manager._teams[name]
                         for m in team.members:
                             team.set_member_active(m.name, False)
-                        self.team_manager.delete_team(name)
+                        await self.team_manager.delete_team(name)
                     except Exception:
                         log.exception("Failed to clean up team '%s'", name)
 
@@ -2340,6 +2320,11 @@ class MewCodeApp(App):
             log.error("Application cleanup timed out after 15 seconds")
         except Exception:
             log.exception("Application cleanup failed")
+        finally:
+            if self.session:
+                self.session.close()
+            if hasattr(self, "team_manager"):
+                self.team_manager.close()
         self.exit()
 
     def _show_error(self, text: str) -> None:

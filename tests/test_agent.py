@@ -323,14 +323,29 @@ async def test_stop_consecutive_unknown_tools():
     assert all(result.is_error for result in c["tool_result"])
 
 @pytest.mark.asyncio
-async def test_message_splicing():
+async def test_message_splicing(tmp_path):
     """assistant 消息包含 text + 多个 tool_use；对应的 tool_result 被打包在一起。"""
+    from mewcode.tools.read_file import ReadFile
+
+    (tmp_path / "first.txt").write_text("first-file", encoding="utf-8")
+    (tmp_path / "second.txt").write_text("second-file", encoding="utf-8")
+    second_finished = asyncio.Event()
+
+    class ReverseReadFile(ReadFile):
+        async def execute_authorized(self, params, context=None):
+            if params.file_path == str(tmp_path / "first.txt"):
+                await asyncio.wait_for(second_finished.wait(), timeout=5)
+            result = await super().execute_authorized(params, context)
+            if params.file_path == str(tmp_path / "second.txt"):
+                second_finished.set()
+            return result
+
     client = MockLLMClient([
         # 第 1 轮：一个响应里包含两次工具调用
         [
             TextDelta("Reading two files."),
-            ToolCallComplete("t1", "ReadFile", {"file_path": "README.md"}),
-            ToolCallComplete("t2", "ReadFile", {"file_path": "pyproject.toml"}),
+            ToolCallComplete("t1", "ReadFile", {"file_path": str(tmp_path / "first.txt")}),
+            ToolCallComplete("t2", "ReadFile", {"file_path": str(tmp_path / "second.txt")}),
             StreamEnd("end_turn", input_tokens=10, output_tokens=20),
         ],
         # 第 2 轮：最终响应
@@ -340,7 +355,8 @@ async def test_message_splicing():
         ],
     ])
     registry = create_default_registry()
-    agent = Agent(client, registry, "anthropic", work_dir=".")
+    registry.register(ReverseReadFile())
+    agent = Agent(client, registry, "anthropic", work_dir=str(tmp_path))
     conv = ConversationManager()
     conv.add_user_message("Read both files")
 
@@ -361,7 +377,13 @@ async def test_message_splicing():
         for item in message["content"]
         if item["type"] == "tool_result"
     ]
-    assert [item["tool_use_id"] for item in tool_results] == ["t1", "t2"]
+    # Parallel reads may complete in either order. Each result must remain
+    # uniquely paired with the correct invocation and its file content.
+    assert len(tool_results) == 2
+    results_by_id = {item["tool_use_id"]: item["content"] for item in tool_results}
+    assert set(results_by_id) == {"t1", "t2"}
+    assert "first-file" in results_by_id["t1"]
+    assert "second-file" in results_by_id["t2"]
 
 @pytest.mark.asyncio
 async def test_concurrent_batch_execution():

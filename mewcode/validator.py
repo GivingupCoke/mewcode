@@ -591,7 +591,6 @@ def validate_positive_int_field(value: object, field_name: str) -> int:
 def validate_worktree(raw_wt: dict | None) -> dict:
     """校验 worktree 配置段，返回清洗后的配置字典。"""
     defaults = {
-        "symlink_directories": ["node_modules", ".venv", "vendor"],
         "stale_cleanup_interval": 3600,
         "stale_cutoff_hours": 24,
     }
@@ -602,9 +601,11 @@ def validate_worktree(raw_wt: dict | None) -> dict:
     if not isinstance(raw_wt, dict):
         raise ConfigError("'worktree' must be a mapping")
 
-    sym = raw_wt.get("symlink_directories", defaults["symlink_directories"])
-    if not isinstance(sym, list) or not all(isinstance(s, str) for s in sym):
-        raise ConfigError("'worktree.symlink_directories' must be a list of strings")
+    if "symlink_directories" in raw_wt:
+        raise ConfigError(
+            "'worktree.symlink_directories' has been removed; "
+            "install dependencies independently in each worktree"
+        )
 
     interval = raw_wt.get("stale_cleanup_interval", defaults["stale_cleanup_interval"])
     if not isinstance(interval, int) or interval <= 0:
@@ -615,7 +616,6 @@ def validate_worktree(raw_wt: dict | None) -> dict:
         raise ConfigError("'worktree.stale_cutoff_hours' must be a positive integer")
 
     return {
-        "symlink_directories": sym,
         "stale_cleanup_interval": interval,
         "stale_cutoff_hours": cutoff,
     }

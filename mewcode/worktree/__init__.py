@@ -11,26 +11,29 @@ from mewcode.worktree.changes import (
     has_worktree_changes,
 )
 from mewcode.worktree.cleanup import cleanup_stale_worktrees, start_stale_cleanup_task
+from mewcode.worktree.launch import (
+    LaunchContext,
+    prepare_launch_context,
+    resume_launch_context,
+)
 from mewcode.worktree.manager import WorktreeError, WorktreeManager
-from mewcode.worktree.models import Worktree, WorktreeSession
-from mewcode.worktree.session import load_worktree_session, save_worktree_session
+from mewcode.worktree.models import Worktree
 from mewcode.worktree.slug import flatten_slug, validate_slug
 
 
 __all__ = [
     "Changes",
     "CleanupResult",
+    "LaunchContext",
     "Worktree",
     "WorktreeError",
     "WorktreeManager",
-    "WorktreeSession",
     "cleanup_stale_worktrees",
     "count_worktree_changes",
     "flatten_slug",
     "has_worktree_changes",
-    "load_worktree_session",
-    "save_worktree_session",
+    "prepare_launch_context",
+    "resume_launch_context",
     "start_stale_cleanup_task",
     "validate_slug",
 ]
-

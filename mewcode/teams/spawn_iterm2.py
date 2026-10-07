@@ -27,6 +27,7 @@ def _run_it2(*args: str) -> str:
         capture_output=True,
         text=True,
         timeout=10,
+        check=False,
     )
     if result.returncode != 0:
         raise ITermSpawnError(f"it2 {' '.join(args)} failed: {result.stderr.strip()}")
@@ -49,3 +50,9 @@ def spawn_iterm2_teammate(
 
     log.info("Spawned iTerm2 teammate %s in session %s", teammate_name, session_id)
     return ITermPaneInfo(session_id=session_id)
+
+
+def kill_session(session_id: str) -> None:
+    if not session_id or "\x00" in session_id:
+        raise ITermSpawnError("session_id must be a non-empty identifier")
+    _run_it2("session", "close", "--force", session_id)

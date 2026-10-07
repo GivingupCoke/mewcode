@@ -54,6 +54,35 @@ class StubBackend(SandboxBackend):
         return tuple(argv)
 
 
+def _init_git_repository(path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=path,
+        check=True,
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+    (path / "tracked.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=path, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "base"],
+        cwd=path,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _linked_worktree_git_paths(worktree: Path) -> tuple[Path, Path]:
+    git_file = worktree / ".git"
+    git_dir = Path(
+        git_file.read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
+    ).resolve()
+    common_dir = (
+        git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+    ).resolve()
+    return git_dir, common_dir
+
+
 def test_required_sandbox_fails_closed_when_backend_is_unavailable(
     tmp_path: Path,
 ) -> None:
@@ -213,6 +242,216 @@ def test_permission_modes_map_to_distinct_runtime_boundaries(tmp_path: Path) -> 
         assert bypass.deny_read == ()
     finally:
         manager.close()
+
+
+@pytest.mark.asyncio
+async def test_managed_worktree_policy_exposes_only_required_git_metadata(
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _init_git_repository(repository)
+    worktrees = tmp_path / "worktrees"
+    worktree_manager = WorktreeManager(str(repository), worktree_dir=str(worktrees))
+    worktree = await worktree_manager.create("sandbox-git-policy")
+    worktree_root = Path(worktree.path)
+    git_dir, common_dir = _linked_worktree_git_paths(worktree_root)
+    manager = SandboxManager(
+        worktree_root,
+        SandboxConfig(enabled=True, required=True),
+        backend=StubBackend(available=True),
+    )
+    try:
+        manager.initialize()
+        policy = manager.policy_for(PermissionMode.DEFAULT)
+    finally:
+        manager.close()
+
+    assert git_dir in policy.writable_roots
+    assert common_dir / "objects" in policy.writable_roots
+    assert worktree_root / ".git" in policy.protected_paths
+    assert git_dir / "gitdir" in policy.protected_paths
+    assert git_dir / "commondir" in policy.protected_paths
+    assert common_dir / "config" in policy.protected_paths
+    assert common_dir / "index" in policy.protected_paths
+    assert common_dir / "refs" in policy.protected_directories
+    assert policy.git_readable_paths == (common_dir,)
+    assert policy.git_maintenance_disabled is True
+
+
+def test_regular_repository_policy_does_not_open_git_metadata(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _init_git_repository(repository)
+    manager = SandboxManager(
+        repository,
+        SandboxConfig(enabled=True, required=True),
+        backend=StubBackend(available=True),
+    )
+    try:
+        manager.initialize()
+        policy = manager.policy_for(PermissionMode.DEFAULT)
+    finally:
+        manager.close()
+
+    assert policy.git_writable_paths == ()
+    assert policy.git_maintenance_disabled is False
+    assert repository / ".git" not in policy.writable_roots
+
+
+def test_unmanaged_linked_worktree_policy_does_not_open_git_metadata(
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _init_git_repository(repository)
+    worktree = tmp_path / "ordinary-worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(worktree)],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+    )
+    manager = SandboxManager(
+        worktree,
+        SandboxConfig(enabled=True, required=True),
+        backend=StubBackend(available=True),
+    )
+    try:
+        manager.initialize()
+        policy = manager.policy_for(PermissionMode.DEFAULT)
+    finally:
+        manager.close()
+
+    assert policy.git_writable_paths == ()
+    assert policy.git_maintenance_disabled is False
+
+
+@pytest.mark.asyncio
+async def test_invalid_worktree_backlink_does_not_open_git_metadata(
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _init_git_repository(repository)
+    worktree_manager = WorktreeManager(
+        str(repository), worktree_dir=str(tmp_path / "worktrees")
+    )
+    worktree = await worktree_manager.create("invalid-backlink")
+    worktree_root = Path(worktree.path)
+    git_dir, _common_dir = _linked_worktree_git_paths(worktree_root)
+    (git_dir / "gitdir").write_text(str(repository / ".git") + "\n", encoding="utf-8")
+    manager = SandboxManager(
+        worktree_root,
+        SandboxConfig(enabled=True, required=True),
+        backend=StubBackend(available=True),
+    )
+    try:
+        manager.initialize()
+        policy = manager.policy_for(PermissionMode.DEFAULT)
+    finally:
+        manager.close()
+
+    assert policy.git_writable_paths == ()
+    assert policy.git_maintenance_disabled is False
+
+
+@pytest.mark.asyncio
+async def test_live_bubblewrap_managed_worktree_can_commit_without_opening_git_controls(
+    tmp_path: Path,
+) -> None:
+    if platform.system() != "Linux" or shutil.which("bwrap") is None:
+        pytest.skip("live bubblewrap integration requires Linux/WSL2 and bwrap")
+    backend = BubblewrapBackend()
+    availability = backend.probe()
+    if not availability.available:
+        pytest.skip(availability.reason)
+
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _init_git_repository(repository)
+    worktrees = tmp_path / "worktrees"
+    worktree_manager = WorktreeManager(str(repository), worktree_dir=str(worktrees))
+    worktree = await worktree_manager.create("sandbox-git-live")
+    worktree_root = Path(worktree.path)
+    git_dir, common_dir = _linked_worktree_git_paths(worktree_root)
+    protected_paths = (
+        worktree_root / ".git",
+        git_dir / "gitdir",
+        git_dir / "commondir",
+        common_dir / "config",
+        common_dir / "index",
+    )
+    before = {path: path.read_bytes() for path in protected_paths if path.exists()}
+    before_refs = sorted(
+        (path.relative_to(common_dir / "refs"), path.read_bytes())
+        for path in (common_dir / "refs").rglob("*")
+        if path.is_file()
+    )
+    manager = SandboxManager(
+        worktree_root,
+        SandboxConfig(enabled=True, required=True),
+        backend=backend,
+    )
+    try:
+        manager.initialize()
+        policy = manager.policy_for(PermissionMode.DEFAULT)
+        environment = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path / "sandbox-home"),
+        }
+        script = (
+            "set -eu\n"
+            "printf 'change\\n' > tracked.txt\n"
+            "git add tracked.txt\n"
+            "git -c user.name=Test -c user.email=test@example.com "
+            "commit -m sandbox-commit\n"
+            'test "$(git rev-parse HEAD)" != "$(git rev-parse HEAD^)"\n'
+            'test "$(git config --get gc.auto)" = 0\n'
+            'test "$(git config --get maintenance.auto)" = false\n'
+            f"! printf tampered > {str(worktree_root / '.git')!r}\n"
+            f"! printf tampered > {str(git_dir / 'gitdir')!r}\n"
+            f"! printf tampered > {str(git_dir / 'commondir')!r}\n"
+            f"! printf tampered > {str(common_dir / 'config')!r}\n"
+            f"! printf tampered > {str(common_dir / 'index')!r}\n"
+            f"! touch {str(common_dir / 'refs' / 'heads' / 'tampered')!r}\n"
+        )
+        result = await manager.executor.run(
+            ("/bin/sh", "-c", script),
+            policy=policy,
+            cwd=worktree_root,
+            env=environment,
+            timeout=30,
+        )
+    finally:
+        manager.close()
+
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    status = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "status", "--porcelain"],
+        cwd=worktree_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    symbolic_ref = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "symbolic-ref", "-q", "HEAD"],
+        cwd=worktree_root,
+        check=False,
+        capture_output=True,
+    )
+    assert status.stdout == ""
+    assert symbolic_ref.returncode != 0
+    assert before == {
+        path: path.read_bytes() for path in protected_paths if path.exists()
+    }
+    assert before_refs == sorted(
+        (path.relative_to(common_dir / "refs"), path.read_bytes())
+        for path in (common_dir / "refs").rglob("*")
+        if path.is_file()
+    )
 
 
 def test_agent_boundary_changes_notify_long_lived_processes(tmp_path: Path) -> None:

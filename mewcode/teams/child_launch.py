@@ -8,13 +8,12 @@ import shlex
 import sys
 import time
 import uuid
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
 
 from mewcode.permissions import PermissionMode
 from mewcode.permissions.child_policy import derive_child_permission_settings
-
 
 SPEC_VERSION = 1
 SPEC_TTL_SECONDS = 60.0
@@ -68,7 +67,8 @@ def _absolute_python() -> str:
     executable = Path(sys.executable)
     if not executable.is_absolute():
         executable = Path.cwd() / executable
-    return str(executable.resolve(strict=False))
+    # Preserve the venv entrypoint: resolving its symlink selects system Python.
+    return str(executable.absolute())
 
 
 def _child_environment(
@@ -177,7 +177,7 @@ def prepare_team_child_launch(
         permission_mode=permission_mode,
     )
     child_environment["TMPDIR"] = str(Path(sandbox_manager.session_tmp).resolve())
-    ready_path = Path(sandbox_manager.session_tmp).resolve() / f"team-ready-{uuid.uuid4().hex}"
+    ready_path = Path(sandbox_manager.control_tmp).resolve() / f"team-ready-{uuid.uuid4().hex}"
     child_environment.update(
         {
             "MEWCODE_INTERNAL_TEAM_CHILD": "1",
@@ -196,44 +196,32 @@ def prepare_team_child_launch(
     )
 
     sandboxed = permission_mode is not PermissionMode.BYPASS
-    final_argv = child_argv
     if sandboxed:
-        backend = getattr(sandbox_manager, "backend", None)
-        if backend is None or not bool(getattr(backend, "enforced", False)):
-            raise TeamChildLaunchError(
-                "cannot launch a non-bypass pane teammate without an enforced sandbox"
-            )
         try:
             policy = sandbox_manager.policy_for(
                 permission_mode,
                 workspace_root=worktree,
             )
-            policy = replace(
-                policy,
-                workspace_roots=(worktree,),
-                additional_writable_paths=(writable_team_dir,),
-            )
-            final_argv = tuple(
-                str(part)
-                for part in backend.build_command(
-                    child_argv,
-                    policy=policy,
-                    cwd=worktree,
+            backend = getattr(sandbox_manager, "backend", None)
+            if backend is None or not bool(getattr(backend, "enforced", False)):
+                raise TeamChildLaunchError(
+                    "cannot launch a non-bypass pane teammate without an enforced sandbox"
                 )
+            # The credential-bearing controller stays outside tool namespaces.
+            # The child CLI creates a real, required backend for every tool.
+            child_environment["MEWCODE_TEAM_TOOL_NETWORK_ACCESS"] = (
+                "1" if policy.network_access else "0"
             )
         except TeamChildLaunchError:
             raise
         except Exception as exc:
             raise TeamChildLaunchError("failed to build the child sandbox command") from exc
 
-        child_environment["MEWCODE_INHERITED_SANDBOX"] = "1"
-        child_environment["MEWCODE_OUTER_SANDBOX_BACKEND"] = str(backend.name)
-
-    spec_path = Path(sandbox_manager.session_tmp).resolve() / f"pane-launch-{uuid.uuid4().hex}.json"
+    spec_path = Path(sandbox_manager.control_tmp).resolve() / f"pane-launch-{uuid.uuid4().hex}.json"
     payload: dict[str, object] = {
         "version": SPEC_VERSION,
         "expires_at": time.time() + SPEC_TTL_SECONDS,
-        "argv": list(final_argv),
+        "argv": list(child_argv),
         "env": child_environment,
         "cwd": str(worktree),
         "parent_project_root": str(parent_root),

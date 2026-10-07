@@ -16,16 +16,13 @@ class Worktree:
     branch: str
     based_on: str
     head_commit: str
+    physical_id: str = ""
     created: datetime = field(default_factory=datetime.now)
 
+    @property
+    def id(self) -> str:
+        return self.physical_id or self.name
 
-@dataclass
-class WorktreeSession:
-    original_cwd: str
-    worktree_path: str
-    worktree_name: str
-    original_branch: str
-    original_head_commit: str
-    worktree_head_commit: str = ""
-    session_id: str = ""
-    hook_based: bool = False
+    @property
+    def logical_name(self) -> str:
+        return self.name

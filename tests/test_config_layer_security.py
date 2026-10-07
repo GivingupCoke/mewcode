@@ -178,6 +178,42 @@ def test_project_can_lower_user_max_iterations_and_override_worktree_fields(
     assert config.worktree.stale_cleanup_interval == 3600
 
 
+def test_worktree_config_uses_destination_shared_and_source_local_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    source = tmp_path / "source"
+    workspace = tmp_path / "worktree"
+    source.mkdir()
+    workspace.mkdir()
+    _provider_config(home)
+    _write_project_config(
+        source,
+        {"worktree": {"stale_cleanup_interval": 222}},
+    )
+    _write_project_config(
+        source,
+        {"worktree": {"stale_cutoff_hours": 5}},
+        local=True,
+    )
+    _write_project_config(
+        workspace,
+        {"worktree": {"stale_cleanup_interval": 111}},
+    )
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+    store = ProjectTrustStore(tmp_path / "trusted.json")
+    store.trust(source)
+
+    config = load_config(
+        project_root=workspace,
+        local_project_root=source,
+        trust_store=store,
+    )
+
+    assert config.worktree.stale_cleanup_interval == 111
+    assert config.worktree.stale_cutoff_hours == 5
+
+
 def test_project_cannot_raise_user_max_iterations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

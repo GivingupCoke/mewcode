@@ -54,6 +54,37 @@ from mewcode.tools.base import Tool, ToolResult
 # =====================================================================
 
 
+@pytest.mark.asyncio
+async def test_cancelled_worktree_records_preserved_location_for_user() -> None:
+    from mewcode.runtime.cancellation import CancellationStatus
+    from mewcode.tools.agent_tool import AgentTool
+
+    tool = object.__new__(AgentTool)
+    tool._worktree_manager = MagicMock()
+    tool._worktree_manager.auto_cleanup = AsyncMock(
+        return_value=MagicMock(
+            kept=True,
+            path="/tmp/mewcode-worktree",
+            branch="agent-change",
+        )
+    )
+    worktree = MagicMock(
+        id="wt-cancelled",
+        head_commit="base-head",
+        path="/tmp/mewcode-worktree",
+        branch="agent-change",
+    )
+
+    await tool._record_cancelled_worktree(worktree)
+
+    assert tool.last_cancellation.status is CancellationStatus.CONFIRMED
+    assert "Worktree preserved at /tmp/mewcode-worktree" in (
+        tool.last_cancellation.message
+    )
+    assert "branch agent-change" in tool.last_cancellation.message
+    assert "/tmp/mewcode-worktree" in tool.last_cancellation.user_text("Agent")
+
+
 class DummyTool(Tool):
     params_model = MagicMock
 
@@ -219,7 +250,7 @@ class TestAgentLoader:
         assert "Explore" in agents
         assert "Plan" in agents
         assert "general-purpose" in agents
-        assert agents["Explore"].model == "haiku"
+        assert agents["Explore"].model == "inherit"
         assert agents["Explore"].max_turns == 30
 
     def test_verification_disabled_by_default(self, tmp_path: Path):
@@ -246,6 +277,22 @@ class TestAgentLoader:
         agents = loader.load_all()
         assert agents["Explore"].when_to_use == "Custom Explore"
         assert agents["Explore"].source == "project"
+
+    def test_worktree_agents_fall_back_to_source_project(self, tmp_path: Path):
+        workspace = tmp_path / "worktree"
+        source = tmp_path / "source"
+        workspace.mkdir()
+        agents_dir = source / ".mewcode" / "agents"
+        agents_dir.mkdir(parents=True)
+        (agents_dir / "local.md").write_text(
+            make_agent_md(name="local", description="Source local")
+        )
+
+        agents = AgentLoader(
+            str(workspace), fallback_project_root=str(source)
+        ).load_all()
+
+        assert agents["local"].when_to_use == "Source local"
 
     def test_get_returns_agent(self, tmp_path: Path):
         loader = AgentLoader(str(tmp_path))
@@ -900,6 +947,7 @@ class TestAgentToolParams:
             "description",
             "subagent_type",
             "context_mode",
+            "provider",
             "model",
             "run_in_background",
             "name",
@@ -943,16 +991,213 @@ class TestAgentToolParams:
             prompt="do",
             description="test",
             subagent_type="Explore",
+            provider="anthropic-main",
             model="haiku",
             run_in_background=True,
             name="my-agent",
             isolation="worktree",
         )
         assert params.subagent_type == "Explore"
+        assert params.provider == "anthropic-main"
         assert params.model == "haiku"
         assert params.run_in_background is True
         assert params.name == "my-agent"
         assert params.isolation == "worktree"
+
+    @pytest.mark.parametrize("model_alias", ["haiku", "sonnet", "opus"])
+    def test_provider_agnostic_model_aliases_inherit_current_model(
+        self, model_alias: str
+    ):
+        from mewcode.config import ProviderConfig
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        parent = MagicMock()
+        parent.client = object()
+        parent.model = object()
+        provider = ProviderConfig(
+            name="openai-primary",
+            protocol="openai",
+            base_url="https://api.openai.com/v1",
+            model="gpt-5",
+            api_key="test-key",
+        )
+        tool = AgentTool(
+            agent_loader=MagicMock(),
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=parent,
+            provider_config=provider,
+        )
+        params = AgentToolParams(
+            prompt="inspect",
+            description="inspect",
+            model=model_alias,
+        )
+        definition = AgentDef(
+            agent_type="Explore",
+            when_to_use="explore",
+            model=model_alias,
+        )
+
+        assert tool._select_llm(params, definition) is parent.client
+        assert tool._select_langchain_model(params, definition) is parent.model
+
+    def test_child_can_select_a_different_configured_provider(self):
+        from mewcode.config import ProviderConfig
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        parent = MagicMock()
+        parent.client = MagicMock()
+        parent.model = MagicMock()
+        openai = ProviderConfig(
+            name="openai-main",
+            protocol="openai",
+            base_url="https://api.openai.com/v1",
+            model="gpt-5",
+            api_key="openai-key",
+        )
+        anthropic = ProviderConfig(
+            name="anthropic-main",
+            protocol="anthropic",
+            base_url="https://api.anthropic.com",
+            model="claude-sonnet-4-6",
+            api_key="anthropic-key",
+        )
+        tool = AgentTool(
+            agent_loader=MagicMock(),
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=parent,
+            provider_config=openai,
+            provider_configs=[openai, anthropic],
+        )
+        params = AgentToolParams(
+            prompt="inspect",
+            description="inspect",
+            provider="anthropic-main",
+        )
+        definition = AgentDef(agent_type="Explore", when_to_use="explore")
+
+        selected = tool._resolve_provider(params, definition)
+
+        assert selected is anthropic
+        assert tool._effective_model(params, definition, selected) == "claude-sonnet-4-6"
+
+    def test_unknown_child_provider_is_rejected(self):
+        from mewcode.config import ProviderConfig
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        provider = ProviderConfig(
+            name="openai-main",
+            protocol="openai",
+            base_url="https://api.openai.com/v1",
+            model="gpt-5",
+            api_key="test-key",
+        )
+        tool = AgentTool(
+            agent_loader=MagicMock(),
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=MagicMock(),
+            provider_config=provider,
+            provider_configs=[provider],
+        )
+        params = AgentToolParams(
+            prompt="inspect",
+            description="inspect",
+            provider="missing-provider",
+        )
+        definition = AgentDef(agent_type="Explore", when_to_use="explore")
+
+        with pytest.raises(ValueError, match="Unknown provider"):
+            tool._resolve_provider(params, definition)
+
+    def test_child_client_uses_selected_provider_protocol_and_model(self):
+        from mewcode.config import ProviderConfig
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        openai = ProviderConfig(
+            name="openai-main",
+            protocol="openai",
+            base_url="https://api.openai.com/v1",
+            model="gpt-5",
+            api_key="openai-key",
+        )
+        anthropic = ProviderConfig(
+            name="anthropic-main",
+            protocol="anthropic",
+            base_url="https://api.anthropic.com",
+            model="claude-sonnet-4-6",
+            api_key="anthropic-key",
+        )
+        parent = MagicMock(client=MagicMock(), model=MagicMock())
+        tool = AgentTool(
+            agent_loader=MagicMock(),
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=parent,
+            provider_config=openai,
+            provider_configs=[openai, anthropic],
+        )
+        params = AgentToolParams(
+            prompt="inspect",
+            description="inspect",
+            provider="anthropic-main",
+            model="claude-opus-4-6",
+        )
+        definition = AgentDef(agent_type="Explore", when_to_use="explore")
+
+        with patch("mewcode.client.create_client", return_value="anthropic-client") as create:
+            assert tool._select_llm(params, definition) == "anthropic-client"
+
+        selected = create.call_args.args[0]
+        assert selected.protocol == "anthropic"
+        assert selected.model == "claude-opus-4-6"
+        assert selected.api_key == "anthropic-key"
+
+    def test_child_langchain_model_uses_selected_provider(self):
+        from mewcode.config import ProviderConfig
+        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+        openai = ProviderConfig(
+            name="openai-main",
+            protocol="openai",
+            base_url="https://api.openai.com/v1",
+            model="gpt-5",
+            api_key="openai-key",
+        )
+        anthropic = ProviderConfig(
+            name="anthropic-main",
+            protocol="anthropic",
+            base_url="https://api.anthropic.com",
+            model="claude-sonnet-4-6",
+            api_key="anthropic-key",
+        )
+        parent = MagicMock(model=MagicMock())
+        tool = AgentTool(
+            agent_loader=MagicMock(),
+            task_manager=MagicMock(),
+            trace_manager=MagicMock(),
+            parent_agent=parent,
+            provider_config=openai,
+            provider_configs=[openai, anthropic],
+        )
+        params = AgentToolParams(
+            prompt="inspect",
+            description="inspect",
+            provider="anthropic-main",
+        )
+        definition = AgentDef(agent_type="Explore", when_to_use="explore")
+
+        with patch(
+            "mewcode.langgraph_runtime.models.create_langchain_chat_model",
+            return_value="anthropic-chat-model",
+        ) as create:
+            assert tool._select_langchain_model(params, definition) == "anthropic-chat-model"
+
+        selected = create.call_args.args[0]
+        assert selected.protocol == "anthropic"
+        assert selected.model == "claude-sonnet-4-6"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("context_mode", ["fresh", "fork"])
@@ -974,7 +1219,7 @@ class TestAgentToolParams:
         role_background: bool,
         run_in_background: bool | None,
     ):
-        from mewcode.permissions import PermissionMode
+        from mewcode.permissions import PermissionMode, RuleEngine
         from mewcode.shell_analysis import ShellDialect
         from mewcode.tools.agent_tool import AgentTool, AgentToolParams
 
@@ -994,6 +1239,16 @@ class TestAgentToolParams:
         parent.permission_checker.shell_dialect = ShellDialect.BASH
         parent.permission_checker.mcp_policy = None
         parent.permission_checker.sandbox_manager = None
+        rules_path = tmp_path / ".mewcode" / "permissions.yaml"
+        rules_path.parent.mkdir(parents=True)
+        rules_path.write_text(
+            "- rule: ReadFile(*)\n  effect: deny\n",
+            encoding="utf-8",
+        )
+        parent.permission_checker.rule_engine = RuleEngine(
+            project_rules_path=rules_path
+        )
+        parent.permission_checker.control_roots = (tmp_path,)
         parent.registry = make_registry("ReadFile", "Bash")
         parent._full_registry = None
         parent.protocol = "anthropic"
@@ -1005,6 +1260,7 @@ class TestAgentToolParams:
         parent.agent_id = "parent"
         parent.trace_id = "trace"
         parent.client = MagicMock()
+        parent.instructions_content = "PROJECT_INSTRUCTIONS_UNIQUE"
         parent._current_conversation = ConversationManager()
         parent._current_conversation.add_user_message("earlier context")
 
@@ -1019,6 +1275,7 @@ class TestAgentToolParams:
                 captured["agent"] = self
                 captured["registry"] = kwargs["registry"]
                 captured["instructions_content"] = kwargs["instructions_content"]
+                captured["permission_checker"] = kwargs["permission_checker"]
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
@@ -1072,7 +1329,12 @@ class TestAgentToolParams:
             fork_conversation = (
                 captured["conversation"] if context_mode == "fork" else None
             )
-        assert captured["instructions_content"] == "ROLE_INSTRUCTIONS_UNIQUE"
+        assert captured["instructions_content"] == (
+            "PROJECT_INSTRUCTIONS_UNIQUE\n\nROLE_INSTRUCTIONS_UNIQUE"
+        )
+        child_checker = captured["permission_checker"]
+        assert child_checker.rule_engine is parent.permission_checker.rule_engine
+        assert child_checker.rule_engine.evaluate("ReadFile", "README.md") == "deny"
         if context_mode == "fork":
             assert fork_conversation is not None
             assert "earlier context" in fork_conversation.history[0].content
@@ -1219,9 +1481,15 @@ class TestAgentToolParams:
         team_manager = MagicMock()
         team_manager.get_team.return_value = team
         team_manager.detect_backend.return_value = BackendType.IN_PROCESS
+        worktree_root = tmp_path / "worktree"
+        worktree_root.mkdir()
+        (worktree_root / "MEWCODE.md").write_text(
+            "TEAM_PROJECT_INSTRUCTIONS_UNIQUE",
+            encoding="utf-8",
+        )
         worktree_manager = MagicMock()
         worktree_manager.create = AsyncMock(
-            return_value=MagicMock(path=str(tmp_path / "worktree"))
+            return_value=MagicMock(path=str(worktree_root))
         )
 
         parent = MagicMock()
@@ -1240,6 +1508,7 @@ class TestAgentToolParams:
         parent.agent_id = "parent"
         parent.trace_id = "trace"
         parent.client = MagicMock()
+        parent.instructions_content = "PARENT_PROJECT_INSTRUCTIONS_UNIQUE"
         parent._current_conversation = ConversationManager()
         parent._current_conversation.add_user_message("team context")
 
@@ -1252,6 +1521,7 @@ class TestAgentToolParams:
         class FakeAgent:
             def __init__(self, **kwargs):
                 captured["agent"] = self
+                captured["instructions_content"] = kwargs["instructions_content"]
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
@@ -1294,6 +1564,13 @@ class TestAgentToolParams:
         )
         assert "TEAM_ROLE_INSTRUCTIONS_UNIQUE" in fork_text
         assert "You are running as an agent in a team" in fork_text
+        child_instructions = captured["instructions_content"]
+        assert child_instructions.index("TEAM_PROJECT_INSTRUCTIONS_UNIQUE") < (
+            child_instructions.index("TEAM_ROLE_INSTRUCTIONS_UNIQUE")
+        )
+        assert child_instructions.index("TEAM_ROLE_INSTRUCTIONS_UNIQUE") < (
+            child_instructions.index("You are running as an agent in a team")
+        )
         assert team_manager.register_member.call_args.args[1].agent_type == "Explore"
 
     @pytest.mark.asyncio
@@ -1499,6 +1776,7 @@ async def test_agent_tool_runtime_isolation_fresh_file_tools(tmp_path: Path):
     parent.permission_checker.shell_dialect = ShellDialect.BASH
     parent.permission_checker.mcp_policy = None
     parent.permission_checker.sandbox_manager = None
+    parent.permission_checker.rule_engine = MagicMock()
     parent.registry = parent_registry
     parent._full_registry = None
     parent.protocol = "anthropic"
@@ -2516,6 +2794,10 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
     worktree_root = tmp_path / "worktree"
     parent_root.mkdir()
     worktree_root.mkdir()
+    (worktree_root / "MEWCODE.md").write_text(
+        "WORKTREE_PROJECT_INSTRUCTIONS_UNIQUE",
+        encoding="utf-8",
+    )
     parent_state = FileStateCache()
     parent_file = parent_root / "parent.txt"
     parent_file.write_text("parent", encoding="utf-8")
@@ -2537,6 +2819,7 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
         registry=parent_registry,
         protocol="anthropic",
         work_dir=str(parent_root),
+        instructions_content="PARENT_PROJECT_INSTRUCTIONS_UNIQUE",
     )
     parent.file_history = parent_history
     parent.permission_mode = PermissionMode.DEFAULT
@@ -2557,6 +2840,7 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
         agent_type="Explore",
         when_to_use="explore",
         permission_mode="default",
+        system_prompt="WORKTREE_ROLE_INSTRUCTIONS_UNIQUE",
         tools=["ReadFile", "WriteFile", "EditFile"],
     )
     loader = MagicMock()
@@ -2641,6 +2925,162 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
     assert child.file_history._coordinator.workspace_root == worktree_root.resolve()
     assert [s.message_index for s in parent.file_history.get_snapshots()] == []
     assert [s.message_index for s in child.file_history.get_snapshots()] == [1]
+    parent.permission_checker.rule_engine.derive_for_worktree.assert_called_once_with(
+        worktree_root
+    )
+    assert (
+        child.permission_checker.rule_engine
+        is parent.permission_checker.rule_engine.derive_for_worktree.return_value
+    )
+    assert child.instructions_content.index(
+        "WORKTREE_PROJECT_INSTRUCTIONS_UNIQUE"
+    ) < child.instructions_content.index("WORKTREE_ROLE_INSTRUCTIONS_UNIQUE")
+
+
+@pytest.mark.asyncio
+async def test_worktree_child_hook_load_failure_removes_unclaimed_worktree(
+    tmp_path: Path,
+):
+    from mewcode.hooks import HookConfigError
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+    worktree_root = tmp_path / "worktree"
+    worktree_root.mkdir()
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+        isolation="worktree",
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+    parent = MagicMock()
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent.registry = make_registry("ReadFile")
+    parent._full_registry = None
+    parent.protocol = "anthropic"
+    parent.work_dir = str(tmp_path)
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = MagicMock()
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+    parent.client = MagicMock()
+    worktree = MagicMock(
+        id="wt-test",
+        path=str(worktree_root),
+        head_commit="head",
+    )
+    worktree_manager = MagicMock()
+    worktree_manager.repo_root = str(tmp_path)
+    worktree_manager.create = AsyncMock(return_value=worktree)
+    worktree_manager.remove = AsyncMock()
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=MagicMock(),
+        trace_manager=MagicMock(),
+        parent_agent=parent,
+        worktree_manager=worktree_manager,
+    )
+
+    with patch(
+        "mewcode.tools.agent_tool.load_project_hooks",
+        side_effect=HookConfigError("invalid target hook"),
+    ):
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="inspect",
+                description="inspect",
+                subagent_type="Explore",
+                isolation="worktree",
+            )
+        )
+
+    assert result.is_error is True
+    assert "invalid target hook" in result.output
+    worktree_manager.remove.assert_awaited_once_with("wt-test", force=True)
+
+
+@pytest.mark.asyncio
+async def test_teammate_hook_load_failure_removes_unclaimed_worktree(
+    tmp_path: Path,
+):
+    from mewcode.hooks import HookConfigError
+    from mewcode.permissions import PermissionMode
+    from mewcode.shell_analysis import ShellDialect
+    from mewcode.teams.models import AgentTeam, BackendType
+    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
+
+    worktree_root = tmp_path / "worktree"
+    worktree_root.mkdir()
+    definition = AgentDef(
+        agent_type="Explore",
+        when_to_use="explore",
+        permission_mode="default",
+    )
+    loader = MagicMock()
+    loader.get.return_value = definition
+    parent = MagicMock()
+    parent.permission_mode = PermissionMode.DEFAULT
+    parent.permission_checker.shell_dialect = ShellDialect.BASH
+    parent.permission_checker.mcp_policy = None
+    parent.permission_checker.sandbox_manager = None
+    parent.permission_checker.control_roots = (tmp_path,)
+    parent.registry = make_registry("ReadFile")
+    parent._full_registry = None
+    parent.protocol = "anthropic"
+    parent.work_dir = str(tmp_path)
+    parent.max_iterations = 10
+    parent.context_window = 1000
+    parent.hook_engine = MagicMock()
+    parent.task_supervisor = None
+    parent.agent_id = "parent"
+    parent.trace_id = "trace"
+    parent.client = MagicMock()
+    team = AgentTeam(name="team", lead_agent_id="parent")
+    team_manager = MagicMock()
+    team_manager.get_team.return_value = team
+    team_manager.detect_backend.return_value = BackendType.IN_PROCESS
+    worktree = MagicMock(
+        id="wt-team",
+        path=str(worktree_root),
+        head_commit="head",
+    )
+    worktree_manager = MagicMock()
+    worktree_manager.repo_root = str(tmp_path)
+    worktree_manager.create = AsyncMock(return_value=worktree)
+    worktree_manager.remove = AsyncMock()
+    tool = AgentTool(
+        agent_loader=loader,
+        task_manager=MagicMock(),
+        trace_manager=MagicMock(),
+        parent_agent=parent,
+        worktree_manager=worktree_manager,
+        team_manager=team_manager,
+    )
+
+    with patch(
+        "mewcode.tools.agent_tool.load_project_hooks",
+        side_effect=HookConfigError("invalid teammate hook"),
+    ):
+        result = await tool.execute(
+            AgentToolParams(
+                prompt="inspect",
+                description="inspect",
+                subagent_type="Explore",
+                team_name="team",
+            )
+        )
+
+    assert result.is_error is True
+    assert "invalid teammate hook" in result.output
+    worktree_manager.remove.assert_awaited_once_with("wt-team", force=True)
 
 
 @pytest.mark.asyncio
