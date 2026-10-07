@@ -50,7 +50,7 @@ class SendMessageParams(BaseModel):
 VALID_MESSAGE_TYPES = {"text", "shutdown_request", "shutdown_response"}
 
 
-class SendMessageTool(Tool):
+class SendMessageTool(Tool[SendMessageParams]):
     name = "SendMessage"
     description = (
         "Send a message to a teammate by name or agent ID. "
@@ -113,7 +113,7 @@ class SendMessageTool(Tool):
         if p.to == "*":
             member_ids = [
                 m.agent_id for m in team.members
-                if m.agent_id != self._from_agent_id
+                if m.agent_id != self._from_agent_id and m.is_reachable
             ]
             if team.lead_agent_id != self._from_agent_id:
                 member_ids.append(team.lead_agent_id)
@@ -125,6 +125,16 @@ class SendMessageTool(Tool):
         if target_id is None:
             return ToolResult(
                 output=f"Cannot resolve recipient '{p.to}'. Check the name or agent ID.",
+                is_error=True,
+            )
+
+        member = team.get_member(target_id)
+        if member is not None and not member.is_reachable:
+            return ToolResult(
+                output=(
+                    f"Cannot send message to '{p.to}': teammate is "
+                    f"{member.state.value}."
+                ),
                 is_error=True,
             )
 

@@ -4,6 +4,8 @@
 # 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+from mewcode.teams.mailbox import consume_messages
+
 import asyncio
 import inspect
 import logging
@@ -19,6 +21,8 @@ if TYPE_CHECKING:
     from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
+
+TEAM_MAILBOX_POLL_INTERVAL = 1.0
 
 
 @dataclass
@@ -192,50 +196,62 @@ class TaskManager:
             else:
                 result = await bg.agent.run_to_completion(bg.task)
             bg.result = result
-            bg.status = "completed"
-
             if bg.agent.team_name and bg.agent._team_manager:
-                team = bg.agent._team_manager.get_team(bg.agent.team_name)
-                mailbox = bg.agent._team_manager.get_mailbox(bg.agent.team_name)
-                if team is not None and mailbox:
-                    from mewcode.teams.mailbox import create_message
-                    msg = create_message(
-                        from_agent=bg.name,
-                        to_agent=team.lead_agent_id,
-                        content=f"[idle] {bg.name}: completed initial task",
-                        summary=f"{bg.name} idle",
-                    )
-                    mailbox.write(team.lead_agent_id, msg)
-
-                    for _ in range(60):
-                        await asyncio.sleep(1)
-                        msgs = mailbox.consume(bg.agent.agent_id)
-                        if not msgs:
-                            continue
-                        prompt = "\n\n".join(
-                            f"[Message from {m.from_agent}] {m.content}" for m in msgs
-                        )
-                        result = await bg.agent.run_to_completion(prompt)
-                        bg.result = result
-                        msg = create_message(
-                            from_agent=bg.name,
-                            to_agent=team.lead_agent_id,
-                            content=f"[idle] {bg.name}: completed follow-up",
-                            summary=f"{bg.name} idle",
-                        )
-                        mailbox.write(team.lead_agent_id, msg)
+                await self._run_team_worker(bg, result)
+            else:
+                bg.status = "completed"
 
         except asyncio.CancelledError:
             bg.status = "cancelled"
             bg.result = "Task was cancelled"
+            if bg.agent.team_name and bg.agent._team_manager:
+                bg.agent._team_manager.on_teammate_stopped(bg.agent.agent_id)
             raise
         except Exception as e:
             log.error("Background task %s failed: %s", task_id, e)
             bg.status = "failed"
             bg.result = f"Error: {e}"
+            if bg.agent.team_name and bg.agent._team_manager:
+                bg.agent._team_manager.on_teammate_failed(
+                    bg.agent.agent_id, bg.result
+                )
             raise
         finally:
             await self._finalize_task(task_id)
+
+    async def _run_team_worker(self, bg: BackgroundTask, result: str) -> None:
+        team_manager = bg.agent._team_manager
+        mailbox = team_manager.get_mailbox(bg.agent.team_name)
+        if mailbox is None:
+            raise RuntimeError(f"Mailbox unavailable for team '{bg.agent.team_name}'")
+
+        team_manager.on_teammate_turn_completed(
+            bg.agent.agent_id,
+            result,
+            turn_name=bg.name,
+        )
+        while True:
+            await asyncio.sleep(TEAM_MAILBOX_POLL_INTERVAL)
+            with consume_messages(mailbox, bg.agent.agent_id) as messages:
+                if not messages:
+                    continue
+                if any(message.message_type == "shutdown_request" for message in messages):
+                    bg.status = "completed"
+                    team_manager.on_teammate_stopped(bg.agent.agent_id)
+                    return
+
+                prompt = "\n\n".join(
+                    f"[Message from {message.from_agent}] {message.content}"
+                    for message in messages
+                )
+                team_manager.set_member_running(bg.agent.agent_id)
+                result = await bg.agent.run_to_completion(prompt)
+                bg.result = result
+                team_manager.on_teammate_turn_completed(
+                    bg.agent.agent_id,
+                    result,
+                    turn_name=bg.name,
+                )
 
 
     def adopt_running(

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from mewcode.teams.mailbox import consume_messages
+
 import argparse
 import asyncio
 import logging
@@ -322,6 +324,101 @@ def _configure_agent_notifications(
 
     agent.notification_fn = drain_notifications
     return drain_notifications
+
+
+def _write_team_child_event(
+    team_manager,
+    child_context,
+    *,
+    event_type: str,
+    result: str,
+) -> None:
+    from mewcode.teams.mailbox import create_message
+
+    team_name = str(child_context["team_name"])
+    agent_id = str(child_context["agent_id"])
+    teammate_name = str(child_context["teammate_name"])
+    team = team_manager.get_team(team_name)
+    mailbox = team_manager.get_mailbox(team_name)
+    if team is None or mailbox is None:
+        return
+    mailbox.write(
+        team.lead_agent_id,
+        create_message(
+            from_agent=teammate_name,
+            to_agent=team.lead_agent_id,
+            content=result,
+            summary=f"{teammate_name} {event_type}",
+            message_type="teammate_event",
+            metadata={
+                "event_type": event_type,
+                "agent_id": agent_id,
+                "result": result,
+            },
+        ),
+    )
+
+
+
+async def _run_team_child_mailbox_loop(
+    agent,
+    conversation,
+    team_manager,
+    child_context,
+    initial_result: str,
+) -> None:
+    team_name = str(child_context["team_name"])
+    agent_id = str(child_context["agent_id"])
+    mailbox = team_manager.get_mailbox(team_name)
+    if mailbox is None:
+        raise RuntimeError(f"Mailbox unavailable for team '{team_name}'")
+
+    _write_team_child_event(
+        team_manager,
+        child_context,
+        event_type="turn_completed",
+        result=initial_result or "(teammate returned no output)",
+    )
+    while True:
+        await asyncio.sleep(1)
+        with consume_messages(mailbox, agent_id) as messages:
+            if not messages:
+                continue
+            if any(message.message_type == "shutdown_request" for message in messages):
+                _write_team_child_event(
+                    team_manager,
+                    child_context,
+                    event_type="worker_stopped",
+                    result="Teammate stopped",
+                )
+                return
+            prompt = "\n\n".join(
+                f"[Message from {message.from_agent}] {message.content}"
+                for message in messages
+            )
+            _write_team_child_event(
+                team_manager,
+                child_context,
+                event_type="turn_started",
+                result="",
+            )
+            try:
+                result = await agent.run_to_completion(prompt, conversation)
+            except BaseException as error:
+                _write_team_child_event(
+                    team_manager,
+                    child_context,
+                    event_type="turn_failed",
+                    result=f"Error: {error}",
+                )
+                raise
+            _write_team_child_event(
+                team_manager,
+                child_context,
+                event_type="turn_completed",
+                result=result or "(teammate returned no output)",
+            )
+
 
 
 async def _run_line_terminal(config, permission_mode, hook_engine, sandbox_manager, file_worker) -> None:

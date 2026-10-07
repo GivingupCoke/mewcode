@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from mewcode.locking import SidecarLock, state_file_lock
 
 from mewcode.path_security import (
     absolute_path,
@@ -25,6 +25,28 @@ class BackendType(str, Enum):
     IN_PROCESS = "in-process"
 
 
+class TeammateState(str, Enum):
+    STARTING = "starting"
+    RUNNING = "running"
+    IDLE = "idle"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    FAILED = "failed"
+    ORPHANED = "orphaned"
+
+
+_BUSY_STATES = {
+    TeammateState.STARTING,
+    TeammateState.RUNNING,
+    TeammateState.STOPPING,
+}
+_REACHABLE_STATES = {
+    TeammateState.STARTING,
+    TeammateState.RUNNING,
+    TeammateState.IDLE,
+}
+
+
 @dataclass
 class TeammateInfo:
     name: str
@@ -33,8 +55,37 @@ class TeammateInfo:
     model: str
     worktree_path: str
     backend_type: str  # BackendType value
+    state: TeammateState = TeammateState.STARTING
     is_active: bool | None = None
-    progress: Optional[TeammateProgress] = None
+    session_id: str = ""
+    backend_handle: str = ""
+    current_turn_id: str = ""
+    last_heartbeat: float | None = None
+    progress: TeammateProgress | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.state, TeammateState):
+            self.state = TeammateState(self.state)
+        if self.is_active is True and self.state is TeammateState.STARTING:
+            self.state = TeammateState.RUNNING
+        elif self.is_active is False and self.state is TeammateState.STARTING:
+            self.state = TeammateState.STOPPED
+        self._sync_legacy_active()
+
+    @property
+    def is_busy(self) -> bool:
+        return self.state in _BUSY_STATES
+
+    @property
+    def is_reachable(self) -> bool:
+        return self.state in _REACHABLE_STATES
+
+    def set_state(self, state: TeammateState) -> None:
+        self.state = state
+        self._sync_legacy_active()
+
+    def _sync_legacy_active(self) -> None:
+        self.is_active = self.is_busy
 
     def to_dict(self) -> dict:
         # Exclude progress (runtime-only, contains threading.Lock)
@@ -45,12 +96,24 @@ class TeammateInfo:
             "model": self.model,
             "worktree_path": self.worktree_path,
             "backend_type": self.backend_type,
+            "state": self.state.value,
             "is_active": self.is_active,
+            "session_id": self.session_id,
+            "backend_handle": self.backend_handle,
+            "current_turn_id": self.current_turn_id,
+            "last_heartbeat": self.last_heartbeat,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> TeammateInfo:
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        values = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        if "state" not in values:
+            values["state"] = (
+                TeammateState.RUNNING
+                if data.get("is_active") is not False
+                else TeammateState.STOPPED
+            )
+        return cls(**values)
 
 
 def _sanitize_name(name: str) -> str:
@@ -66,6 +129,8 @@ class AgentTeam:
     members: list[TeammateInfo] = field(default_factory=list)
     config_path: str = ""
     description: str = ""
+    _ownership: SidecarLock | None = field(default=None, repr=False, compare=False)
+    _read_only: bool = field(default=False, repr=False, compare=False)
 
     def get_member(self, name: str) -> TeammateInfo | None:
         for m in self.members:
@@ -89,15 +154,29 @@ class AgentTeam:
         member = self.get_member(name)
         if member is None:
             return False
-        member.is_active = is_active
+        state = (
+            TeammateState.RUNNING
+            if is_active is True
+            else TeammateState.IDLE
+            if is_active is False
+            else TeammateState.ORPHANED
+        )
+        member.set_state(state)
+        return True
+
+    def set_member_state(self, name: str, state: TeammateState) -> bool:
+        member = self.get_member(name)
+        if member is None:
+            return False
+        member.set_state(state)
         return True
 
     def all_idle(self) -> bool:
-        return all(m.is_active is False for m in self.members)
+        return all(not m.is_busy for m in self.members)
 
 
     def active_members(self) -> list[TeammateInfo]:
-        return [m for m in self.members if m.is_active is not False]
+        return [m for m in self.members if m.is_busy]
 
     def to_dict(self) -> dict:
         return {
@@ -121,7 +200,18 @@ class AgentTeam:
         )
 
     def save(self) -> None:
+        if self._read_only:
+            raise PermissionError("Team configuration is read-only for this reader")
         path = absolute_path(self.config_path)
+        if self._ownership is not None:
+            self._ownership.assert_owned()
+            self._save_owned(path)
+        else:
+            # Standalone creation also cooperates with any live TeamManager.
+            with state_file_lock(path):
+                self._save_owned(path)
+
+    def _save_owned(self, path: Path) -> None:
         secure_atomic_write_text(
             path,
             json.dumps(self.to_dict(), indent=2, ensure_ascii=False),
@@ -129,11 +219,13 @@ class AgentTeam:
         )
 
     @classmethod
-    def load(cls, config_path: str) -> AgentTeam:
+    def load(cls, config_path: str, *, ownership: SidecarLock | None = None) -> AgentTeam:
         path = absolute_path(config_path)
         data = json.loads(secure_read_text(path, root=_team_security_root(path)))
         team = cls.from_dict(data)
         team.config_path = config_path
+        team._ownership = ownership
+        team._read_only = ownership is None
         return team
 
 

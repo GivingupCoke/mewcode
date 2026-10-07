@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from mewcode.teams.mailbox import consume_messages
+
 import asyncio
 import copy
 import inspect
@@ -1265,16 +1267,17 @@ class LangChainRuntimeAgent:
         if self.team_name and self._team_manager is not None:
             mailbox = self._team_manager.get_mailbox(self.team_name)
             if mailbox is not None:
-                messages.extend(
-                    HumanMessage(
-                        content=(
-                            f"[{message.message_type} from {message.from_agent}] "
-                            f"{message.content}"
-                        ),
-                        additional_kwargs=message_metadata,
+                with consume_messages(mailbox, self.agent_id) as batch:
+                    messages.extend(
+                        HumanMessage(
+                            content=(
+                                f"[{message.message_type} from {message.from_agent}] "
+                                f"{message.content}"
+                            ),
+                            additional_kwargs=message_metadata,
+                        )
+                        for message in batch
                     )
-                    for message in mailbox.consume(self.agent_id)
-                )
         if self.notification_fn:
             messages.extend(
                 HumanMessage(

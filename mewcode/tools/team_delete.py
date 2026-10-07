@@ -46,7 +46,7 @@ class TeamDeleteTool(Tool[TeamDeleteParams]):
         from mewcode.teams.manager import TeamError
 
         try:
-            self._team_manager.delete_team(p.team_name)
+            await self._team_manager.delete_team(p.team_name)
         except TeamError as e:
             return ToolResult(output=str(e), is_error=True)
         except Exception as e:

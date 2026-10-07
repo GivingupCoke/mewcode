@@ -285,7 +285,7 @@ class TestBackgroundTaskIntegration:
         agent.close.assert_awaited_once_with(status="cancelled")
 
     @pytest.mark.asyncio
-    async def test_team_task_completion_targets_real_lead_agent_id(self) -> None:
+    async def test_team_task_completion_uses_team_lifecycle_event(self) -> None:
         supervisor = BackgroundTaskSupervisor()
         mailbox = MagicMock()
         team = MagicMock(lead_agent_id="lead-agent-42")
@@ -305,10 +305,12 @@ class TestBackgroundTaskIntegration:
         task_id = manager.launch(agent, "finish work", name="worker")
         for _ in range(20):
             await asyncio.sleep(0)
-            if mailbox.write.called:
+            if team_manager.on_teammate_turn_completed.called:
                 break
 
-        assert mailbox.write.call_args.args[0] == "lead-agent-42"
+        team_manager.on_teammate_turn_completed.assert_called_once_with(
+            "worker-agent-7", "done", turn_name="worker"
+        )
         assert supervisor.cancel(task_id)
         await supervisor.wait(task_id)
 

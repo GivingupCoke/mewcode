@@ -148,12 +148,13 @@ What real verification looks like:
 ### Handling Worker Failures
 
 When a worker reports failure (tests failed, build errors, file not found):
-- Continue the same worker with SendMessage — it has the full error context
+- If the worker is still idle, continue it with SendMessage so it keeps its context
+- If the worker is failed or stopped, spawn a new worker with the relevant error context
 - If a correction attempt fails, try a different approach or report to the user
 
 ### Stopping Workers
 
-Use TaskStop to stop a worker you sent in the wrong direction. Stopped workers can be continued with SendMessage.
+Use TaskStop to stop a worker you sent in the wrong direction. A stopped worker is terminal; spawn a new worker if more work is needed.
 
 ## 5. Writing Worker Prompts
 
