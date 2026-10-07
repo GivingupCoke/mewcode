@@ -937,9 +937,9 @@ class LineTerminalRunner:
                 self._permission_mode_before_plan or PermissionMode.DEFAULT.value
             )
             self._permission_mode_before_plan = None
-        self.permission_mode = target.value
         if hasattr(self.agent, "set_permission_mode"):
             self.agent.set_permission_mode(target)
+        self.permission_mode = target.value
 
     def get_token_count(self) -> tuple[int, int]:
         return self.agent.total_input_tokens, self.agent.total_output_tokens

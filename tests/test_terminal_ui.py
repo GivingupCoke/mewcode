@@ -8,11 +8,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mewcode.runtime.events import LoopComplete, StreamText, ToolResultEvent, ToolUseEvent
 from mewcode.commands import CommandRegistry
 from mewcode.commands.handlers import register_all_commands
 from mewcode.conversation import ConversationManager
 from mewcode.line_terminal import LineTerminalRunner, LineTranscript, render_welcome
+from mewcode.runtime.events import (
+    LoopComplete,
+    StreamText,
+    ToolResultEvent,
+    ToolUseEvent,
+)
 
 
 def test_transcript_is_append_only_and_strips_terminal_control_codes() -> None:
@@ -115,6 +120,46 @@ class _FakeAgent:
         conversation.add_assistant_message("answer")
         yield StreamText("answer")
         yield LoopComplete(total_turns=1)
+
+
+@pytest.mark.asyncio
+async def test_line_runner_processes_notifications_while_waiting_for_input() -> None:
+    output = io.StringIO()
+    agent = _FakeAgent()
+    agent.notification_fn = MagicMock(return_value=["worker finished task-1"])
+    runner = LineTerminalRunner(
+        agent,
+        transcript=LineTranscript(output),
+        input_fn=lambda _prompt: None,
+    )
+    conversation = ConversationManager()
+
+    processed = await runner._process_pending_notifications(conversation)
+
+    assert processed is True
+    assert agent.notification_fn.call_count == 1
+    assert conversation.history[0].content == (
+        "<system-reminder>\nworker finished task-1\n</system-reminder>"
+    )
+    assert conversation.history[1].content == "answer"
+    assert "收到团队或后台任务通知，正在处理。" in output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_line_runner_does_not_drain_notifications_during_a_turn() -> None:
+    agent = _FakeAgent()
+    agent.notification_fn = MagicMock(return_value=["worker finished task-1"])
+    runner = LineTerminalRunner(
+        agent,
+        transcript=LineTranscript(io.StringIO()),
+        input_fn=lambda _prompt: None,
+    )
+    runner._turn_active = True
+
+    processed = await runner._process_pending_notifications(ConversationManager())
+
+    assert processed is False
+    agent.notification_fn.assert_not_called()
 
 
 def test_line_runner_dispatches_registered_command_handler() -> None:
@@ -675,7 +720,7 @@ def test_independent_teammate_does_not_consume_lead_mailbox() -> None:
 def test_line_terminal_entrypoint_wires_one_background_task_supervisor() -> None:
     import mewcode.__main__ as entrypoint
 
-    source = inspect.getsource(entrypoint._run_line_terminal)
+    source = inspect.getsource(entrypoint._run_line_terminal_owned)
 
     assert "task_manager = TaskManager(task_supervisor)" in source
     assert "task_supervisor=task_supervisor" in source
@@ -910,7 +955,7 @@ async def test_line_input_picker_enter_result_never_becomes_next_composer_input(
 
 
 @pytest.mark.asyncio
-async def test_submit_clears_and_disables_composer_until_next_read() -> None:
+async def test_submit_keeps_composer_editable_and_queues_input_until_next_read() -> None:
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -924,19 +969,83 @@ async def test_submit_clears_and_disables_composer_until_next_read() -> None:
             pipe.send_text("hello\r")
             assert await asyncio.wait_for(first, timeout=1) == "hello"
             assert line_input._buffer.text == ""
-            assert line_input._buffer.read_only() is True
+            assert line_input._buffer.read_only() is False
 
-            from prompt_toolkit.buffer import EditReadOnlyBuffer
-            with pytest.raises(EditReadOnlyBuffer):
-                line_input._buffer.insert_text("blocked")
-            assert line_input._buffer.text == ""
+            pipe.send_text("queued while running\r")
+            await asyncio.sleep(0.05)
 
             second = asyncio.create_task(line_input.read("Allow?"))
+            assert await asyncio.wait_for(second, timeout=1) == "queued while running"
+            assert line_input._buffer.read_only() is False
+            await line_input.close()
+
+
+@pytest.mark.asyncio
+async def test_escape_cancels_active_turn_while_composer_remains_editable() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import LineTranscript, _LineInput
+
+    cancelled = asyncio.Event()
+    with create_pipe_input() as pipe:
+        with create_app_session(input=pipe, output=DummyOutput()):
+            line_input = _LineInput(
+                LineTranscript(io.StringIO()),
+                on_cancel=cancelled.set,
+                cancel_enabled=lambda: True,
+            )
+            pending = asyncio.create_task(line_input.read("❯"))
             await asyncio.sleep(0)
             assert line_input._buffer.read_only() is False
-            pipe.send_text("yes\r")
-            assert await asyncio.wait_for(second, timeout=1) == "yes"
+
+            pipe.send_text("\x1b")
+            await asyncio.wait_for(cancelled.wait(), timeout=1)
+            assert pending.done() is False
+
+            pipe.send_text("next\r")
+            assert await asyncio.wait_for(pending, timeout=1) == "next"
             await line_input.close()
+
+
+def test_textual_escape_detaches_active_turn_without_waiting() -> None:
+    from collections import deque
+    from types import SimpleNamespace
+
+    from mewcode.app import MewCodeApp
+
+    class RunningTask:
+        cancelled = False
+        callback = None
+
+        def done(self) -> bool:
+            return False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def add_done_callback(self, callback) -> None:
+            self.callback = callback
+
+    task = RunningTask()
+    messages: list[str] = []
+    app = SimpleNamespace(
+        _agent_task=task,
+        _active_tool_name="build_full_index",
+        _cancelling_agent_tasks=set(),
+        _pending_chat_messages=deque(),
+        _cancel_cleanup_finished=lambda _task: None,
+        _finish_streaming=lambda: None,
+        _clear_pending_interaction_ui=lambda: None,
+        _show_system_message=messages.append,
+    )
+
+    MewCodeApp.action_cancel(app)
+
+    assert task.cancelled is True
+    assert app._agent_task is None
+    assert task in app._cancelling_agent_tasks
+    assert messages == ["build_full_index · 已停止等待"]
 
 
 @pytest.mark.asyncio

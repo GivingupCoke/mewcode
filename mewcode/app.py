@@ -64,6 +64,7 @@ from mewcode.memory import (
     load_instructions,
     render_reminder,
 )
+from mewcode.path_security import absolute_path, secure_append_text, secure_read_text
 from mewcode.permissions import (
     DangerousCommandDetector,
     MCPPolicyConfig,
@@ -155,15 +156,20 @@ def scan_files_for_at(prefix: str, work_dir: str, limit: int = 10) -> list[str]:
 
 
 def expand_at_refs(text: str, work_dir: str) -> str:
+    root = absolute_path(work_dir)
+
     def _replace(m: re.Match) -> str:
         rel_path = m.group(1)
-        full_path = os.path.join(work_dir, rel_path)
-        if not os.path.isfile(full_path):
-            return m.group(0)
+        full_path = absolute_path(root / rel_path)
         try:
-            content = open(full_path, encoding="utf-8", errors="replace").read(MAX_AT_REF_BYTES)
+            content = secure_read_text(
+                full_path,
+                root=root,
+                errors="replace",
+                max_bytes=MAX_AT_REF_BYTES,
+            )
             return f"[File: {rel_path}]\n```\n{content}\n```"
-        except Exception:
+        except (OSError, UnicodeError, ValueError):
             return m.group(0)
     return _AT_REF_RE.sub(_replace, text)
 
@@ -198,22 +204,24 @@ class ChatInput(TextArea):
         self._history_file: Path | None = None
 
     def load_history(self, work_dir: str) -> None:
-        self._history_file = Path(work_dir) / ".mewcode" / "history"
-        if self._history_file.exists():
-            try:
-                lines = self._history_file.read_text(encoding="utf-8").splitlines()
-                self._history = [l for l in lines if l.strip()]
-            except Exception:
-                pass
+        root = absolute_path(work_dir)
+        self._history_file = root / ".mewcode" / "history"
+        try:
+            lines = secure_read_text(self._history_file, root=root).splitlines()
+            self._history = [line for line in lines if line.strip()]
+        except (OSError, UnicodeError):
+            pass
 
     def _persist_entry(self, text: str) -> None:
         if self._history_file is None:
             return
         try:
-            self._history_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._history_file, "a", encoding="utf-8") as f:
-                f.write(text + "\n")
-        except Exception:
+            secure_append_text(
+                self._history_file,
+                text + "\n",
+                root=self._history_file.parent.parent,
+            )
+        except OSError:
             pass
 
     def _popup(self) -> CompletionPopup | None:
