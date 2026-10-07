@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ToolCallRequest
+from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -38,7 +39,12 @@ from mewcode.path_security import absolute_path, secure_read_text
 from mewcode.permissions import Decision, PermissionChecker
 from mewcode.permissions.rules import Rule, build_shell_prefix_rule, extract_content
 from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
-from mewcode.runtime.events import CompactNotification, ErrorEvent, ToolActivityEvent
+from mewcode.runtime.events import (
+    CompactNotification,
+    ErrorEvent,
+    RetryEvent,
+    ToolActivityEvent,
+)
 from mewcode.sandbox import SandboxMode, SandboxPolicy
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
@@ -94,6 +100,83 @@ class ModelCallLimitExceeded(RuntimeError):
 
     def __init__(self, limit: int) -> None:
         super().__init__(f"Agent reached maximum iterations ({limit} model calls)")
+
+
+class InvalidToolCallResponse(ValueError):
+    """A complete model batch cannot be safely correlated with its results."""
+
+
+def _validate_tool_call_ids(message: AIMessage) -> tuple[str, ...]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    # Invalid argument JSON moves calls to a separate LangChain list, but their
+    # IDs still participate in the same provider response and wire correlation.
+    for call in [*message.tool_calls, *message.invalid_tool_calls]:
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise InvalidToolCallResponse(
+                "模型响应的工具调用 ID 缺失或为空 (missing ID)，本批工具未执行"
+            )
+        if call_id in seen:
+            raise InvalidToolCallResponse(
+                "模型响应包含重复工具调用 ID (duplicate ID)，本批工具未执行"
+            )
+        seen.add(call_id)
+        ids.append(call_id)
+    return tuple(ids[: len(message.tool_calls)])
+
+
+class MewCodeToolCallAdmissionMiddleware(AgentMiddleware[MewCodeState, None]):
+    """Validate complete batches before commit; retry once without tool effects."""
+
+    state_schema = MewCodeState
+
+    def __init__(self, max_model_calls: int, hook_engine: Any | None = None) -> None:
+        self.max_model_calls = max(0, max_model_calls)
+        self.hook_engine = hook_engine
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        for attempt in range(2):
+            response = await handler(request)
+            try:
+                for message in response.result:
+                    if isinstance(message, AIMessage):
+                        _validate_tool_call_ids(message)
+            except InvalidToolCallResponse as exc:
+                log.warning("Rejected malformed tool-call identity batch: %s", exc)
+                if self.hook_engine is not None:
+                    for message in response.result:
+                        if isinstance(message, AIMessage):
+                            await self.hook_engine.run_hooks(
+                                "post_receive",
+                                HookContext(
+                                    event_name="post_receive",
+                                    message=str(message.content),
+                                ),
+                            )
+                if attempt:
+                    raise InvalidToolCallResponse(f"自动重试后仍收到异常响应：{exc}") from exc
+                if int(request.state.get("model_call_count", 0)) >= self.max_model_calls:
+                    raise ModelCallLimitExceeded(self.max_model_calls) from exc
+                get_stream_writer()(RetryEvent("模型响应的工具编号异常，正在自动重试一次"))
+                if self.hook_engine is not None:
+                    await self.hook_engine.run_hooks(
+                        "pre_send", HookContext(event_name="pre_send")
+                    )
+                continue
+            if attempt:
+                # Retry counts toward the existing model-call budget. Failed
+                # batches never enter messages, preparation, or checkpoints.
+                return ExtendedModelResponse(
+                    model_response=response,
+                    command=Command(
+                        update={
+                            "model_call_count": int(request.state.get("model_call_count", 0)) + 1
+                        }
+                    ),
+                )
+            return response
+        raise AssertionError("bounded admission retry exhausted")
 
 
 @dataclass
@@ -347,8 +430,10 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
         if not messages or not isinstance(messages[-1], AIMessage):
             return {"prepared_calls": {}, "interrupt_responses": {}}
 
+        _validate_tool_call_ids(messages[-1])
+        batch_id = uuid.uuid4().hex
         prepared: dict[str, PreparedToolCall] = {}
-        for raw in messages[-1].tool_calls:
+        for call_index, raw in enumerate(messages[-1].tool_calls):
             call_id = str(raw["id"])
             name = str(raw["name"])
             arguments = dict(raw.get("args") or {})
@@ -415,7 +500,7 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
                 "description": MewCodeSecureToolNode(
                     self.registry,
                     permission_checker=self.permission_checker,
-                )._permission_description(call, tool),
+                )._permission_description(call, tool, decision.execution_context),
                 "allow_session": is_mcp and decision.persistence_allowed,
                 "allow_always": not is_mcp or decision.persistence_allowed,
                 "input_payload": {"questions": canonical.get("questions", [])},
@@ -426,11 +511,15 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
             }
             prepared[call_id] = prepared_call
             if decision.execution_context is not None:
-                self.execution_contexts[call_id] = decision.execution_context
+                self.execution_contexts[f"{batch_id}:{call_index}"] = (
+                    decision.execution_context
+                )
         batch_index = -1
         previous_safe = False
-        for raw in messages[-1].tool_calls:
+        for call_index, raw in enumerate(messages[-1].tool_calls):
             call_id = str(raw["id"])
+            prepared[call_id]["internal_call_id"] = f"{batch_id}:{call_index}"
+            prepared[call_id]["call_index"] = call_index
             tool = self.registry.get(str(raw["name"]))
             safe = bool(
                 tool is not None
@@ -441,7 +530,11 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
                 batch_index += 1
             prepared[call_id]["batch_index"] = batch_index
             previous_safe = safe
-        return {"prepared_calls": prepared, "interrupt_responses": {}}
+        return {
+            "prepared_calls": prepared,
+            "prepared_batch_id": batch_id,
+            "interrupt_responses": {},
+        }
 
     @staticmethod
     def _rejected(
@@ -484,14 +577,33 @@ class _OrderedBatchScheduler:
         self, state: Mapping[str, Any], call_id: str, *, resuming: bool = False
     ) -> tuple[tuple[str, ...], int]:
         prepared = state.get("prepared_calls", {})
-        ordered_ids: tuple[str, ...] = tuple(
-            str(call.get("id", ""))
-            for message in reversed(state.get("messages", []))
-            if isinstance(message, AIMessage)
-            for call in message.tool_calls
+        message = next(
+            (m for m in reversed(state.get("messages", [])) if isinstance(m, AIMessage)),
+            None,
         )
-        if not ordered_ids:
-            ordered_ids = (call_id,)
+        if message is None:
+            raise InvalidToolCallResponse("tool scheduling requires a current model batch")
+        current_ids = _validate_tool_call_ids(message)
+        if set(current_ids) != set(prepared) or call_id not in prepared:
+            raise InvalidToolCallResponse("tool scheduling records do not match the current model batch")
+        internal_ids = [item.get("internal_call_id", key) for key, item in prepared.items()]
+        if (
+            any(not isinstance(key, str) or not key for key in internal_ids)
+            or len(set(internal_ids)) != len(internal_ids)
+        ):
+            raise InvalidToolCallResponse("duplicate internal tool-call identity")
+        indices = [item.get("batch_index", 0) for item in prepared.values()]
+        if any(
+            not isinstance(index, int) or index < 0 or index >= len(prepared)
+            for index in indices
+        ):
+            raise InvalidToolCallResponse("invalid tool scheduling batch index")
+        if set(indices) != set(range(max(indices) + 1)):
+            raise InvalidToolCallResponse("tool scheduling batches contain an empty barrier")
+        # Persisted batch identity survives approval/resume. Historical model
+        # IDs do not participate in the active scheduler key.
+        batch_id = state.get("prepared_batch_id") or message.id
+        ordered_ids = (str(batch_id),) if batch_id else current_ids
         batch_index = int(prepared.get(call_id, {}).get("batch_index", 0))
         async with self._lock:
             run = self._runs.get(ordered_ids)
@@ -735,6 +847,11 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
     ) -> ToolMessage | Command[Any]:
         del handler
         call_id = str(request.tool_call["id"])
+        context_id = (
+            request.state.get("prepared_calls", {})
+            .get(call_id, {})
+            .get("internal_call_id", call_id)
+        )
         configurable = request.runtime.config.get("configurable", {})
         resuming = bool(configurable.get("__pregel_resuming", False))
         token = None
@@ -752,7 +869,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             raise
         finally:
             if not interrupted:
-                self.execution_contexts.pop(call_id, None)
+                self.execution_contexts.pop(context_id, None)
                 if token is not None:
                     await self._scheduler.leave(token)
 
@@ -786,7 +903,9 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             return self._message(request, "Error: tool is unavailable", True, 0.0)
         params = tool.params_model.model_validate(prepared["arguments"])
         serialized_context = prepared.get("execution_context")
-        execution_context = self.execution_contexts.get(call_id)
+        execution_context = self.execution_contexts.get(
+            prepared.get("internal_call_id", call_id)
+        )
         if execution_context is None:
             environment_names = (
                 serialized_context.get("environment_names", [])
@@ -1012,12 +1131,19 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         *,
         executed: bool = False,
     ) -> ToolMessage:
+        prepared = request.state.get("prepared_calls", {}).get(
+            str(request.tool_call["id"]), {}
+        )
         return ToolMessage(
             content=output,
             tool_call_id=str(request.tool_call["id"]),
             name=str(request.tool_call["name"]),
             status="error" if is_error else "success",
-            artifact={"elapsed": elapsed, "executed": executed},
+            artifact={
+                "elapsed": elapsed,
+                "executed": executed,
+                "internal_call_id": prepared.get("internal_call_id"),
+            },
         )
 
 
@@ -1151,6 +1277,8 @@ class MewCodeSecureToolNode:
         messages = state.get("messages")
         if not messages or not isinstance(messages[-1], AIMessage):
             raise ValueError("secure tool node requires a final AIMessage")
+
+        _validate_tool_call_ids(messages[-1])
 
         calls = [
             _ToolCall(

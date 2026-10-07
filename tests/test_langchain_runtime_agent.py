@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import stat
 from types import SimpleNamespace
 from typing import Any
@@ -726,6 +727,108 @@ async def test_sqlite_checkpoint_file_is_private(tmp_path) -> None:
     await runtime.close()
 
     assert stat.S_IMODE(checkpoint.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_sqlite_checkpoint_refuses_symlink_without_touching_target(
+    tmp_path,
+) -> None:
+    external = tmp_path / "external.sqlite"
+    with sqlite3.connect(external) as connection:
+        connection.execute("CREATE TABLE sentinel (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO sentinel VALUES ('untouched')")
+    external.chmod(0o640)
+    original_mode = stat.S_IMODE(external.stat().st_mode)
+
+    project = tmp_path / "project"
+    checkpoint_dir = project / ".mewcode"
+    checkpoint_dir.mkdir(parents=True)
+    checkpoint = checkpoint_dir / "langgraph-checkpoints.sqlite"
+    checkpoint.symlink_to(external)
+    runtime = LangChainRuntimeAgent(
+        model=_Model(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpoint_path=checkpoint,
+        work_dir=str(project),
+    )
+    error: OSError | None = None
+
+    try:
+        await runtime._ensure_checkpointer()
+    except OSError as caught:
+        error = caught
+    finally:
+        await runtime.close()
+
+    with sqlite3.connect(external) as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        rows = connection.execute("SELECT value FROM sentinel").fetchall()
+    assert tables == {"sentinel"}
+    assert rows == [("untouched",)]
+    assert stat.S_IMODE(external.stat().st_mode) == original_mode
+    assert error is not None
+    assert "symbolic link" in str(error)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_checkpoint_refuses_symlinked_parent_directory(
+    tmp_path,
+) -> None:
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mewcode").symlink_to(external_dir, target_is_directory=True)
+    checkpoint = project / ".mewcode" / "langgraph-checkpoints.sqlite"
+    runtime = None
+    with pytest.raises(OSError, match="link|reparse"):
+        runtime = LangChainRuntimeAgent(
+            model=_Model(),
+            registry=ToolRegistry(),
+            protocol="anthropic",
+            checkpoint_path=checkpoint,
+            work_dir=str(project),
+        )
+        try:
+            await runtime._ensure_checkpointer()
+        finally:
+            await runtime.close()
+
+    assert not (external_dir / "langgraph-checkpoints.sqlite").exists()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_checkpoint_refuses_symlinked_ancestor_directory(
+    tmp_path,
+) -> None:
+    external_dir = tmp_path / "external"
+    nested_external = external_dir / "nested"
+    nested_external.mkdir(parents=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "redirect").symlink_to(external_dir, target_is_directory=True)
+    checkpoint = project / "redirect" / "nested" / "state.sqlite"
+    runtime = LangChainRuntimeAgent(
+        model=_Model(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpoint_path=checkpoint,
+        work_dir=str(project),
+    )
+
+    try:
+        with pytest.raises(OSError, match="symbolic link"):
+            await runtime._ensure_checkpointer()
+    finally:
+        await runtime.close()
+
+    assert not (nested_external / "state.sqlite").exists()
 
 
 @pytest.mark.asyncio

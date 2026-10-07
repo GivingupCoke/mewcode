@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langchain.agents.middleware import AgentState
 
@@ -23,6 +23,8 @@ class PreparedToolCall(TypedDict):
     """Checkpoint-safe result of validation, Hooks, and policy evaluation."""
 
     tool_call_id: str
+    internal_call_id: NotRequired[str]
+    call_index: NotRequired[int]
     tool_name: str
     arguments: dict[str, Any]
     status: Literal["ready", "approval", "input", "plan", "rejected"]
@@ -41,4 +43,5 @@ class MewCodeState(AgentState[Any]):
     model_call_count: int
     tool_events: Annotated[list[ToolExecutionEvent], operator.add]
     prepared_calls: dict[str, PreparedToolCall]
+    prepared_batch_id: str
     interrupt_responses: dict[str, Any]

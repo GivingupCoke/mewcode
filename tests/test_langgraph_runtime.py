@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -9,14 +10,20 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel
 
+import mewcode.langgraph_runtime.graph as runtime_graph
 from mewcode.hooks import ToolRejectedError
 from mewcode.langgraph_runtime import (
     MewCodeSecureToolNode,
     build_mewcode_graph,
     langchain_tools_from_registry,
 )
-from mewcode.langgraph_runtime.tools import _serialize_execution_context
+from mewcode.langgraph_runtime.tools import (
+    MewCodeToolExecutionMiddleware,
+    _deserialize_execution_context,
+    _serialize_execution_context,
+)
 from mewcode.permissions import Decision, PermissionMode
+from mewcode.sandbox import SandboxPolicy
 from mewcode.tools import ToolRegistry
 from mewcode.tools.ask_user import AskUserTool
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
@@ -63,7 +70,7 @@ class _RecordingHooks:
             return ToolRejectedError(ctx.tool_name, "blocked", "test-hook")
         return None
 
-    async def run_hooks(self, event: str, ctx) -> None:
+    async def run_hooks(self, event: str, ctx, **_kwargs: Any) -> None:
         self.calls.append((event, ctx.tool_args))
 
     def drain_notifications(self) -> list[Any]:
@@ -93,6 +100,37 @@ class _RecordingChecker:
         )
 
 
+class _ToolBatchModel:
+    def __init__(self, message: AIMessage) -> None:
+        self.message = message
+        self.invocations = 0
+
+    def bind(self, **_kwargs: Any) -> _ToolBatchModel:
+        return self
+
+    def bind_tools(self, _tools: Any, **_kwargs: Any) -> _ToolBatchModel:
+        return self
+
+    async def ainvoke(self, _messages: Any, **_kwargs: Any) -> AIMessage:
+        self.invocations += 1
+        return self.message if self.invocations == 1 else AIMessage(content="done")
+
+
+@pytest.fixture
+def execution_middlewares(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[MewCodeToolExecutionMiddleware]:
+    instances: list[MewCodeToolExecutionMiddleware] = []
+
+    def capture(*args: Any, **kwargs: Any) -> MewCodeToolExecutionMiddleware:
+        middleware = MewCodeToolExecutionMiddleware(*args, **kwargs)
+        instances.append(middleware)
+        return middleware
+
+    monkeypatch.setattr(runtime_graph, "MewCodeToolExecutionMiddleware", capture)
+    return instances
+
+
 def test_checkpoint_context_excludes_environment_values() -> None:
     context = ToolExecutionContext.from_environment(
         {"OPENAI_API_KEY": "checkpoint-secret-value"},
@@ -104,6 +142,28 @@ def test_checkpoint_context_excludes_environment_values() -> None:
     assert serialized is not None
     assert "checkpoint-secret-value" not in repr(serialized)
     assert serialized["environment_names"] == ["OPENAI_API_KEY"]
+
+
+def test_checkpoint_context_preserves_host_derived_git_boundary() -> None:
+    policy = SandboxPolicy(
+        workspace_roots=(Path("/workspace"),),
+        session_tmp=Path("/tmp/session"),
+        git_readable_paths=(Path("/repo/.git"),),
+        git_writable_paths=(Path("/repo/.git/worktrees/wt"), Path("/repo/.git/objects")),
+        git_maintenance_disabled=True,
+    )
+    context = ToolExecutionContext(
+        working_directory="/workspace",
+        sandbox_policy=policy,
+    )
+
+    restored = _deserialize_execution_context(_serialize_execution_context(context))
+
+    assert restored is not None
+    assert restored.sandbox_policy is not None
+    assert restored.sandbox_policy.git_readable_paths == policy.git_readable_paths
+    assert restored.sandbox_policy.git_writable_paths == policy.git_writable_paths
+    assert restored.sandbox_policy.git_maintenance_disabled is True
 
 
 def _tool_call(count: Any = "7") -> AIMessage:
@@ -145,6 +205,80 @@ async def test_secure_tool_node_preserves_mewcode_lifecycle_order() -> None:
     assert message.tool_call_id == "call-1"
     assert message.content == "recorded:7"
     assert message.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_secure_tool_node_emits_cancelled_hook_after_execution_starts() -> None:
+    calls: list[tuple[str, Any]] = []
+    started = asyncio.Event()
+
+    class _CancelledTool(_RecordingTool):
+        async def execute_authorized(self, params, context=None) -> ToolResult:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    registry = ToolRegistry()
+    registry.register(_CancelledTool(calls))
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),  # type: ignore[arg-type]
+    )
+
+    running = asyncio.create_task(node({"messages": [_tool_call()]}))
+    await started.wait()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    lifecycle = [
+        name
+        for name, _ in calls
+        if name in {"pre_hook", "post_tool_use", "tool_cancelled"}
+    ]
+    assert lifecycle == ["pre_hook", "tool_cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_graph_emits_cancelled_hook_after_execution_starts(
+    execution_middlewares: list[MewCodeToolExecutionMiddleware],
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    started = asyncio.Event()
+
+    class _CancelledTool(_RecordingTool):
+        async def execute_authorized(self, params, context=None) -> ToolResult:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    registry = ToolRegistry()
+    registry.register(_CancelledTool(calls))
+    graph = build_mewcode_graph(
+        _ToolBatchModel(_tool_call()),
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),
+    )
+
+    running = asyncio.create_task(
+        graph.ainvoke({"messages": [HumanMessage(content="run tool")]})
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    lifecycle = [
+        name
+        for name, _ in calls
+        if name in {"pre_hook", "post_tool_use", "tool_cancelled"}
+    ]
+    assert lifecycle == ["pre_hook", "tool_cancelled"]
+    middleware = execution_middlewares[0]
+    assert middleware._scheduler._runs == {}
+    assert middleware.execution_contexts == {}
 
 
 @pytest.mark.asyncio
@@ -971,20 +1105,290 @@ async def test_execution_scope_initialization_failure_is_a_tool_error() -> None:
     )
 
 
-class _ToolBatchModel:
-    def __init__(self, message: AIMessage) -> None:
-        self.message = message
-        self.invocations = 0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initializer_kind", ["sync", "async", "missing"])
+@pytest.mark.parametrize("mixed_batch", [False, True])
+async def test_create_agent_scope_initialization_failure_cleans_up(
+    execution_middlewares: list[MewCodeToolExecutionMiddleware],
+    initializer_kind: str,
+    mixed_batch: bool,
+) -> None:
+    class _Worker:
+        async def create_scope(self) -> None:
+            pass
 
-    def bind(self, **_kwargs: Any) -> _ToolBatchModel:
-        return self
+    class _FileTool(_RecordingTool):
+        name = "File"
+        is_concurrency_safe = True
 
-    def bind_tools(self, _tools: Any, **_kwargs: Any) -> _ToolBatchModel:
-        return self
+    class _SafeTool(_RecordingTool):
+        name = "Safe"
+        is_concurrency_safe = True
 
-    async def ainvoke(self, _messages: Any, **_kwargs: Any) -> AIMessage:
-        self.invocations += 1
-        return self.message if self.invocations == 1 else AIMessage(content="done")
+    calls: list[tuple[str, Any]] = []
+    file_tool = _FileTool(calls)
+    file_tool._file_worker = _Worker()  # type: ignore[attr-defined]
+    registry = ToolRegistry()
+    registry.register(file_tool)
+    registry.register(_SafeTool(calls))
+    registry.register(_RecordingTool(calls))
+    tool_calls = [{"id": "file-1", "name": "File", "args": {"count": 1}}]
+    if mixed_batch:
+        tool_calls.extend(
+            [
+                {"id": "safe-2", "name": "Safe", "args": {"count": 2}},
+                {"id": "record-3", "name": "Record", "args": {"count": 3}},
+                {"id": "safe-4", "name": "Safe", "args": {"count": 4}},
+            ]
+        )
+
+    def fail_scope(tool: Tool, context: ToolExecutionContext | None) -> None:
+        assert tool is file_tool
+        assert context is not None
+        assert context.execution_scope_id == "failure-scope"
+        raise RuntimeError("scope unavailable")
+
+    async def fail_scope_async(
+        tool: Tool, context: ToolExecutionContext | None
+    ) -> None:
+        await asyncio.sleep(0)
+        fail_scope(tool, context)
+
+    initializer = {
+        "sync": fail_scope,
+        "async": fail_scope_async,
+        "missing": None,
+    }[initializer_kind]
+    model = _ToolBatchModel(AIMessage(content="", tool_calls=tool_calls))
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),
+        execution_scope_id="failure-scope",
+        execution_scope_initializer=initializer,
+    )
+
+    result = await asyncio.wait_for(
+        graph.ainvoke({"messages": [HumanMessage(content="run tools")]}),
+        timeout=2,
+    )
+
+    assert result["messages"][-1].content == "done"
+    messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    failure = messages[0]
+    assert failure.tool_call_id == "file-1"
+    assert failure.status == "error"
+    assert "Execution scope initialization failed:" in failure.content
+    expected_error = (
+        "no execution scope initializer is configured"
+        if initializer_kind == "missing"
+        else "scope unavailable"
+    )
+    assert expected_error in failure.content
+    assert failure.artifact["executed"] is False
+    assert all(message.status == "success" for message in messages[1:])
+    expected_counts = [2, 3, 4] if mixed_batch else []
+    assert [value[0] for event, value in calls if event == "execute"] == expected_counts
+    assert [
+        value["count"] for event, value in calls if event == "post_tool_use"
+    ] == expected_counts
+    assert model.invocations == 2
+    middleware = execution_middlewares[0]
+    assert middleware._scheduler._runs == {}
+    assert middleware.execution_contexts == {}
+
+
+@pytest.mark.asyncio
+async def test_create_agent_cleans_up_after_execution_middleware_failure(
+    execution_middlewares: list[MewCodeToolExecutionMiddleware],
+) -> None:
+    class _FailingChecker(_RecordingChecker):
+        def recheck(self, tool, arguments, context) -> Decision:
+            raise RuntimeError("revalidation failed")
+
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    graph = build_mewcode_graph(
+        _ToolBatchModel(_tool_call(1)),
+        registry,
+        permission_checker=_FailingChecker(calls),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(RuntimeError, match="revalidation failed"):
+        await asyncio.wait_for(
+            graph.ainvoke({"messages": [HumanMessage(content="run tool")]}),
+            timeout=2,
+        )
+
+    assert not any(event == "execute" for event, _ in calls)
+    middleware = execution_middlewares[0]
+    assert middleware._scheduler._runs == {}
+    assert middleware.execution_contexts == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed_batch", [False, True])
+async def test_create_agent_cleans_up_when_file_initialization_is_cancelled(
+    execution_middlewares: list[MewCodeToolExecutionMiddleware],
+    mixed_batch: bool,
+) -> None:
+    class _Worker:
+        async def create_scope(self) -> None:
+            pass
+
+    class _FileTool(_RecordingTool):
+        name = "File"
+
+    calls: list[tuple[str, Any]] = []
+    file_tool = _FileTool(calls)
+    file_tool._file_worker = _Worker()  # type: ignore[attr-defined]
+    registry = ToolRegistry()
+    registry.register(file_tool)
+    registry.register(_RecordingTool(calls))
+    started = asyncio.Event()
+
+    async def wait_for_cancel(tool, context) -> None:
+        started.set()
+        await asyncio.Future()
+
+    tool_calls = [{"id": "file", "name": "File", "args": {"count": 1}}]
+    if mixed_batch:
+        tool_calls.append({"id": "record", "name": "Record", "args": {"count": 2}})
+    graph = build_mewcode_graph(
+        _ToolBatchModel(AIMessage(content="", tool_calls=tool_calls)),
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        execution_scope_initializer=wait_for_cancel,
+    )
+    task = asyncio.create_task(
+        graph.ainvoke({"messages": [HumanMessage(content="run tools")]})
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert not any(event == "execute" for event, _ in calls)
+    middleware = execution_middlewares[0]
+    assert middleware._scheduler._runs == {}
+    assert middleware.execution_contexts == {}
+
+
+@pytest.mark.asyncio
+async def test_create_agent_keeps_scheduler_state_until_tool_interrupt_resumes(
+    execution_middlewares: list[MewCodeToolExecutionMiddleware],
+) -> None:
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    registry.register(_ExitPlanModeTool(calls))
+    model = _ToolBatchModel(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "record", "name": "Record", "args": {"count": 1}},
+                {"id": "plan", "name": "ExitPlanMode", "args": {"count": 2}},
+            ],
+        )
+    )
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "scheduler-interrupt"}}
+
+    paused = await asyncio.wait_for(
+        graph.ainvoke({"messages": [HumanMessage(content="run tools")]}, config=config),
+        timeout=2,
+    )
+
+    assert len(paused["__interrupt__"]) == 1
+    assert paused["__interrupt__"][0].value["kind"] == "plan_approval"
+    middleware = execution_middlewares[0]
+    run = next(iter(middleware._scheduler._runs.values()))
+    assert run.remaining == [0, 1]
+    assert set(middleware.execution_contexts) == {paused["prepared_calls"]["plan"]["internal_call_id"]}
+
+    resumed = await asyncio.wait_for(
+        graph.ainvoke(Command(resume={"approved": True}), config=config),
+        timeout=2,
+    )
+
+    assert resumed["messages"][-1].content == "done"
+    assert [value[0] for event, value in calls if event == "execute"] == [1]
+    assert [value["count"] for event, value in calls if event == "post_tool_use"] == [1, 2]
+    assert middleware._scheduler._runs == {}
+    assert middleware.execution_contexts == {}
+
+
+@pytest.mark.asyncio
+async def test_create_agent_returns_early_interrupt_before_later_serial_tool(
+    execution_middlewares: list[MewCodeToolExecutionMiddleware],
+) -> None:
+    class _ExitPlanModeTool(_RecordingTool):
+        name = "ExitPlanMode"
+
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_ExitPlanModeTool(calls))
+    registry.register(_RecordingTool(calls))
+    model = _ToolBatchModel(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "plan", "name": "ExitPlanMode", "args": {"count": 1}},
+                {"id": "record", "name": "Record", "args": {"count": 2}},
+            ],
+        )
+    )
+    graph = build_mewcode_graph(
+        model,
+        registry,
+        permission_checker=_RecordingChecker(calls),  # type: ignore[arg-type]
+        hook_engine=_RecordingHooks(calls),
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "scheduler-early-interrupt"}}
+
+    paused = await asyncio.wait_for(
+        graph.ainvoke({"messages": [HumanMessage(content="run tools")]}, config=config),
+        timeout=2,
+    )
+
+    assert len(paused["__interrupt__"]) == 1
+    assert paused["__interrupt__"][0].value["kind"] == "plan_approval"
+    assert not any(event == "execute" for event, _ in calls)
+    middleware = execution_middlewares[0]
+    run = next(iter(middleware._scheduler._runs.values()))
+    assert run.remaining == [1, 1]
+    assert set(middleware.execution_contexts) == {
+        paused["prepared_calls"][name]["internal_call_id"] for name in ("plan", "record")
+    }
+
+    resumed = await asyncio.wait_for(
+        graph.ainvoke(Command(resume={"approved": True}), config=config),
+        timeout=2,
+    )
+
+    assert resumed["messages"][-1].content == "done"
+    assert [value[0] for event, value in calls if event == "execute"] == [2]
+    assert [
+        value["count"] for event, value in calls if event == "post_tool_use"
+    ] == [1, 2]
+    assert middleware._scheduler._runs == {}
+    assert middleware.execution_contexts == {}
 
 
 @pytest.mark.asyncio

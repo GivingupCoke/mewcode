@@ -85,7 +85,6 @@ from mewcode.tools.base import (
     StreamEnd,
     TextDelta,
     ThinkingDelta,
-    ToolCallComplete,
     ToolExecutionContext,
 )
 
@@ -569,7 +568,6 @@ class LangChainRuntimeAgent:
             translator = _StreamTranslator()
             interrupted: list[tuple[str, Mapping[str, Any]]] = []
             streamed_text = False
-            streamed_tool_ids: set[str] = set()
             model_stop_reason: str | None = None
             complete_input_tokens = 0
             complete_output_tokens = 0
@@ -588,7 +586,7 @@ class LangChainRuntimeAgent:
                     custom_event = part.get("data")
                     if isinstance(
                         custom_event,
-                        (CompactNotification, ErrorEvent, ToolActivityEvent),
+                        (CompactNotification, ErrorEvent, RetryEvent, ToolActivityEvent),
                     ):
                         yield custom_event
                     continue
@@ -598,13 +596,6 @@ class LangChainRuntimeAgent:
                         yield StreamText(stream_event.text)
                     elif isinstance(stream_event, ThinkingDelta):
                         yield ThinkingText(stream_event.text)
-                    elif isinstance(stream_event, ToolCallComplete):
-                        streamed_tool_ids.add(stream_event.tool_id)
-                        yield ToolUseEvent(
-                            stream_event.tool_name,
-                            stream_event.tool_id,
-                            stream_event.arguments,
-                        )
                 data = part.get("data")
                 if isinstance(data, Mapping):
                     model_update = data.get("model")
@@ -640,16 +631,12 @@ class LangChainRuntimeAgent:
                                 yield StreamText(message.content)
                             for call in message.tool_calls:
                                 call_id = str(call.get("id", ""))
-                                if call_id in streamed_tool_ids:
-                                    continue
-                                streamed_tool_ids.add(call_id)
                                 yield ToolUseEvent(
                                     str(call.get("name", "")),
                                     call_id,
                                     dict(call.get("args") or {}),
                                 )
                         streamed_text = False
-                        streamed_tool_ids.clear()
                 for result in _apply_update(part, conversation):
                     yield ToolResultEvent(
                         result.tool_call_id,
