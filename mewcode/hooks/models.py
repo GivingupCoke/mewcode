@@ -14,6 +14,16 @@ from mewcode.hooks.conditions import ConditionGroup
 HookIdentity = tuple[str, str, str]
 
 
+def validate_command_hook(command: str) -> None:
+    """Reject the retired interpolation contract before any process starts."""
+    placeholders = ("$EVENT", "$TOOL_NAME", "$FILE_PATH", "$MESSAGE", "$ERROR", "$TOOL_ARGS.")
+    if any(placeholder in command for placeholder in placeholders):
+        raise ValueError(
+            "Command Hook context placeholders are no longer supported; "
+            "migrate to a fixed command that reads context JSON from stdin"
+        )
+
+
 class HookSessionState:
     """Thread-safe in-memory decisions shared by derived Hook engines."""
 

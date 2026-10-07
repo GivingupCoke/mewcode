@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-
-from mewcode.path_security import secure_read_text
 
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 _MAX_TIMEOUT = 120
@@ -70,14 +67,11 @@ def _execute(payload: object) -> dict[str, object]:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("expected one payload path", file=sys.stderr)
+    if len(sys.argv) != 1:
+        print("expected request JSON on stdin, without path arguments", file=sys.stderr)
         return 2
     try:
-        payload_path = Path(sys.argv[1])
-        payload = json.loads(
-            secure_read_text(payload_path, root=payload_path.parent)
-        )
+        payload = json.load(sys.stdin.buffer)
         print(json.dumps(_execute(payload)))
         return 0
     except Exception as error:

@@ -22,6 +22,7 @@ class LifecycleEvent(StrEnum):
     # 工具（Tool）级别
     PRE_TOOL_USE = "pre_tool_use"
     POST_TOOL_USE = "post_tool_use"
+    TOOL_CANCELLED = "tool_cancelled"
 
     # 消息（Message）级别
     PRE_SEND = "pre_send"
@@ -35,4 +36,3 @@ class LifecycleEvent(StrEnum):
     PERMISSION_REQUEST = "permission_request"
     FILE_CHANGE = "file_change"
     COMMAND_EXECUTE = "command_execute"
-

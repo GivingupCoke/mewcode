@@ -9,13 +9,12 @@ import json
 import logging
 import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
 from urllib.request import urlopen  # noqa: F401 - patched to verify no host fallback
 
-from mewcode.hooks.models import Action, ActionResult, HookContext
+from mewcode.hooks.models import Action, ActionResult, HookContext, validate_command_hook
 from mewcode.permissions.dangerous import DangerousCommandDetector
 from mewcode.sandbox import (
     ProcessExecutor,
@@ -41,7 +40,11 @@ async def execute_command(
     shell_dialect: ShellDialect | str | None = None,
     environment: Mapping[str, str] | None = None,
 ) -> ActionResult:
-    command = ctx.expand(action.command)
+    command = action.command
+    try:
+        validate_command_hook(command)
+    except ValueError as exc:
+        return ActionResult(output=str(exc), success=False)
     dangerous, reason = DangerousCommandDetector().detect(command)
     if dangerous:
         return ActionResult(
@@ -69,12 +72,27 @@ async def execute_command(
             {"TMPDIR": session_tmp, "TMP": session_tmp, "TEMP": session_tmp}
         )
     try:
+        stdin_data = (
+            json.dumps(
+                {
+                    "event_name": ctx.event_name,
+                    "tool_name": ctx.tool_name,
+                    "tool_args": ctx.tool_args,
+                    "file_path": ctx.file_path,
+                    "message": ctx.message,
+                    "error": ctx.error,
+                },
+                ensure_ascii=True,
+                allow_nan=False,
+            ) + "\n"
+        ).encode("utf-8")
         completed = await executor.run(
             shell_argv(dialect, command),
             policy=policy,
             cwd=cwd,
             env=child_environment,
             timeout=action.timeout,
+            stdin_data=stdin_data,
         )
         output = b"\n".join(
             part for part in (completed.stdout, completed.stderr) if part
@@ -136,49 +154,36 @@ async def execute_http(
     }
     session_tmp = Path(sandbox_policy.session_tmp).expanduser().resolve(strict=False)
     try:
-        session_tmp.mkdir(parents=True, exist_ok=True)
-        fd, payload_name = tempfile.mkstemp(
-            prefix="http-hook-", suffix=".json", dir=session_tmp
+        stdin_data = (json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+        environment = {
+            key: value for key, value in os.environ.items() if key == "PATH"
+        }
+        temp_path = str(session_tmp)
+        environment.update(
+            {"TMPDIR": temp_path, "TMP": temp_path, "TEMP": temp_path}
         )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-
-            environment = {
-                key: value for key, value in os.environ.items() if key == "PATH"
-            }
-            temp_path = str(session_tmp)
-            environment.update(
-                {"TMPDIR": temp_path, "TMP": temp_path, "TEMP": temp_path}
-            )
-            worker_path = Path(__file__).with_name("http_worker.py").resolve(strict=True)
-            completed = await process_executor.run(
-                [sys.executable, "-I", str(worker_path), payload_name],
-                policy=sandbox_policy,
-                cwd=Path(working_directory).expanduser().resolve(strict=False),
-                env=environment,
-                timeout=action.timeout,
-            )
-            if completed.returncode != 0:
-                detail = completed.stderr.decode(errors="replace").strip()
-                return ActionResult(
-                    output=f"HTTP worker failed: {detail or completed.returncode}",
-                    success=False,
-                )
-            result = json.loads(completed.stdout.decode("utf-8"))
-            if not isinstance(result, dict):
-                raise ValueError("worker response is not an object")
+        worker_path = Path(__file__).with_name("http_worker.py").resolve(strict=True)
+        completed = await process_executor.run(
+            [sys.executable, "-I", str(worker_path)],
+            policy=sandbox_policy,
+            cwd=Path(working_directory).expanduser().resolve(strict=False),
+            env=environment,
+            timeout=action.timeout,
+            stdin_data=stdin_data,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.decode(errors="replace").strip()
             return ActionResult(
-                output=str(result.get("output", "")),
-                success=result.get("success") is True,
+                output=f"HTTP worker failed: {detail or completed.returncode}",
+                success=False,
             )
-        finally:
-            try:
-                os.unlink(payload_name)
-            except FileNotFoundError:
-                pass
+        result = json.loads(completed.stdout.decode("utf-8"))
+        if not isinstance(result, dict):
+            raise ValueError("worker response is not an object")
+        return ActionResult(
+            output=str(result.get("output", "")),
+            success=result.get("success") is True,
+        )
     except asyncio.TimeoutError:
         return ActionResult(
             output=f"HTTP Hook timed out after {action.timeout}s", success=False

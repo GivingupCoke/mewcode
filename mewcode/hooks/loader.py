@@ -14,7 +14,7 @@ import yaml
 
 from mewcode.hooks.conditions import ConditionParseError, parse_condition
 from mewcode.hooks.events import LifecycleEvent
-from mewcode.hooks.models import Action, Hook
+from mewcode.hooks.models import Action, Hook, validate_command_hook
 from mewcode.path_security import UnsafePathError, secure_read_bytes
 
 _VALID_EVENTS = {e.value for e in LifecycleEvent}
@@ -246,6 +246,11 @@ def load_hooks(raw_hooks: list[dict] | None) -> list[Hook]:
                 )
 
         reject = bool(entry.get("reject", False))
+        if action_type == "command":
+            try:
+                validate_command_hook(raw_action["command"])
+            except ValueError as exc:
+                raise HookConfigError(f"{label}: {exc}") from exc
         if reject and event != "pre_tool_use":
             raise HookConfigError(
                 f"{label}: 'reject' can only be used with 'pre_tool_use' event"

@@ -507,13 +507,19 @@ def test_unrestricted_policy_uses_a_dedicated_session_tmp(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_command_hook_uses_expanded_command_for_catastrophe_detection(
+@pytest.mark.parametrize(
+    ("command", "expected_error"),
+    [("$MESSAGE", "reads context JSON from stdin"), ("rm -rf /", "根目录")],
+)
+async def test_command_hook_rejects_templates_and_dangerous_static_commands(
     tmp_path: Path,
+    command: str,
+    expected_error: str,
 ) -> None:
     hook = Hook(
         id="danger",
         event="startup",
-        action=Action(type="command", command="$MESSAGE"),
+        action=Action(type="command", command=command),
     )
     executor = AsyncMock()
     executor.run.return_value = ProcessResult(b"ran", b"", 0)
@@ -529,7 +535,7 @@ async def test_command_hook_uses_expanded_command_for_catastrophe_detection(
     executor.run.assert_not_awaited()
     notifications = engine.drain_notifications()
     assert notifications and not notifications[0].success
-    assert "根目录" in notifications[0].output
+    assert expected_error in notifications[0].output
 
 
 @pytest.mark.asyncio
@@ -573,7 +579,7 @@ async def test_command_hook_blocks_wrapped_catastrophe(
 
 
 @pytest.mark.asyncio
-async def test_bypass_http_hook_payload_uses_manager_session_tmp(
+async def test_bypass_http_hook_payload_uses_pipe_and_manager_policy(
     tmp_path: Path,
 ) -> None:
     from mewcode.hooks.executors import execute_action
@@ -596,11 +602,11 @@ async def test_bypass_http_hook_payload_uses_manager_session_tmp(
     manager.initialize()
     try:
         policy = manager.policy_for(PermissionMode.BYPASS)
-        payload_paths: list[Path] = []
+        calls = []
 
         class _Executor:
-            async def run(self, argv, **_kwargs):
-                payload_paths.append(Path(argv[-1]))
+            async def run(self, argv, **kwargs):
+                calls.append((argv, kwargs))
                 return ProcessResult(b'{"output":"ok","success":true}', b"", 0)
 
         result = await execute_action(
@@ -616,5 +622,11 @@ async def test_bypass_http_hook_payload_uses_manager_session_tmp(
     assert result.success is True
     assert policy.session_tmp == manager.session_tmp
     assert policy.session_tmp != tmp_path.resolve()
-    assert payload_paths and payload_paths[0].parent == policy.session_tmp
-    assert not payload_paths[0].exists()
+    import json
+
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert len(argv) == 3
+    assert kwargs["policy"] is policy
+    assert kwargs["env"]["TMPDIR"] == str(policy.session_tmp)
+    assert json.loads(kwargs["stdin_data"])["url"] == "https://example.invalid/hook"

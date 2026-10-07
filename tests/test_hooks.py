@@ -34,19 +34,20 @@ from mewcode.hooks import (
 # ---------------------------------------------------------------------------
 
 class TestLifecycleEvent:
-    def test_has_15_events(self):
-        assert len(LifecycleEvent) == 15
+    def test_has_16_events(self):
+        assert len(LifecycleEvent) == 16
 
     def test_string_comparison(self):
         assert LifecycleEvent.SESSION_START == "session_start"
         assert LifecycleEvent.PRE_TOOL_USE == "pre_tool_use"
+        assert LifecycleEvent.TOOL_CANCELLED == "tool_cancelled"
         assert LifecycleEvent.SHUTDOWN == "shutdown"
 
     def test_all_values(self):
         expected = {
             "session_start", "session_end",
             "turn_start", "turn_end",
-            "pre_tool_use", "post_tool_use",
+            "pre_tool_use", "post_tool_use", "tool_cancelled",
             "pre_send", "post_receive",
             "startup", "shutdown", "error", "compact",
             "permission_request", "file_change", "command_execute",
@@ -239,7 +240,7 @@ class TestCommandExecutor:
         calls = []
 
         class RecordingExecutor:
-            async def run(self, argv, *, policy, cwd, env, timeout):
+            async def run(self, argv, *, policy, cwd, env, timeout, stdin_data=None):
                 calls.append((tuple(argv), policy, cwd, env, timeout))
                 return ProcessResult(b"hooked", b"", 0)
 
@@ -350,7 +351,6 @@ class TestHttpExecutor:
         self, tmp_path
     ):
         import json
-        import stat
         from pathlib import Path
 
         from mewcode.hooks.executors import execute_action
@@ -358,22 +358,22 @@ class TestHttpExecutor:
 
         session_tmp = tmp_path / "session"
         session_tmp.mkdir()
-        payload_path: Path | None = None
+        received_payload = None
 
-        async def run(argv, *, policy, cwd, env, timeout):
-            nonlocal payload_path
+        async def run(argv, *, policy, cwd, env, timeout, stdin_data=None):
+            nonlocal received_payload
             from mewcode.hooks import executors
 
             assert argv[:2] == [__import__("sys").executable, "-I"]
             assert Path(argv[2]) == Path(executors.__file__).with_name(
                 "http_worker.py"
             ).resolve()
-            payload_path = Path(argv[3])
-            assert payload_path.parent == session_tmp
-            assert stat.S_IMODE(payload_path.stat().st_mode) == 0o600
-            assert json.loads(payload_path.read_text(encoding="utf-8"))["url"] == (
+            assert len(argv) == 3
+            received_payload = json.loads(stdin_data)
+            assert received_payload["url"] == (
                 "https://example.invalid/hook"
             )
+            assert not list(session_tmp.glob("http-hook-*.json"))
             assert policy.network_access is True
             assert cwd == tmp_path
             assert set(env) <= {"PATH", "TMPDIR", "TMP", "TEMP"}
@@ -404,7 +404,7 @@ class TestHttpExecutor:
             )
 
         assert result == ActionResult(output="HTTP 204: ok", success=True)
-        assert payload_path is not None and not payload_path.exists()
+        assert received_payload is not None
         mock_urlopen.assert_not_called()
 
     @pytest.mark.asyncio
