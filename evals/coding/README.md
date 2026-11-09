@@ -1,0 +1,143 @@
+# MewCode 编程任务评测适配器
+
+使用 SWE-bench Verified 的真实仓库问题，通过 MewCode 正常的 `-p` 入口生成代码改动，再交给官方测试程序验收。
+
+## 当前准备结果
+
+本机任务包在 `/root/mewcode-evals/coding/verified-35-v1/`。
+
+- 官方数据集为 `SWE-bench/SWE-bench_Verified`，来源 split 为 `test`。
+- 固定数据版本为 `78f471bf655a3137b2e8a75af1501690ec009ec3`。
+- 先按 `instance_id` 排序，再使用随机种子 42 打乱。前 5 题作为本地 `debug`，随后 30 题作为本地 `test`，两组题目互斥。这些是本项目划分，官方 Verified 原始数据全部属于 test。
+- 任务包同时保存当前 MewCode 源码和锁文件的快照。原始导出数据、快照、问题文本与评分数据的校验值用于识别配置漂移。
+- 已完成离线模拟验证和命令预览。本机准备时未发现 Docker CLI。
+
+## 数据与执行隔离
+
+| 文件或目录 | 用途 |
+| --- | --- |
+| `manifest.json` | 数据版本、抽样规则、任务编号、分组和代码快照校验值 |
+| `tasks/<instance_id>/prompt.txt` | 提供给 MewCode 的问题与执行要求 |
+| `build/` | MewCode 源码、锁文件和 Dockerfile，作为容器构建上下文 |
+| `evaluation.jsonl` | 官方完整任务记录，包含标准补丁及验收测试，仅由评分端读取 |
+
+每题从官方任务镜像构建 MewCode 执行镜像，保留仓库已有的测试依赖。MewCode 使用单独的 Python 3.12 环境。执行前重置到题目指定版本，并重建仓库的 Git 历史，移除上游后续提交的可见性。
+
+Agent 容器接收问题文件和专用模型配置。评分数据及宿主上的其他任务均保留在容器外。模型服务网络仍可访问，公开题目存在被模型预先见过的可能，应将结果表述为固定公开题集上的系统表现。
+
+## 1. 准备数据和源码快照
+
+适配器读取官方数据导出的 JSONL，完整字段应保留。可用独立的数据环境执行以下导出。
+
+```python
+import json
+from datasets import load_dataset
+
+revision = "78f471bf655a3137b2e8a75af1501690ec009ec3"
+dataset = load_dataset("SWE-bench/SWE-bench_Verified", revision=revision, split="test")
+with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
+    for row in dataset:
+        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+```
+
+在 `/root/mewcode` 中准备一个新的目录。
+
+```bash
+.venv/bin/python -m evals.coding.benchmark prepare \
+  --input /root/mewcode-evals/coding/verified-source.jsonl \
+  --output /root/mewcode-evals/coding/verified-35-v2 \
+  --revision 78f471bf655a3137b2e8a75af1501690ec009ec3
+```
+
+已有目录会被拒绝覆盖。中断的准备目录缺少最终 manifest，应使用新目录重新准备。当前代码或配置发生变化后，应重新生成源码快照并记录新版本。
+
+## 2. 预览运行
+
+此命令读取固定任务清单，打印分组、镜像和 Docker 客户端是否存在。连接 Docker 引擎的检查在实际执行前进行。
+
+```bash
+.venv/bin/python -m evals.coding.benchmark run \
+  --prepared /root/mewcode-evals/coding/verified-35-v1 \
+  --output /root/mewcode-evals/coding/debug-run-01
+```
+
+默认组为 `debug`。使用 `--split test` 可预览随后 30 题。默认预览的模型调用数为 0，输出运行目录仅在实际执行时创建。
+
+## 3. 后续执行入口
+
+实际运行需要 Docker CLI、可访问的 Docker daemon、构建时的网络连接，以及一个只包含单个服务的专用 `providers.yaml`。该文件应包含模型、服务地址、协议和 API key，并按 0600 权限保存。运行记录只保留服务的非密钥字段。
+
+以下命令带有 `--execute`，会启动真实 MewCode 并产生模型调用费用，应在运行预算和时间安排确认后使用。
+
+```bash
+.venv/bin/python -m evals.coding.benchmark run \
+  --prepared /root/mewcode-evals/coding/verified-35-v1 \
+  --output /root/mewcode-evals/coding/debug-run-01 \
+  --providers /absolute/path/providers.coding.yaml \
+  --timeout 600 --max-model-calls 50 \
+  --execute
+```
+
+每题串行执行，容器限制为 2 CPU、4 GiB 内存、1024 个进程。镜像构建超时为 1800 秒，模型任务时间上限单独计时。环境构建耗时与 Agent 执行耗时分开记录。
+
+评测固定使用 `bypassPermissions`，文件和进程隔离由一次性 Docker 容器提供。这组配置用于测量该权限条件下的编程能力。MewCode 权限和 Bubblewrap 的效果由原有 `evals/security/` 单独评测。
+
+超时后停止容器，收集可读取的日志并删除容器。该次预测记为空补丁。所有尝试，包括环境错误、模型错误、空补丁和超时，均保留在结果中。中断的运行可以在新输出目录重跑，保留原目录供复查。
+
+任务仓库重建 Git 历史时保留原有已跟踪文件清单，确保 `.gitignore` 匹配的已跟踪文件仍能进入基线和最终补丁。日志截断在 UTF-8 字符中间时，保留前面完整行的用量并标记 `partial_event_log`。缺少结束记录的正常退出进程归为 `event_log_error`。
+
+运行命令在环境错误、`event_log_error` 或容器清理失败时返回退出码 1，取消时返回 130。Agent 错误和超时分别记录在结果状态中，任务是否解决由官方评分确定。
+
+## 4. 导出与官方验收
+
+| 运行产物 | 内容 |
+| --- | --- |
+| `settings.json` | 数据、源码快照、模型、权限、预算和资源限制 |
+| `<instance_id>/record.json` | 执行状态、补丁、调用与用量统计、清理情况 |
+| `<instance_id>/events.jsonl` | 现有 MewCode 事件日志 |
+| `<instance_id>/agent.log` | Agent 终端输出 |
+| `<instance_id>/patch.diff` | 相对固定初始代码的完整改动，覆盖已提交、暂存、新增和删除文件 |
+| `predictions.jsonl` | 官方评分程序接收的 `instance_id`、`model_name_or_path`、`model_patch` |
+| `summary.json` | 计划题数、未执行题数、是否完整结束、执行状态分布、已记录 Token 与调用数、耗时中位数 |
+
+`completed` 表示进程正常结束且事件日志有结束记录。问题解决数量由独立的官方验收报告给出，执行汇总中的 `resolved` 在评分前为 `null`。
+
+评分依赖 `swebench`，建议安装在单独的评分环境中。官方当前接口支持以本地 JSONL 作为任务来源，因此验收使用准备时冻结的 `evaluation.jsonl`。
+
+下面命令先输出官方评分命令供查看。
+
+```bash
+.venv/bin/python -m evals.coding.benchmark grade \
+  --prepared /root/mewcode-evals/coding/verified-35-v1 \
+  --predictions /root/mewcode-evals/coding/debug-run-01/predictions.jsonl \
+  --python /absolute/path/grader-venv/bin/python \
+  --run-id mewcode-debug-01
+```
+
+后续执行评分时追加 `--execute`。换补丁或重跑时使用新的 `run-id`，避免复用官方评分缓存。应保留官方 `report.json`、`test_output.txt` 与执行日志，单独检查环境错误。报告固定 30 题结果时分母保持为 30，同时列出环境失败和其他失败数量。
+
+## 指标范围
+
+- 当前事件日志的模型用量范围为主 Agent。题目提示要求主 Agent 执行，若实际派生子 Agent，其模型用量仍需额外汇总。
+- 缺失日志的用量为 `null`。汇总同时报告 `tasks_with_usage`，部分日志的数字只能作为已记录用量。
+- 费用字段保留为 `null`，费用应结合运行时服务价目表与缓存用量另行计算。
+- SWE-bench 主要验证缺陷修复。功能开发、上下文压缩和中断恢复需要相应任务及单项对照，后续分别建立。
+- 首轮 5 题用于调通，30 题在配置冻结后用于最终报告。输出应标明“Verified 固定 30 题子集”。
+
+## 离线验证
+
+```bash
+.venv/bin/python -m pytest tests/test_coding_eval.py tests/test_events_jsonl.py -q
+.venv/bin/python -m ruff check evals/coding
+```
+
+测试使用合成任务、本地 Git 仓库和模拟 Docker 返回值，检查命令入口、数据隔离、漂移校验、完整补丁、超时清理、失败题保留和统计口径。补丁测试覆盖被忽略的已跟踪文件，以及带空格、换行、方括号和前导连字符的文件名；异常测试覆盖截断的 UTF-8 日志、清理失败和命令退出码。
+
+## 上游参考
+
+任务定义及验收格式采用 SWE-bench 官方文档。Docker 任务镜像命名和 `BASH_ENV=/root/.bashrc` 的测试环境约定参考 mini-SWE-agent 的官方运行配置。本目录的批量适配代码为 MewCode 实现。
+
+- [SWE-bench Verified](https://www.swebench.com/verified.html)
+- [数据字段](https://www.swebench.com/SWE-bench/guides/datasets/)
+- [官方评分流程及结果解释](https://www.swebench.com/SWE-bench/guides/evaluation/)
+- [mini-SWE-agent 批量运行](https://mini-swe-agent.com/latest/usage/swebench/)

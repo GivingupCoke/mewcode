@@ -1,0 +1,540 @@
+"""Offline contracts for the coding benchmark adapter. No model calls or Docker."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from evals.coding import benchmark as bench
+
+
+def rows(count=8):
+    return [
+        {
+            "instance_id": f"example__repo-{i}",
+            "repo": "example/repo",
+            "base_commit": "a" * 40,
+            "problem_statement": f"Fix issue {i} with a regression test.",
+            "patch": "SECRET_SOLUTION",
+            "test_patch": "SECRET_ACCEPTANCE_TEST",
+            "hints_text": "SECRET_HINT",
+            "FAIL_TO_PASS": ["hidden_test"],
+            "PASS_TO_PASS": ["existing_test"],
+        }
+        for i in range(count)
+    ]
+
+
+@pytest.fixture
+def prepared(tmp_path):
+    source = tmp_path / "dataset.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows()))
+    code = tmp_path / "source"
+    (code / "mewcode").mkdir(parents=True)
+    (code / "mewcode" / "__init__.py").write_text("# fixture\n")
+    (code / "pyproject.toml").write_text("# fixture\n")
+    (code / "uv.lock").write_text("# fixture\n")
+    target = tmp_path / "prepared"
+    bench.prepare(
+        source,
+        target,
+        source_root=code,
+        revision="b" * 40,
+        debug_count=2,
+        test_count=4,
+        seed=42,
+    )
+    return target
+
+
+def test_prepare_selects_disjoint_reproducible_tasks(prepared, tmp_path):
+    manifest = bench.load_manifest(prepared)
+    assert len(manifest["tasks"]) == 6
+    assert len({task["instance_id"] for task in manifest["tasks"]}) == 6
+    assert [task["split"] for task in manifest["tasks"]].count("debug") == 2
+    assert len(list(bench.selected(manifest, "test"))) == 4
+    second = tmp_path / "second"
+    bench.prepare(
+        tmp_path / "dataset.jsonl",
+        second,
+        source_root=tmp_path / "source",
+        revision="b" * 40,
+        debug_count=2,
+        test_count=4,
+        seed=42,
+    )
+    assert bench.load_manifest(second)["tasks"] == manifest["tasks"]
+
+
+def test_agent_inputs_and_build_context_exclude_answers(prepared):
+    manifest = bench.load_manifest(prepared)
+    assert "SECRET" not in json.dumps(manifest)
+    for path in (prepared / "tasks").glob("*/prompt.txt"):
+        assert "SECRET" not in path.read_text()
+    assert "SECRET_SOLUTION" in (prepared / "evaluation.jsonl").read_text()
+    assert not (prepared / "build" / "evaluation.jsonl").exists()
+    assert not (prepared / "build" / "tasks").exists()
+
+
+def test_preparation_refuses_overwrite(prepared, tmp_path):
+    with pytest.raises(FileExistsError):
+        bench.prepare(
+            tmp_path / "dataset.jsonl",
+            prepared,
+            source_root=tmp_path / "source",
+            revision="b" * 40,
+            debug_count=2,
+            test_count=4,
+            seed=42,
+        )
+
+
+def test_prepare_cli_freezes_the_same_tasks(prepared, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(bench, "SOURCE_ROOT", tmp_path / "source")
+    output = tmp_path / "cli-prepared"
+    assert (
+        bench.main(
+            [
+                "prepare",
+                "--input",
+                str(tmp_path / "dataset.jsonl"),
+                "--output",
+                str(output),
+                "--revision",
+                "b" * 40,
+                "--debug-count",
+                "2",
+                "--test-count",
+                "4",
+                "--seed",
+                "42",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {"prepared": str(output), "tasks": 6}
+    assert (
+        bench.load_manifest(output)["tasks"] == bench.load_manifest(prepared)["tasks"]
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("instance_id", "../../escape"),
+        ("base_commit", "main; touch bad"),
+        ("image", "image --privileged"),
+        ("problem_statement", ""),
+    ],
+)
+def test_rejects_bad_task_metadata(tmp_path, field, value):
+    row = rows(1)[0]
+    row[field] = value
+    with pytest.raises(ValueError):
+        bench.public_task(row, "debug")
+
+
+def test_duplicate_ids_rejected_before_writing(tmp_path):
+    source = tmp_path / "duplicate.jsonl"
+    source.write_text("\n".join(json.dumps(row) for row in rows(1) * 2))
+    target = tmp_path / "out"
+    with pytest.raises(ValueError, match="duplicate"):
+        bench.prepare(
+            source,
+            target,
+            source_root=tmp_path,
+            revision="b" * 40,
+            debug_count=1,
+            test_count=1,
+            seed=42,
+        )
+    assert not target.exists()
+
+
+def test_dry_run_cli_never_starts_process(prepared, tmp_path, monkeypatch, capsys):
+    def unexpected(*args, **kwargs):
+        pytest.fail("dry run executed a process")
+
+    monkeypatch.setattr(bench.subprocess, "run", unexpected)
+    output = tmp_path / "run"
+    assert (
+        bench.main(["run", "--prepared", str(prepared), "--output", str(output)]) == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["execute"] is False
+    assert len(plan["tasks"]) == 2
+    assert not output.exists()
+
+
+def test_grading_is_preview_only_and_uses_frozen_dataset(
+    prepared, tmp_path, monkeypatch, capsys
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("grade preview executed a process")
+
+    monkeypatch.setattr(bench.subprocess, "run", unexpected)
+    predictions = tmp_path / "predictions.jsonl"
+    predictions.write_text("")
+    assert (
+        bench.main(
+            [
+                "grade",
+                "--prepared",
+                str(prepared),
+                "--predictions",
+                str(predictions),
+                "--split",
+                "test",
+                "--run-id",
+                "offline-preview",
+            ]
+        )
+        == 0
+    )
+    command = json.loads(capsys.readouterr().out)["command"]
+    assert str(prepared / "evaluation.jsonl") in command
+    assert "swebench.harness.run_evaluation" in command
+    assert len(command[command.index("--instance_ids") + 1 :]) == 4
+
+
+def test_patch_includes_new_deleted_staged_and_committed_files(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "user.name", "Fixture")
+    (tmp_path / "old.py").write_text("old = 1\n")
+    (tmp_path / "gone.py").write_text("gone = 1\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    tree = git("write-tree")
+    (tmp_path / "old.py").write_text("old = 2\n")
+    git("add", ".")
+    git("commit", "-qm", "agent committed a fix")
+    (tmp_path / "gone.py").unlink()
+    (tmp_path / "new.py").write_text("new = 1\n")
+    (tmp_path / ".mewcode").mkdir()
+    (tmp_path / ".mewcode" / "private.json").write_text("private state")
+    patch = subprocess.check_output(
+        ["bash", "-c", bench.patch_script(tree)], cwd=tmp_path, text=True
+    )
+    assert "+old = 2" in patch
+    assert "new file mode" in patch
+    assert "deleted file mode" in patch
+    assert "private" not in patch
+
+
+def test_parse_partial_events_preserves_usage_and_missing_end(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "type": "model_call",
+                "input_tokens": 12,
+                "cache_read_tokens": 3,
+                "output_tokens": 2,
+            }
+        )
+        + "\n"
+        '{"type": "unfinished"'
+    )
+    record = bench.event_metrics(path)
+    assert record["model_calls"] == 1
+    assert record["usage"]["input_tokens"] == 12
+    assert record["run_end_present"] is False
+    assert record["usage_scope"] == "main_agent_only"
+
+
+def test_missing_events_are_unknown_not_zero(tmp_path):
+    assert bench.event_metrics(tmp_path / "missing")["usage"] is None
+
+
+def test_summarize_keeps_failures_and_does_not_claim_resolved():
+    summary = bench.summarize(
+        [
+            {"instance_id": "a", "status": "completed", "patch": "fix"},
+            {"instance_id": "b", "status": "timeout", "patch": ""},
+            {"instance_id": "c", "status": "environment_error", "patch": ""},
+        ]
+    )
+    assert summary["tasks"] == 3
+    assert summary["statuses"]["timeout"] == 1
+    assert summary["resolved"] is None
+
+
+def test_summary_keeps_planned_denominator_after_interruption():
+    summary = bench.summarize(
+        [
+            {"instance_id": "a", "status": "completed", "patch": "fix"},
+        ],
+        planned_tasks=30,
+    )
+    assert summary["planned_tasks"] == 30
+    assert summary["unattempted_tasks"] == 29
+    assert summary["run_complete"] is False
+
+
+@pytest.mark.parametrize(
+    "name", ["evaluation.jsonl", "tasks/example__repo-3/prompt.txt"]
+)
+def test_frozen_inputs_reject_edits(prepared, name):
+    path = prepared / name
+    if not path.exists():
+        path = next((prepared / "tasks").glob("*/prompt.txt"))
+    path.write_text(path.read_text() + "modified")
+    with pytest.raises(ValueError, match="modified"):
+        bench.load_manifest(prepared)
+
+
+@pytest.mark.parametrize(
+    "mode,status",
+    [
+        ("success", "completed"),
+        ("timeout", "timeout"),
+        ("error", "agent_error"),
+        ("setup_error", "environment_error"),
+        ("truncated_log", "event_log_error"),
+        ("cleanup_error", "completed"),
+    ],
+)
+def test_container_execution_exports_results_and_cleans_up(
+    prepared, tmp_path, monkeypatch, mode, status
+):
+    task = bench.load_manifest(prepared)["tasks"][0]
+    output = tmp_path / "run"
+    output.mkdir()
+    providers = tmp_path / "providers.yaml"
+    providers.write_text("fixture, never read by a real model")
+    commands = []
+
+    def fake_docker(command, **kwargs):
+        commands.append(command)
+        if command[1] == "rm" and mode == "cleanup_error":
+            return subprocess.CompletedProcess(command, 1)
+        if "runpy.run_module('mewcode',run_name='__main__')" in command[-1]:
+            assert command[:2] == ["docker", "exec"]
+            assert "bypassPermissions" in command[-1]
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 1 if mode == "error" else 0)
+        if command[1] == "exec" and "git write-tree" in command[-1]:
+            if mode == "setup_error":
+                raise subprocess.CalledProcessError(1, command)
+            return subprocess.CompletedProcess(command, 0, stdout="c" * 40 + "\n")
+        if command[1] == "exec" and "git diff --binary" in command[-1]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="diff --git a/a.py b/a.py\n"
+            )
+        if command[1] == "cp" and command[2].endswith(":/tmp/mewcode-events.jsonl"):
+            if mode == "truncated_log":
+                Path(command[3]).write_bytes(
+                    b'{"type":"model_call","input_tokens":12}\n'
+                    b'{"type":"error","message":"\xe4\xb8'
+                )
+            else:
+                Path(command[3]).write_text(
+                    json.dumps(
+                        {
+                            "type": "run_end",
+                            "status": "ok",
+                            "usage": {"input_tokens": 10},
+                        }
+                    )
+                    + "\n"
+                )
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    record = bench.run_task(
+        task,
+        prepared,
+        output,
+        providers=providers,
+        image="fixture",
+        timeout=10,
+        max_calls=3,
+    )
+    assert record["status"] == status
+    assert any(command[1:3] == ["rm", "-f"] for command in commands)
+    if mode == "timeout":
+        assert any(command[1] == "stop" for command in commands)
+        assert record["patch"] == ""
+    if mode == "success":
+        assert record["patch"].startswith("diff --git")
+    if mode == "truncated_log":
+        assert record["usage"]["input_tokens"] == 12
+        assert record["partial_event_log"] is True
+    if mode == "cleanup_error":
+        assert "removal failed" in record["cleanup_error"]
+        assert bench.summarize([record])["cleanup_errors"] == 1
+    assert (output / task["instance_id"] / "record.json").exists()
+    assert not any("evaluation.jsonl" in str(command) for command in commands)
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "generated.py",
+        "generated name.py",
+        "generated\nname.py",
+        "generated[1].py",
+        "-generated.py",
+    ],
+)
+def test_container_baseline_preserves_tracked_ignored_files(
+    prepared, tmp_path, monkeypatch, filename
+):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    real_run = subprocess.run
+
+    def git(*args):
+        return real_run(
+            ["git", *args], cwd=repository, text=True, capture_output=True, check=True
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "user.name", "Fixture")
+    (repository / ".gitignore").write_text("*.py\n")
+    (repository / filename).write_text("value = 1\n")
+    git("add", ".gitignore")
+    git("add", "-f", "--", filename)
+    git("commit", "-qm", "base")
+    task = dict(
+        bench.load_manifest(prepared)["tasks"][0], base_commit=git("rev-parse", "HEAD")
+    )
+    output = tmp_path / "run"
+    output.mkdir()
+
+    def fake_docker(command, **kwargs):
+        if command[1] == "exec" and "git write-tree" in command[-1]:
+            return real_run(
+                ["bash", "-c", command[-1]],
+                cwd=repository,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+        if "runpy.run_module('mewcode',run_name='__main__')" in command[-1]:
+            (repository / filename).write_text("value = 2\n")
+        if command[1] == "exec" and "git diff --binary" in command[-1]:
+            return real_run(
+                ["bash", "-c", command[-1]],
+                cwd=repository,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+        if command[1] == "cp" and command[2].endswith(":/tmp/mewcode-events.jsonl"):
+            Path(command[3]).write_text('{"type":"run_end","status":"ok"}\n')
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    record = bench.run_task(
+        task,
+        prepared,
+        output,
+        providers=tmp_path / "provider",
+        image="fixture",
+        timeout=10,
+        max_calls=3,
+    )
+    assert record["status"] == "completed"
+    assert "-value = 1" in record["patch"]
+    assert "+value = 2" in record["patch"]
+
+
+@pytest.mark.parametrize(
+    "statuses,cleanup_errors,exit_code",
+    [
+        ({"completed": 2}, 0, 0),
+        ({"completed": 2}, 1, 1),
+        ({"environment_error": 1}, 0, 1),
+        ({"event_log_error": 1}, 0, 1),
+        ({"cancelled": 1}, 0, 130),
+    ],
+)
+def test_run_cli_reports_execution_failures(
+    prepared, tmp_path, monkeypatch, statuses, cleanup_errors, exit_code
+):
+    monkeypatch.setattr(
+        bench,
+        "run",
+        lambda *args, **kwargs: {
+            "statuses": statuses,
+            "cleanup_errors": cleanup_errors,
+        },
+    )
+    assert (
+        bench.main(
+            [
+                "run",
+                "--prepared",
+                str(prepared),
+                "--output",
+                str(tmp_path / "run"),
+                "--providers",
+                str(tmp_path / "provider"),
+                "--execute",
+            ]
+        )
+        == exit_code
+    )
+
+
+def test_batch_keeps_build_failures_in_predictions(prepared, tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "check_runtime", lambda path: {"model": "fixture"})
+
+    def failed_build(command, **kwargs):
+        assert command[:2] == ["docker", "build"]
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(bench.subprocess, "run", failed_build)
+    output = tmp_path / "run"
+    summary = bench.run(
+        prepared,
+        output,
+        split="debug",
+        providers=tmp_path / "provider",
+        timeout=1,
+        max_calls=1,
+    )
+    predictions = [
+        json.loads(line)
+        for line in (output / "predictions.jsonl").read_text().splitlines()
+    ]
+    assert len(predictions) == 2
+    assert summary["statuses"] == {"environment_error": 2}
+    assert all(row["model_patch"] == "" for row in predictions)
+    assert summary["resolved"] is None
+
+
+def test_batch_cancellation_retains_record_and_remaining_count(
+    prepared, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(bench, "check_runtime", lambda path: {"model": "fixture"})
+
+    def cancelled(command, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(bench.subprocess, "run", cancelled)
+    output = tmp_path / "run"
+    summary = bench.run(
+        prepared,
+        output,
+        split="debug",
+        providers=tmp_path / "provider",
+        timeout=1,
+        max_calls=1,
+    )
+    assert summary["statuses"] == {"cancelled": 1}
+    assert summary["planned_tasks"] == 2
+    assert summary["unattempted_tasks"] == 1
+    assert summary["run_complete"] is False
+    assert len((output / "predictions.jsonl").read_text().splitlines()) == 1

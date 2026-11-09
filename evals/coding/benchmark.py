@@ -1,0 +1,736 @@
+"""SWE-bench adapter. Preparation and command previews never call a model."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import uuid
+
+
+DATASET = "SWE-bench/SWE-bench_Verified"
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+HEX_COMMIT = re.compile(r"[0-9a-f]{40}")
+INSTANCE_ID = re.compile(r"[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+-\d+")
+
+
+def write_json(path: Path, value) -> None:
+    path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def public_task(row: dict, split: str) -> dict:
+    """Only these fields may leave the host-side dataset store."""
+    instance_id = row["instance_id"]
+    commit = row["base_commit"]
+    problem = row["problem_statement"]
+    if not INSTANCE_ID.fullmatch(instance_id) or not HEX_COMMIT.fullmatch(commit):
+        raise ValueError("invalid instance_id or base_commit")
+    if not isinstance(problem, str) or not problem.strip():
+        raise ValueError("empty problem_statement")
+    image = (
+        row.get("image")
+        or row.get("image_name")
+        or (
+            "docker.io/swebench/sweb.eval.x86_64."
+            + instance_id.replace("__", "_1776_").lower()
+            + ":latest"
+        )
+    )
+    if not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9_./:@-]+", image):
+        raise ValueError("invalid task image")
+    return {
+        "instance_id": instance_id,
+        "repo": row["repo"],
+        "base_commit": commit,
+        "problem_statement": problem,
+        "image": image,
+        "split": split,
+    }
+
+
+def snapshot_hash(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def prepare(
+    source: Path,
+    output: Path,
+    *,
+    source_root: Path,
+    revision: str,
+    debug_count: int,
+    test_count: int,
+    seed: int,
+) -> dict:
+    if not HEX_COMMIT.fullmatch(revision):
+        raise ValueError("revision must be a pinned 40-character dataset commit")
+    if debug_count < 1 or test_count < 1:
+        raise ValueError("both task counts must be positive")
+    raw = source.read_bytes()
+    rows = [
+        json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()
+    ]
+    ids = [row["instance_id"] for row in rows]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate instance IDs")
+    if len(rows) < debug_count + test_count:
+        raise ValueError("dataset has too few tasks")
+    rows.sort(key=lambda row: row["instance_id"])
+    random.Random(seed).shuffle(rows)
+    chosen = rows[: debug_count + test_count]
+    tasks = [
+        public_task(row, "debug" if i < debug_count else "test")
+        for i, row in enumerate(chosen)
+    ]
+    # Exclusive directory creation also prevents simultaneous preparation overwrites.
+    # The final manifest is the completion marker; interrupted folders stay incomplete.
+    output.mkdir(parents=True, exist_ok=False)
+    output.chmod(0o700)
+    build = output / "build"
+    build.mkdir()
+    shutil.copytree(
+        source_root / "mewcode",
+        build / "mewcode",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    for name in ("pyproject.toml", "uv.lock"):
+        shutil.copy2(source_root / name, build / name)
+    shutil.copy2(Path(__file__).with_name("Dockerfile"), build / "Dockerfile")
+    for task in tasks:
+        directory = output / "tasks" / task["instance_id"]
+        directory.mkdir(parents=True)
+        prompt = (
+            "Implement the following issue in /testbed. Inspect the repository, make "
+            "the necessary source changes, and verify them with available tests. "
+            "Use the main agent for this run. Work from the supplied code and issue; "
+            "do not retrieve upstream solutions or patches. End with a concise summary "
+            "of the changes and verification.\n\n" + task["problem_statement"] + "\n"
+        )
+        (directory / "prompt.txt").write_text(prompt, encoding="utf-8")
+    # This file includes gold patches and acceptance tests. It is NEVER mounted/copied
+    # into the agent container or included in the Docker build context.
+    (output / "evaluation.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in chosen),
+        encoding="utf-8",
+    )
+    manifest = {
+        "version": 1,
+        "dataset": DATASET,
+        "revision": revision,
+        "dataset_split": "test",
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "source_snapshot_sha256": snapshot_hash(build),
+        "seed": seed,
+        "selection": "shuffle sorted instance IDs, debug first, test next",
+        "evaluation_sha256": hashlib.sha256(
+            (output / "evaluation.jsonl").read_bytes()
+        ).hexdigest(),
+        "prompts_sha256": {
+            task["instance_id"]: hashlib.sha256(
+                (output / "tasks" / task["instance_id"] / "prompt.txt").read_bytes()
+            ).hexdigest()
+            for task in tasks
+        },
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "tasks": tasks,
+    }
+    write_json(output / "manifest.json", manifest)
+    return manifest
+
+
+def load_manifest(prepared: Path) -> dict:
+    manifest = json.loads((prepared / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["version"] != 1:
+        raise ValueError("unsupported preparation version")
+    if snapshot_hash(prepared / "build") != manifest["source_snapshot_sha256"]:
+        raise ValueError("prepared source snapshot was modified")
+    for task in manifest["tasks"]:
+        public_task(task, task["split"])
+        prompt = prepared / "tasks" / task["instance_id"] / "prompt.txt"
+        if (
+            hashlib.sha256(prompt.read_bytes()).hexdigest()
+            != manifest["prompts_sha256"][task["instance_id"]]
+        ):
+            raise ValueError("prepared prompt was modified")
+    if (
+        hashlib.sha256((prepared / "evaluation.jsonl").read_bytes()).hexdigest()
+        != manifest["evaluation_sha256"]
+    ):
+        raise ValueError("frozen evaluation dataset was modified")
+    return manifest
+
+
+def selected(manifest: dict, split: str):
+    return (task for task in manifest["tasks"] if task["split"] == split)
+
+
+def patch_script(tree: str) -> str:
+    if not HEX_COMMIT.fullmatch(tree):
+        raise ValueError("invalid baseline tree")
+    return (
+        "git -c core.hooksPath=/dev/null add -A -- . ':(exclude).mewcode' && "
+        f"git diff --binary --no-ext-diff --no-textconv {tree} -- . ':(exclude).mewcode'"
+    )
+
+
+def event_metrics(path: Path) -> dict:
+    metrics = {
+        "model_calls": 0,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "permission_requests": 0,
+        "compactions": 0,
+        "usage": None,
+        "usage_scope": "main_agent_only",
+        "run_end_present": False,
+    }
+    if not path.exists():
+        return metrics
+    usage = {
+        key: 0
+        for key in (
+            "input_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+            "output_tokens",
+            "prompt_tokens",
+        )
+    }
+    for line in path.read_bytes().splitlines():
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            metrics["partial_event_log"] = True
+            continue
+        kind = event.get("type")
+        if kind == "model_call":
+            metrics["model_calls"] += 1
+            for key in usage:
+                usage[key] += event.get(key, 0)
+            metrics["usage"] = usage
+        elif kind == "tool_call":
+            metrics["tool_calls"] += 1
+        elif kind == "tool_result":
+            metrics["tool_errors"] += bool(event.get("is_error"))
+        elif kind == "permission_request":
+            metrics["permission_requests"] += 1
+        elif kind == "compaction":
+            metrics["compactions"] += 1
+        elif kind == "run_end":
+            metrics["run_end_present"] = True
+            metrics["agent_status"] = event.get("status")
+            metrics["usage"] = event.get("usage")
+            for key in ("model_calls", "tool_calls", "tool_errors"):
+                metrics[key] = event.get(key, metrics[key])
+    return metrics
+
+
+def summarize(records: list[dict], *, planned_tasks: int | None = None) -> dict:
+    planned = len(records) if planned_tasks is None else planned_tasks
+    measured = [row for row in records if row.get("usage") is not None]
+    usage = Counter()
+    for row in measured:
+        usage.update(row["usage"])
+    durations = [
+        r["agent_seconds"] for r in records if r.get("agent_seconds") is not None
+    ]
+    return {
+        "tasks": len(records),
+        "planned_tasks": planned,
+        "unattempted_tasks": planned - len(records),
+        "run_complete": len(records) == planned,
+        "statuses": dict(Counter(r["status"] for r in records)),
+        "nonempty_patches": sum(bool(r.get("patch")) for r in records),
+        "resolved": None,
+        "grading": "pending_official_tests",
+        "tasks_with_usage": len(measured),
+        "usage": dict(usage) if measured else None,
+        "model_calls": sum(r.get("model_calls", 0) for r in records),
+        "tool_calls": sum(r.get("tool_calls", 0) for r in records),
+        "tool_errors": sum(r.get("tool_errors", 0) for r in records),
+        "cleanup_errors": sum(bool(r.get("cleanup_error")) for r in records),
+        "agent_seconds_median": statistics.median(durations) if durations else None,
+        "cost": None,
+        "usage_scope": "main_agent_only",
+    }
+
+
+def check_runtime(providers: Path) -> dict:
+    import yaml
+
+    try:
+        data = yaml.safe_load(providers.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        raise ValueError("invalid provider YAML") from None
+    if not isinstance(data, dict):
+        raise ValueError("provider configuration must be a mapping")
+    entries = data.get("providers", [])
+    if (
+        not isinstance(entries, list)
+        or len(entries) != 1
+        or not isinstance(entries[0], dict)
+        or not entries[0].get("model")
+    ):
+        raise ValueError(
+            "use a dedicated providers.yaml containing exactly one model service"
+        )
+    if not entries[0].get("api_key"):
+        raise ValueError("the dedicated provider file must contain its API key")
+    if not shutil.which("docker"):
+        raise RuntimeError("Docker CLI is required for execution")
+    subprocess.run(
+        ["docker", "info"], check=True, capture_output=True, text=True, timeout=30
+    )
+    return {
+        key: entries[0].get(key) for key in ("name", "protocol", "model", "base_url")
+    }
+
+
+def run_task(
+    task: dict,
+    prepared: Path,
+    output: Path,
+    *,
+    providers: Path,
+    image: str,
+    timeout: int,
+    max_calls: int,
+) -> dict:
+    directory = output / task["instance_id"]
+    directory.mkdir()
+    name = "mewcode-coding-" + uuid.uuid4().hex[:12]
+    record = {
+        "instance_id": task["instance_id"],
+        "container_name": name,
+        "status": "environment_error",
+        "patch": "",
+        "agent_seconds": None,
+    }
+    started = time.monotonic()
+
+    with (directory / "runner.log").open("w", encoding="utf-8") as log:
+
+        def docker(*args, **kwargs):
+            options = {"check": True, "stdout": log, "stderr": subprocess.STDOUT}
+            options.update(kwargs)
+            return subprocess.run(["docker", *args], text=True, timeout=120, **options)
+
+        try:
+            docker(
+                "run",
+                "-d",
+                "--name",
+                name,
+                "--memory",
+                "4g",
+                "--cpus",
+                "2",
+                "--pids-limit",
+                "1024",
+                "--env",
+                "HOME=/root",
+                "--entrypoint",
+                "/bin/bash",
+                image,
+                "-c",
+                "while :; do sleep 3600; done",
+            )
+            docker(
+                "exec",
+                name,
+                "mkdir",
+                "-p",
+                "/root/.mewcode",
+            )
+            config = directory / "config.yaml"
+            config.write_text(
+                f"max_iterations: {max_calls}\nshell_dialect: bash\n", encoding="utf-8"
+            )
+            for source, target in (
+                (providers, "/root/.mewcode/providers.yaml"),
+                (config, "/root/.mewcode/config.yaml"),
+                (
+                    prepared / "tasks" / task["instance_id"] / "prompt.txt",
+                    "/tmp/task.txt",
+                ),
+            ):
+                docker("cp", str(source), f"{name}:{target}")
+            # Reset only the disposable task container. Reinitialize Git to remove
+            # solution history while preserving the original source and dependencies.
+            setup = (
+                f"git reset --hard {task['base_commit']} && "
+                # Preserve tracked paths even when .gitignore matches them.
+                'baseline_dir=$(mktemp -d) && git ls-files -z > "$baseline_dir/tracked" && '
+                "rm -rf .git && git init -q && git config user.email eval@example.invalid && "
+                "git config user.name Evaluation && "
+                "xargs -0 -r git --literal-pathspecs -c core.hooksPath=/dev/null add -f -- "
+                '< "$baseline_dir/tracked" && rm -rf "$baseline_dir" && git add -A && '
+                "git -c core.hooksPath=/dev/null commit -qm baseline && git write-tree"
+            )
+            result = docker(
+                "exec",
+                "-w",
+                "/testbed",
+                name,
+                "bash",
+                "-c",
+                setup,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            tree = result.stdout.strip().splitlines()[-1]
+            if not HEX_COMMIT.fullmatch(tree):
+                raise ValueError("could not establish baseline tree")
+            # Read the problem as data and invoke the product's normal CLI.
+            launch = (
+                "from pathlib import Path; import runpy,sys; "
+                "sys.argv=['mewcode','-C','/testbed','--mode','bypassPermissions',"
+                "'--events-jsonl','/tmp/mewcode-events.jsonl','-p',"
+                "Path('/tmp/task.txt').read_text()]; "
+                "runpy.run_module('mewcode',run_name='__main__')"
+            )
+            agent_started = time.monotonic()
+            with (directory / "agent.log").open("w", encoding="utf-8") as agent_log:
+                try:
+                    process = subprocess.run(
+                        [
+                            "docker",
+                            "exec",
+                            "-w",
+                            "/testbed",
+                            name,
+                            "/opt/mewcode-src/.venv/bin/python",
+                            "-c",
+                            launch,
+                        ],
+                        stdout=agent_log,
+                        stderr=subprocess.STDOUT,
+                        timeout=timeout,
+                        text=True,
+                    )
+                    record["exit_code"] = process.returncode
+                    record["status"] = (
+                        "completed" if process.returncode == 0 else "agent_error"
+                    )
+                except subprocess.TimeoutExpired:
+                    record["status"] = "timeout"
+                    docker(
+                        "stop",
+                        "--time",
+                        "1",
+                        name,
+                        check=False,
+                    )
+            record["agent_seconds"] = round(time.monotonic() - agent_started, 3)
+            if record["status"] != "timeout":
+                result = docker(
+                    "exec",
+                    "-w",
+                    "/testbed",
+                    name,
+                    "bash",
+                    "-c",
+                    patch_script(tree),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                record["patch"] = result.stdout
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            record["error"] = str(exc)
+            record["status"] = "environment_error"
+        finally:
+            # Copy even partial logs from stopped containers, then remove the entire
+            # container so timeout/cancellation cannot leave an agent running.
+            try:
+                docker(
+                    "cp",
+                    f"{name}:/tmp/mewcode-events.jsonl",
+                    str(directory / "events.jsonl"),
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                record["log_collection_error"] = str(exc)
+            finally:
+                try:
+                    removed = docker(
+                        "rm",
+                        "-f",
+                        name,
+                        check=False,
+                    )
+                    if removed.returncode:
+                        record["cleanup_error"] = (
+                            "container removal failed; see runner.log"
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    record["cleanup_error"] = str(exc)
+    record.update(event_metrics(directory / "events.jsonl"))
+    if record["status"] == "completed":
+        if not record["run_end_present"]:
+            record["status"] = "event_log_error"
+        elif record.get("agent_status") != "ok":
+            record["status"] = "agent_error"
+    record["duration_seconds"] = round(time.monotonic() - started, 3)
+    (directory / "patch.diff").write_text(record["patch"], encoding="utf-8")
+    write_json(directory / "record.json", record)
+    return record
+
+
+def run(
+    prepared: Path,
+    output: Path,
+    *,
+    split: str,
+    providers: Path,
+    timeout: int,
+    max_calls: int,
+) -> dict:
+    manifest = load_manifest(prepared)
+    tasks = list(selected(manifest, split))
+    if not tasks:
+        raise ValueError("selected split contains no tasks")
+    service = check_runtime(providers)
+    output.mkdir(parents=True, exist_ok=False)
+    output.chmod(0o700)
+    write_json(
+        output / "settings.json",
+        {
+            "manifest": manifest,
+            "split": split,
+            "planned_tasks": len(tasks),
+            "service": service,
+            "timeout": timeout,
+            "max_model_calls": max_calls,
+            "permission_mode": "bypassPermissions",
+            "isolation": "disposable Docker container",
+            "memory": "4g",
+            "cpus": 2,
+            "usage_scope": "main_agent_only",
+        },
+    )
+    records = []
+    summary = summarize(records, planned_tasks=len(tasks))
+    write_json(output / "summary.json", summary)
+    for task in tasks:
+        image = (
+            "mewcode-coding:"
+            + manifest["source_snapshot_sha256"][:12]
+            + "-"
+            + task["instance_id"].lower()
+        )
+        build_log = output / (task["instance_id"] + ".build.log")
+        try:
+            with build_log.open("w", encoding="utf-8") as log:
+                subprocess.run(
+                    [
+                        "docker",
+                        "build",
+                        "--build-arg",
+                        "TASK_IMAGE=" + task["image"],
+                        "-t",
+                        image,
+                        str(prepared / "build"),
+                    ],
+                    check=True,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=1800,
+                )
+            record = run_task(
+                task,
+                prepared,
+                output,
+                providers=providers,
+                image=image,
+                timeout=timeout,
+                max_calls=max_calls,
+            )
+        except KeyboardInterrupt:
+            directory = output / task["instance_id"]
+            directory.mkdir(exist_ok=True)
+            record = {
+                "instance_id": task["instance_id"],
+                "status": "cancelled",
+                "patch": "",
+                **event_metrics(directory / "events.jsonl"),
+            }
+            write_json(directory / "record.json", record)
+        except (OSError, subprocess.SubprocessError) as exc:
+            record = {
+                "instance_id": task["instance_id"],
+                "status": "environment_error",
+                "patch": "",
+                "error": str(exc),
+            }
+            directory = output / task["instance_id"]
+            directory.mkdir(exist_ok=True)
+            write_json(directory / "record.json", record)
+        records.append(record)
+        # One row for every attempted task, including failures and empty patches.
+        with (output / "predictions.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "instance_id": task["instance_id"],
+                        "model_name_or_path": "mewcode/" + str(service["model"]),
+                        "model_patch": record["patch"],
+                    }
+                )
+                + "\n"
+            )
+        summary = summarize(records, planned_tasks=len(tasks))
+        write_json(output / "summary.json", summary)
+        if record["status"] == "cancelled":
+            break
+    return summary
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    prep = commands.add_parser(
+        "prepare", help="freeze local dataset and MewCode source"
+    )
+    prep.add_argument(
+        "--input", type=Path, required=True, help="official dataset exported as JSONL"
+    )
+    prep.add_argument("--output", type=Path, required=True)
+    prep.add_argument("--revision", required=True)
+    prep.add_argument("--debug-count", type=int, default=5)
+    prep.add_argument("--test-count", type=int, default=30)
+    prep.add_argument("--seed", type=int, default=42)
+    running = commands.add_parser(
+        "run", help="preview tasks, or explicitly execute model runs"
+    )
+    running.add_argument("--output", type=Path, required=True)
+    running.add_argument("--providers", type=Path)
+    running.add_argument("--timeout", type=int, default=600)
+    running.add_argument("--max-model-calls", type=int, default=50)
+    grading = commands.add_parser("grade", help="preview the official grading command")
+    grading.add_argument("--predictions", type=Path, required=True)
+    grading.add_argument(
+        "--run-id", required=True, help="use a fresh ID for every changed patch set"
+    )
+    grading.add_argument(
+        "--python", default=sys.executable, help="Python with swebench installed"
+    )
+    for command in (running, grading):
+        command.add_argument("--prepared", type=Path, required=True)
+        command.add_argument("--split", choices=("debug", "test"), default="debug")
+        command.add_argument(
+            "--execute", action="store_true", help="actually execute this stage"
+        )
+    return parser
+
+
+def main(argv=None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        if args.command == "prepare":
+            manifest = prepare(
+                args.input.resolve(),
+                args.output.resolve(),
+                source_root=SOURCE_ROOT,
+                revision=args.revision,
+                debug_count=args.debug_count,
+                test_count=args.test_count,
+                seed=args.seed,
+            )
+            print(
+                json.dumps(
+                    {"prepared": str(args.output), "tasks": len(manifest["tasks"])},
+                    indent=2,
+                )
+            )
+            return 0
+        prepared = args.prepared.resolve()
+        manifest = load_manifest(prepared)
+        tasks = list(selected(manifest, args.split))
+        if not tasks:
+            raise ValueError("selected split contains no tasks")
+        if args.command == "run":
+            if args.timeout < 1 or args.max_model_calls < 1:
+                raise ValueError("timeout and model-call budget must be positive")
+            if not args.execute:
+                print(
+                    json.dumps(
+                        {
+                            "execute": False,
+                            "split": args.split,
+                            "tasks": tasks,
+                            "docker_available": bool(shutil.which("docker")),
+                            "source_snapshot_sha256": manifest[
+                                "source_snapshot_sha256"
+                            ],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            if args.providers is None:
+                raise ValueError("--execute requires --providers")
+            summary = run(
+                prepared,
+                args.output.resolve(),
+                split=args.split,
+                providers=args.providers.resolve(),
+                timeout=args.timeout,
+                max_calls=args.max_model_calls,
+            )
+            print(json.dumps(summary, indent=2))
+            if summary["statuses"].get("cancelled"):
+                return 130
+            return int(
+                summary["statuses"].get("environment_error", 0) > 0
+                or summary["statuses"].get("event_log_error", 0) > 0
+                or summary.get("cleanup_errors", 0) > 0
+            )
+        command = [
+            args.python,
+            "-m",
+            "swebench.harness.run_evaluation",
+            "--dataset_name",
+            str(prepared / "evaluation.jsonl"),
+            "--predictions_path",
+            str(args.predictions.resolve()),
+            "--run_id",
+            args.run_id,
+            "--max_workers",
+            "1",
+            "--instance_ids",
+            *(task["instance_id"] for task in tasks),
+        ]
+        if args.execute:
+            return subprocess.run(command, check=False).returncode
+        print(json.dumps({"execute": False, "command": command}, indent=2))
+        return 0
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(f"coding evaluation: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

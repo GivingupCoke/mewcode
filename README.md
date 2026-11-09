@@ -1,5 +1,7 @@
 # MewCode
 
+编程任务评测的准备、预览及独立验收流程见 [SWE-bench 适配器说明](evals/coding/README.md)。
+
 MewCode 是一个使用 Python 构建的终端 AI 编程助手。它可以在当前项目目录中与大语言模型协作完成代码阅读、修改、命令执行和多 Agent 任务，并提供权限控制、会话持久化、MCP、Skill 及 Git Worktree 等能力。
 
 ## 功能概览
@@ -142,7 +144,7 @@ uv run mewcode -p "检查当前项目的测试失败原因并给出修复建议"
 uv run mewcode --events-jsonl run.jsonl -p "运行测试并修复失败的用例"
 ```
 
-每次调用模型写一条 `model_call`，包含未命中缓存的输入、命中缓存的输入（`cache_read_tokens`）、输出 Token 和本次命中率；工具调用、工具结果、无人值守时的审批结果分别写成 `tool_call`、`tool_result`、`permission_request`，最后写一条 `run_end` 汇总总用量和整体命中率。文件以 0600 权限新建，路径已存在时拒绝覆盖；相对路径按启动目录解析，不受 `-C` 影响。文件里会有工具参数和输出（长字符串截断到 2000 字符），不要提交到仓库。子 Agent 的模型调用目前不计入。
+每次调用模型写一条 `model_call`，包含未命中缓存的输入、命中缓存的输入（`cache_read_tokens`）、输出 Token 和本次命中率。工具调用、工具结果、无人值守时的审批结果分别写成 `tool_call`、`tool_result`、`permission_request`，最后写一条 `run_end` 汇总总用量和整体命中率。文件以 0600 权限新建，路径已存在时拒绝覆盖。相对路径按启动目录解析，不受 `-C` 影响。文件里会有工具参数和输出（长字符串截断到 2000 字符），不要提交到仓库。子 Agent 的模型调用目前不计入。
 
 也可以选择工作目录，或在仓库外创建一个托管 Git Worktree 后启动独立会话：
 
