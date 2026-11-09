@@ -48,6 +48,7 @@ class RuntimeAgent(Protocol):
         task: str,
         conversation: ConversationManager | None = None,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
+        event_sink: Callable[[RuntimeEvent], None] | None = None,
     ) -> str: ...
 
     def submit_interrupt_response(

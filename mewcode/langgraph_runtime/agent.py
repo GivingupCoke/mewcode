@@ -47,6 +47,7 @@ from mewcode.langgraph_runtime.streaming import (
     _StreamTranslator,
     conversation_to_langchain_messages,
     langchain_messages_to_conversation,
+    normalize_usage_metadata,
 )
 from mewcode.langgraph_runtime.tools import (
     ModelCallLimitExceeded,
@@ -69,6 +70,7 @@ from mewcode.runtime.events import (
     ErrorEvent,
     HookEvent,
     LoopComplete,
+    ModelUsageEvent,
     PermissionRequest,
     PermissionResponse,
     PlanApprovalRequest,
@@ -101,6 +103,13 @@ _MAX_TOKENS_CONTINUATION = (
     "Output token limit hit. Resume directly from where you stopped. "
     "Do not apologize or repeat previous content."
 )
+
+
+def noninteractive_permission_response(mode: PermissionMode) -> PermissionResponse:
+    """Answer an approval request when no user can be asked (``-p`` runs)."""
+    if mode is PermissionMode.DONT_ASK:
+        return PermissionResponse.ALLOW
+    return PermissionResponse.DENY
 
 
 def _first_symlink_component(path: Path) -> Path | None:
@@ -626,6 +635,11 @@ class LangChainRuntimeAgent:
                                 complete_output_tokens += int(
                                     message.usage_metadata.get("output_tokens", 0)
                                 )
+                                # The completed message carries the aggregated
+                                # usage of exactly one model call, streamed or not.
+                                yield ModelUsageEvent(
+                                    *normalize_usage_metadata(message.usage_metadata)
+                                )
                             stop_reason = _stop_reason_from_metadata(
                                 message.response_metadata
                             )
@@ -890,12 +904,15 @@ class LangChainRuntimeAgent:
         task: str,
         conversation: ConversationManager | None = None,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
+        event_sink: Callable[[RuntimeEvent], None] | None = None,
     ) -> str:
         conversation = conversation or ConversationManager()
         if task:
             conversation.add_user_message(task)
         text: list[str] = []
         async for event in self.run(conversation):
+            if event_sink is not None:
+                event_sink(event)
             if isinstance(event, StreamText):
                 text.append(event.text)
                 if event_callback:
@@ -903,10 +920,8 @@ class LangChainRuntimeAgent:
             elif isinstance(event, ErrorEvent):
                 raise RuntimeError(event.message)  # noqa: TRY004 - runtime failure
             elif isinstance(event, PermissionRequest):
-                response = (
-                    PermissionResponse.ALLOW
-                    if self.permission_mode == PermissionMode.DONT_ASK
-                    else PermissionResponse.DENY
+                response = noninteractive_permission_response(
+                    PermissionMode(self.permission_mode)
                 )
                 self.submit_interrupt_response(event.request_id, response)
             elif isinstance(event, AskUserEvent):

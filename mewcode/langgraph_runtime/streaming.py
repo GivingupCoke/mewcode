@@ -315,11 +315,9 @@ class _StreamTranslator:
     def _record_usage(self, usage: Mapping[str, Any] | None) -> None:
         if usage is None:
             return
-        details = usage.get("input_token_details") or {}
-        cache_read = _sum_detail(details, "cache_read")
-        cache_creation = _cache_creation_tokens(details)
-        input_tokens = max(int(usage.get("input_tokens", 0)) - cache_read - cache_creation, 0)
-        output_tokens = int(usage.get("output_tokens", 0))
+        input_tokens, output_tokens, cache_read, cache_creation = (
+            normalize_usage_metadata(usage)
+        )
         self._turn_usage.input_tokens = max(
             self._turn_usage.input_tokens,
             input_tokens,
@@ -372,6 +370,20 @@ class _StreamTranslator:
         self._turn_usage = _Usage()
         self._turn_open = False
         return events
+
+
+def normalize_usage_metadata(usage: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    """Return ``(uncached input, output, cache read, cache creation)`` tokens.
+
+    LangChain reports ``input_tokens`` including cached tokens; MewCode keeps the
+    three prompt components additive instead.
+    """
+    details = usage.get("input_token_details") or {}
+    cache_read = _sum_detail(details, "cache_read")
+    cache_creation = _cache_creation_tokens(details)
+    input_tokens = max(int(usage.get("input_tokens", 0) or 0) - cache_read - cache_creation, 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    return input_tokens, output_tokens, cache_read, cache_creation
 
 
 def _sum_detail(details: Mapping[str, Any], suffix: str) -> int:
@@ -625,5 +637,6 @@ __all__ = [
     "ToolBatchComplete",
     "ToolResultStreamEvent",
     "conversation_to_langchain_messages",
+    "normalize_usage_metadata",
     "stream_mewcode_graph",
 ]

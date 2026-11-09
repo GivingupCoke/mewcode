@@ -69,6 +69,20 @@ class UsageEvent:
 
 
 @dataclass(frozen=True)
+class ModelUsageEvent:
+    """Usage of one model call.
+
+    ``input_tokens`` excludes cached prompt tokens, as elsewhere in MewCode, so
+    the full prompt is ``input_tokens + cache_read + cache_creation``.
+    """
+
+    input_tokens: int
+    output_tokens: int
+    cache_read: int = 0
+    cache_creation: int = 0
+
+
+@dataclass(frozen=True)
 class ErrorEvent:
     message: str
 
@@ -128,6 +142,7 @@ RuntimeEvent: TypeAlias = (
     | TurnComplete
     | LoopComplete
     | UsageEvent
+    | ModelUsageEvent
     | ErrorEvent
     | PermissionRequest
     | AskUserEvent
@@ -143,6 +158,7 @@ __all__ = [
     "ErrorEvent",
     "HookEvent",
     "LoopComplete",
+    "ModelUsageEvent",
     "PermissionRequest",
     "PermissionResponse",
     "PlanApprovalRequest",

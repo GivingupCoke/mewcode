@@ -82,6 +82,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run non-interactively: execute the prompt and print the result to stdout",
     )
     parser.add_argument(
+        "--events-jsonl",
+        metavar="PATH",
+        default=None,
+        help=(
+            "With -p: write one JSON line per model call (token usage and cache "
+            "hits), tool call and tool result to a new file at PATH"
+        ),
+    )
+    parser.add_argument(
         "--internal-team-child", action="store_true", help=argparse.SUPPRESS
     )
     commands = parser.add_subparsers(dest="command")
@@ -142,6 +151,12 @@ def main() -> None:
 def _main(transaction: _LaunchTransaction) -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    events_jsonl: Path | None = None
+    if args.events_jsonl is not None:
+        if args.p is None:
+            parser.error("--events-jsonl requires -p")
+        # Resolve against the launch directory before -C changes cwd.
+        events_jsonl = Path(args.events_jsonl).expanduser().absolute()
 
     child_context = None
     launch_context: LaunchContext | None = None
@@ -367,6 +382,7 @@ def _main(transaction: _LaunchTransaction) -> None:
                         file_worker,
                         child_context=child_context,
                         launch_context=launch_context,
+                        events_jsonl=events_jsonl,
                     )
                 )
             except BaseException:
@@ -969,13 +985,46 @@ async def _run_prompt(
     config, permission_mode, hook_engine, sandbox_manager, prompt: str,
     file_worker, task_supervisor, child_context=None,
     launch_context: LaunchContext | None = None,
+    events_jsonl: Path | None = None,
 ) -> None:
     with ExitStack() as ownership_stack:
         await _run_prompt_owned(
             config, permission_mode, hook_engine, sandbox_manager, prompt,
             file_worker, task_supervisor, child_context, launch_context,
             ownership_stack=ownership_stack,
+            events_jsonl=events_jsonl,
         )
+
+
+def _open_event_log(
+    path: Path, *, config, permission_mode, sandbox_manager, ownership_stack: ExitStack
+):
+    """Create the -p event log and close it with the run's final status."""
+    from mewcode.runtime.event_log import JsonlEventWriter
+
+    writer = JsonlEventWriter(path, permission_mode=permission_mode)
+    provider = config.providers[0]
+    status = sandbox_manager.status
+    writer.start(
+        model=str(provider.model),
+        provider=str(provider.name),
+        workspace=os.getcwd(),
+        sandbox_backend=str(status.backend),
+        sandbox_enforced=bool(status.enforced),
+    )
+
+    def _close(exc_type, exc, traceback) -> bool:
+        del traceback
+        if exc is None:
+            writer.finish(status="ok")
+        elif isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)):
+            writer.finish(status="cancelled", error=exc_type.__name__)
+        else:
+            writer.finish(status="error", error=str(exc) or exc_type.__name__)
+        return False
+
+    ownership_stack.push(_close)
+    return writer
 
 
 async def _run_prompt_owned(
@@ -989,7 +1038,18 @@ async def _run_prompt_owned(
     child_context=None,
     launch_context: LaunchContext | None = None,
     *, ownership_stack: ExitStack,
+    events_jsonl: Path | None = None,
 ) -> None:
+    event_sink = None
+    if events_jsonl is not None:
+        event_sink = _open_event_log(
+            events_jsonl,
+            config=config,
+            permission_mode=permission_mode,
+            sandbox_manager=sandbox_manager,
+            ownership_stack=ownership_stack,
+        ).write_event
+
     from mewcode.agents.loader import AgentLoader
     from mewcode.agents.task_manager import TaskManager
     from mewcode.agents.trace import TraceManager
@@ -1246,7 +1306,7 @@ async def _run_prompt_owned(
     if launch_context is not None:
         launch_context.claim()
     try:
-        last_result = await agent.run_to_completion(prompt, conv)
+        last_result = await agent.run_to_completion(prompt, conv, event_sink=event_sink)
     except BaseException as error:
         if child_context is not None:
             _write_team_child_event(
@@ -1302,7 +1362,8 @@ async def _run_prompt_owned(
         for note in notes:
             conv.add_system_reminder(note)
         last_result = await agent.run_to_completion(
-            "Teammate notifications received. Process them and continue.", conv
+            "Teammate notifications received. Process them and continue.", conv,
+            event_sink=event_sink,
         )
         print(last_result, flush=True)
     session.close()
@@ -1319,6 +1380,7 @@ async def _run_prompt_with_worker_cleanup(
     file_worker,
     child_context=None,
     launch_context: LaunchContext | None = None,
+    events_jsonl: Path | None = None,
 ) -> None:
     from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
 
@@ -1336,6 +1398,7 @@ async def _run_prompt_with_worker_cleanup(
             task_supervisor,
             child_context=child_context,
             launch_context=launch_context,
+            events_jsonl=events_jsonl,
         )
     finally:
         await task_supervisor.shutdown(timeout=3.0)
