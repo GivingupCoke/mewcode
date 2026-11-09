@@ -63,7 +63,7 @@ Windows PowerShell 使用 `.venv\Scripts\Activate.ps1` 激活虚拟环境。
 
 ### 1. 配置模型服务
 
-在用户目录创建 `~/.mewcode/config.yaml`。`providers` 只能写在该用户配置中，不能写入项目的 `.mewcode/config.yaml`。OpenAI 最小配置如下：
+在用户目录创建 `~/.mewcode/providers.yaml`，专门保存模型服务配置。MewCode 只读取这一份文件，忽略项目的 `.mewcode/providers.yaml`，也不从 `config.yaml` 加载 `providers`。OpenAI 最小配置如下：
 
 ```yaml
 providers:
@@ -73,10 +73,16 @@ providers:
     model: gpt-4.1
     api_key: 你的密钥  # 也可以省略，改用 OPENAI_API_KEY
 
-permission_mode: default
+```
+
+Shell、执行次数和团队等运行设置放在 `~/.mewcode/config.yaml`，例如
+
+```yaml
 shell_dialect: bash
 max_iterations: 50  # 主 Agent 每个用户请求最多调用模型的次数
 ```
+
+已有配置需将完整的 `providers` 段移到用户的 `providers.yaml`，其余设置保留在原文件中。运行设置文件可以省略。程序不会自动迁移或继续读取旧位置。
 
 密钥推荐通过环境变量提供，避免在文件中保存明文密钥：
 

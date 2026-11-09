@@ -128,9 +128,10 @@ class TestWorktreeConfig:
         assert cfg.stale_cleanup_interval == 3600
         assert cfg.stale_cutoff_hours == 24
 
-    def test_load_config_without_worktree_section(self, tmp_path):
+    def test_load_config_without_worktree_section(self, tmp_path, *, split_config):
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(
+        split_config(
+            config_file,
             "providers:\n"
             "  - name: test\n"
             "    protocol: openai\n"
@@ -140,9 +141,10 @@ class TestWorktreeConfig:
         cfg = load_config(config_file)
         assert cfg.worktree.stale_cleanup_interval == 3600
 
-    def test_load_config_with_worktree_section(self, tmp_path):
+    def test_load_config_with_worktree_section(self, tmp_path, *, split_config):
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(
+        split_config(
+            config_file,
             "providers:\n"
             "  - name: test\n"
             "    protocol: openai\n"
@@ -156,9 +158,10 @@ class TestWorktreeConfig:
         assert cfg.worktree.stale_cleanup_interval == 1800
         assert cfg.worktree.stale_cutoff_hours == 12
 
-    def test_removed_symlink_directories_is_rejected(self, tmp_path):
+    def test_removed_symlink_directories_is_rejected(self, tmp_path, *, split_config):
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(
+        split_config(
+            config_file,
             "providers:\n"
             "  - name: test\n"
             "    protocol: openai\n"

@@ -50,6 +50,10 @@ def _canonical_project(project_root: str | Path) -> Path:
 
 def _trust_files(root: Path) -> list[Path]:
     candidates = {root / relative for relative in _TRUST_SURFACES}
+    if root == Path.home().expanduser().resolve():
+        candidates.difference_update(
+            {root / ".mewcode" / "config.yaml", root / ".mewcode" / "mcp.yaml"}
+        )
     for pattern in _TRUST_GLOBS:
         candidates.update(root.glob(pattern))
     trusted: list[Path] = []

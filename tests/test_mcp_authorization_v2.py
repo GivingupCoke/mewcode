@@ -71,9 +71,12 @@ def _policy(
     )
 
 
-def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
+def test_load_config_parses_service_level_authorization(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -109,9 +112,12 @@ def test_load_config_parses_service_level_authorization(tmp_path: Path) -> None:
     assert server.tools["delete_file"] == MCPToolOverride("deny")
 
 
-def test_load_config_canonicalizes_legacy_mcp_approval_names(tmp_path: Path) -> None:
+def test_load_config_canonicalizes_legacy_mcp_approval_names(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -135,9 +141,12 @@ def test_load_config_canonicalizes_legacy_mcp_approval_names(tmp_path: Path) -> 
     assert tools["write_file"] == MCPToolOverride("ask")
 
 
-def test_load_config_defaults_to_dynamic_mcp_tool_discovery(tmp_path: Path) -> None:
+def test_load_config_defaults_to_dynamic_mcp_tool_discovery(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -184,10 +193,11 @@ def test_load_config_defaults_to_dynamic_mcp_tool_discovery(tmp_path: Path) -> N
     ],
 )
 def test_removed_mcp_authorization_formats_fail_with_migration_help(
-    tmp_path: Path, legacy: str, message: str
+    tmp_path: Path, legacy: str, message: str, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -204,7 +214,7 @@ def test_removed_mcp_authorization_formats_fail_with_migration_help(
 
 
 def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -216,9 +226,9 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
         "providers:\n  - name: test\n    protocol: openai\n"
         "    base_url: http://localhost\n    model: test\n"
     )
-    user_config.write_text(
-        base
-        + "mcp:\n  servers:\n    filesystem:\n      command: filesystem-mcp\n"
+    split_config(
+        user_config,
+        base + "mcp:\n  servers:\n    filesystem:\n      command: filesystem-mcp\n"
         "      authorization:\n        policy: balanced\n"
         "        enabled_tools: [read_file, write_file]\n"
         "        disabled_tools: [delete_file, move_file]\n"
@@ -253,10 +263,11 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
     ["read_file", ["read_file", "read_file"], ["", "write_file"]],
 )
 def test_disabled_tools_rejects_invalid_or_duplicate_names(
-    tmp_path: Path, disabled_tools: object
+    tmp_path: Path, disabled_tools: object, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"

@@ -611,10 +611,11 @@ class TestConfigExtensions:
         assert cfg.teammate_mode == ""
         assert cfg.enable_coordinator_mode is False
 
-    def test_load_config_with_team_fields(self, tmp_dir):
+    def test_load_config_with_team_fields(self, tmp_dir, *, split_config):
         from mewcode.config import load_config
         config_path = Path(tmp_dir) / "config.yaml"
-        config_path.write_text(
+        split_config(
+            config_path,
             "providers:\n"
             "  - name: test\n"
             "    protocol: anthropic\n"
@@ -627,10 +628,11 @@ class TestConfigExtensions:
         assert cfg.teammate_mode == "in-process"
         assert cfg.enable_coordinator_mode is True
 
-    def test_invalid_teammate_mode(self, tmp_dir):
+    def test_invalid_teammate_mode(self, tmp_dir, *, split_config):
         from mewcode.config import ConfigError, load_config
         config_path = Path(tmp_dir) / "config.yaml"
-        config_path.write_text(
+        split_config(
+            config_path,
             "providers:\n"
             "  - name: test\n"
             "    protocol: anthropic\n"

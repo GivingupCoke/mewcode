@@ -109,10 +109,11 @@ class TestPowerShellAstAnalysis:
 
 
 class TestShellDialectConfiguration:
-    def _write_config(self, tmp_path: Path, dialect: str | None) -> Path:
+    def _write_config(self, tmp_path: Path, dialect: str | None, *, split_config) -> Path:
         shell_line = "" if dialect is None else f"shell_dialect: {dialect}\n"
         path = tmp_path / "config.yaml"
-        path.write_text(
+        split_config(
+            path,
             textwrap.dedent(
                 f"""\
                 providers:
@@ -127,19 +128,25 @@ class TestShellDialectConfiguration:
         return path
 
     @pytest.mark.parametrize("dialect", ["bash", "powershell"])
-    def test_explicit_dialect_is_loaded(self, tmp_path: Path, dialect: str) -> None:
-        config = load_config(self._write_config(tmp_path, dialect))
+    def test_explicit_dialect_is_loaded(
+        self, tmp_path: Path, dialect: str, *, split_config
+    ) -> None:
+        config = load_config(
+            self._write_config(tmp_path, dialect, split_config=split_config)
+        )
 
         assert config.shell_dialect is ShellDialect(dialect)
 
-    def test_default_is_resolved_to_a_concrete_dialect(self, tmp_path: Path) -> None:
-        config = load_config(self._write_config(tmp_path, None))
+    def test_default_is_resolved_to_a_concrete_dialect(
+        self, tmp_path: Path, *, split_config
+    ) -> None:
+        config = load_config(self._write_config(tmp_path, None, split_config=split_config))
 
         assert config.shell_dialect is default_shell_dialect()
 
-    def test_unknown_dialect_is_rejected(self, tmp_path: Path) -> None:
+    def test_unknown_dialect_is_rejected(self, tmp_path: Path, *, split_config) -> None:
         with pytest.raises(ConfigError, match="shell_dialect"):
-            load_config(self._write_config(tmp_path, "cmd"))
+            load_config(self._write_config(tmp_path, "cmd", split_config=split_config))
 
     def test_explicit_default_dialect_can_override_an_earlier_layer(self) -> None:
         base = AppConfig(

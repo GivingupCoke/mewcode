@@ -103,9 +103,12 @@ def test_project_hook_file_size_and_symlink_escape_are_rejected(tmp_path: Path) 
         load_project_hooks(tmp_path)
 
 
-def test_legacy_config_hooks_raise_migration_error(tmp_path: Path) -> None:
+def test_legacy_config_hooks_raise_migration_error(
+    tmp_path: Path, *, split_config
+) -> None:
     config = tmp_path / "config.yaml"
-    config.write_text(
+    split_config(
+        config,
         "providers: []\nhooks:\n  - id: old\n    event: startup\n    action: {type: prompt, message: old}\n",
         encoding="utf-8",
     )

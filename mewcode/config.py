@@ -35,6 +35,7 @@ from .validator import (
     ConfigError,
     lookup_model_context_window,
     validate_config_structure,
+    validate_providers,
 )
 
 if TYPE_CHECKING:
@@ -200,6 +201,26 @@ class AppConfig:
     max_iterations_ceiling: int | None = field(default=None, repr=False)
 
 
+def _load_user_providers() -> list[ProviderConfig]:
+    home = Path.home()
+    path = home / ".mewcode" / "providers.yaml"
+    try:
+        raw = yaml.safe_load(secure_read_text(path, root=home))
+    except FileNotFoundError as e:
+        raise ConfigError(
+            "No user provider file found; configure providers and API keys in "
+            "~/.mewcode/providers.yaml (move 'providers' out of config.yaml)"
+        ) from e
+    except (OSError, UnicodeError) as e:
+        raise ConfigError(f"Failed to read provider config {path}") from e
+    except yaml.YAMLError as e:
+        # Parser diagnostics can include source lines containing API keys.
+        raise ConfigError(f"Invalid YAML in provider config {path}") from e
+    if not isinstance(raw, dict) or set(raw) != {"providers"}:
+        raise ConfigError("~/.mewcode/providers.yaml must contain only a 'providers' list")
+    return [ProviderConfig(**provider) for provider in validate_providers(raw["providers"])]
+
+
 def _load_single_file(
     path: Path,
     *,
@@ -224,20 +245,6 @@ def _load_single_file(
         # unrelated old schema.
         validation_raw = {key: value for key, value in raw.items() if key != "mcp"}
     validated = validate_config_structure(validation_raw, project_layer=project_layer)
-
-    providers = [
-        ProviderConfig(
-            name=p["name"],
-            protocol=p["protocol"],
-            base_url=p["base_url"],
-            model=p["model"],
-            api_key=p["api_key"],
-            thinking=p["thinking"],
-            context_window=p["context_window"],
-            max_output_tokens=p["max_output_tokens"],
-        )
-        for p in validated["providers"]
-    ]
 
     mcp_servers = [
         MCPServerConfig(
@@ -292,7 +299,7 @@ def _load_single_file(
     )
 
     return AppConfig(
-        providers=providers,
+        providers=[],
         provider_models=validated["provider_models"],
         permission_mode=validated["permission_mode"],
         permission_mode_explicit="permission_mode" in raw,
@@ -409,8 +416,6 @@ def _safe_is_file(path: Path, *, root: Path) -> bool:
 
 
 def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
-    if override.providers:
-        base.providers = override.providers
     if override.provider_models:
         providers_by_name = {provider.name: provider for provider in base.providers}
         for provider_model in override.provider_models:
@@ -681,6 +686,7 @@ def load_config(
                 ),
                 mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
             )
+        config.providers = _load_user_providers()
         return _validate_final_mcp_config(config)
 
     cwd = (project_root or Path.cwd()).expanduser().resolve()
@@ -693,6 +699,13 @@ def load_config(
             local_root / ".mewcode" / "config.local.yaml",
             local_root / ".mewcode" / "mcp.local.yaml",
         ),
+    ]
+    # When launched from home, the shared project layer is the user layer.
+    # It must not be loaded twice or validated with project restrictions.
+    project_configs = [
+        (config_path, mcp_path)
+        for config_path, mcp_path in project_configs
+        if config_path != user_config
     ]
     existing_project_configs = [
         path
@@ -744,7 +757,7 @@ def load_config(
         )
         has_config = _safe_is_file(config_path, root=security_root)
         has_standalone_mcp = _safe_is_file(mcp_path, root=security_root)
-        if not has_config and not has_standalone_mcp:
+        if project_layer and not has_config and not has_standalone_mcp:
             continue
 
         layer = (
@@ -770,6 +783,8 @@ def load_config(
             )
         if merged is None:
             merged = layer
+            merged.providers = _load_user_providers()
+            merged.max_iterations_ceiling = merged.max_iterations
         else:
             merged = _merge_config(merged, layer)
 
@@ -778,14 +793,5 @@ def load_config(
             "Project configuration changed while it was being loaded; trust was revoked."
         )
 
-    if merged is None:
-        raise ConfigError(
-            "No config file found. Expected .mewcode/config.yaml "
-            "in project or ~/.mewcode/config.yaml"
-        )
-    if not merged.providers:
-        raise ConfigError(
-            "No user provider configured; providers and API keys must be declared "
-            "in ~/.mewcode/config.yaml"
-        )
+    assert merged is not None  # The user layer is always initialized.
     return _validate_final_mcp_config(merged)

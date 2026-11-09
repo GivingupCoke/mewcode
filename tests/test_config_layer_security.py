@@ -11,10 +11,11 @@ from mewcode.project_trust import ProjectTrustStore
 from mewcode.validator import validate_config_structure
 
 
-def _provider_config(home: Path) -> None:
+def _provider_config(home: Path, *, split_config) -> None:
     path = home / ".mewcode" / "config.yaml"
     path.parent.mkdir(parents=True)
-    path.write_text(
+    split_config(
+        path,
         "providers:\n"
         "  - name: user\n"
         "    protocol: openai\n"
@@ -29,10 +30,13 @@ def _provider_config(home: Path) -> None:
     )
 
 
-def _write_user_providers(home: Path, providers: list[dict[str, Any]]) -> None:
+def _write_user_providers(
+    home: Path, providers: list[dict[str, Any]], *, split_config
+) -> None:
     path = home / ".mewcode" / "config.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    split_config(
+        path,
         yaml.safe_dump(
             {
                 "providers": providers,
@@ -65,11 +69,12 @@ def _load_trusted_project(
     project_config: dict[str, Any],
     *,
     local_config: dict[str, Any] | None = None,
+    split_config,
 ):
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_providers(home, user_providers)
+    _write_user_providers(home, user_providers, split_config=split_config)
     _write_project_config(project, project_config)
     if local_config is not None:
         _write_project_config(project, local_config, local=True)
@@ -99,10 +104,12 @@ def _user_provider(name: Any, model: str, **overrides: Any) -> dict[str, Any]:
     [pytest.param("   ", id="spaces"), pytest.param("\t", id="tab")],
 )
 def test_reviewer_red_user_provider_name_rejects_whitespace_only(
-    tmp_path: Path, name: str
+    tmp_path: Path, name: str, *, split_config
 ) -> None:
     home = tmp_path / "home"
-    _write_user_providers(home, [_user_provider(name, "user-model")])
+    _write_user_providers(
+        home, [_user_provider(name, "user-model")], split_config=split_config
+    )
 
     with pytest.raises(ConfigError):
         load_config(path=home / ".mewcode" / "config.yaml")
@@ -133,10 +140,10 @@ def test_reviewer_red_app_config_second_positional_argument_is_permission_mode()
 
 
 def test_user_can_configure_main_agent_max_iterations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     config_path = home / ".mewcode" / "config.yaml"
     config_path.write_text(
         config_path.read_text(encoding="utf-8") + "max_iterations: 75\n",
@@ -154,14 +161,13 @@ def test_main_agent_max_iterations_must_be_a_positive_integer(value: object) -> 
     with pytest.raises(ConfigError, match="max_iterations.*positive integer"):
         validate_config_structure(
             {
-                "providers": [_user_provider("primary", "user-model")],
                 "max_iterations": value,
             }
         )
 
 
 def test_project_can_lower_user_max_iterations_and_override_worktree_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     config = _load_trusted_project(
         tmp_path,
@@ -171,6 +177,7 @@ def test_project_can_lower_user_max_iterations_and_override_worktree_fields(
             "max_iterations": 3,
             "worktree": {"stale_cutoff_hours": 2},
         },
+        split_config=split_config,
     )
 
     assert config.max_iterations == 3
@@ -179,14 +186,14 @@ def test_project_can_lower_user_max_iterations_and_override_worktree_fields(
 
 
 def test_worktree_config_uses_destination_shared_and_source_local_layers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     source = tmp_path / "source"
     workspace = tmp_path / "worktree"
     source.mkdir()
     workspace.mkdir()
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     _write_project_config(
         source,
         {"worktree": {"stale_cleanup_interval": 222}},
@@ -215,7 +222,7 @@ def test_worktree_config_uses_destination_shared_and_source_local_layers(
 
 
 def test_project_cannot_raise_user_max_iterations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     with pytest.raises(ConfigError, match="max_iterations"):
         _load_trusted_project(
@@ -223,11 +230,12 @@ def test_project_cannot_raise_user_max_iterations(
             monkeypatch,
             [_user_provider("primary", "user-model")],
             {"max_iterations": 500},
+            split_config=split_config,
         )
 
 
 def test_project_local_max_iterations_overrides_shared_within_user_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     config = _load_trusted_project(
         tmp_path,
@@ -241,6 +249,7 @@ def test_project_local_max_iterations_overrides_shared_within_user_limit(
             "max_iterations": 5,
             "worktree": {"stale_cleanup_interval": 120},
         },
+        split_config=split_config,
     )
 
     assert config.max_iterations == 5
@@ -296,6 +305,8 @@ def test_reviewer_red_config_local_rejects_provider_boundary_violations_without_
     monkeypatch: pytest.MonkeyPatch,
     local_config: dict[str, Any],
     private_values: tuple[str, ...],
+    *,
+    split_config,
 ) -> None:
     with pytest.raises(ConfigError) as error:
         _load_trusted_project(
@@ -304,6 +315,7 @@ def test_reviewer_red_config_local_rejects_provider_boundary_violations_without_
             [_user_provider("primary", "user-model")],
             {"permission_mode": "default"},
             local_config=local_config,
+            split_config=split_config,
         )
 
     message = str(error.value)
@@ -312,7 +324,7 @@ def test_reviewer_red_config_local_rejects_provider_boundary_violations_without_
 
 
 def test_project_provider_models_overrides_only_named_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     config = _load_trusted_project(
         tmp_path,
@@ -322,6 +334,7 @@ def test_project_provider_models_overrides_only_named_provider(
             _user_provider("backup", "user-backup"),
         ],
         {"provider_models": [{"name": "primary", "model": "project-primary"}]},
+        split_config=split_config,
     )
 
     assert [provider.model for provider in config.providers] == [
@@ -331,7 +344,7 @@ def test_project_provider_models_overrides_only_named_provider(
 
 
 def test_project_provider_models_supports_multiple_targeted_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     config = _load_trusted_project(
         tmp_path,
@@ -347,6 +360,7 @@ def test_project_provider_models_supports_multiple_targeted_overrides(
                 {"name": "third", "model": "project-third"},
             ]
         },
+        split_config=split_config,
     )
 
     assert [provider.model for provider in config.providers] == [
@@ -357,7 +371,7 @@ def test_project_provider_models_supports_multiple_targeted_overrides(
 
 
 def test_project_provider_models_preserves_connections_order_and_other_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     user_providers = [
         _user_provider(
@@ -377,6 +391,7 @@ def test_project_provider_models_preserves_connections_order_and_other_fields(
         monkeypatch,
         user_providers,
         {"provider_models": [{"name": "first", "model": "project-first"}]},
+        split_config=split_config,
     )
 
     assert [provider.name for provider in config.providers] == ["first", "second"]
@@ -391,23 +406,22 @@ def test_project_provider_models_preserves_connections_order_and_other_fields(
 
 
 def test_project_provider_models_local_layer_wins_last(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     config = _load_trusted_project(
         tmp_path,
         monkeypatch,
         [_user_provider("primary", "user-model")],
         {"provider_models": [{"name": "primary", "model": "project-model"}]},
-        local_config={
-            "provider_models": [{"name": "primary", "model": "local-model"}]
-        },
+        local_config={"provider_models": [{"name": "primary", "model": "local-model"}]},
+        split_config=split_config,
     )
 
     assert config.providers[0].model == "local-model"
 
 
 def test_project_provider_models_rejects_unknown_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     with pytest.raises(ConfigError) as error:
         _load_trusted_project(
@@ -415,13 +429,14 @@ def test_project_provider_models_rejects_unknown_provider(
             monkeypatch,
             [_user_provider("primary", "user-model")],
             {"provider_models": [{"name": "missing", "model": "project-model"}]},
+            split_config=split_config,
         )
 
     assert "missing" not in str(error.value)
 
 
 def test_project_provider_models_rejects_duplicate_user_provider_names(
-    tmp_path: Path,
+    tmp_path: Path, *, split_config
 ) -> None:
     home = tmp_path / "home"
     _write_user_providers(
@@ -430,6 +445,7 @@ def test_project_provider_models_rejects_duplicate_user_provider_names(
             _user_provider("duplicate", "first-model"),
             _user_provider("duplicate", "second-model"),
         ],
+        split_config=split_config,
     )
     with pytest.raises(ConfigError) as error:
         load_config(path=home / ".mewcode" / "config.yaml")
@@ -439,10 +455,12 @@ def test_project_provider_models_rejects_duplicate_user_provider_names(
 
 @pytest.mark.parametrize("name", ["", 7])
 def test_project_provider_models_requires_non_empty_string_user_provider_names(
-    tmp_path: Path, name: Any
+    tmp_path: Path, name: Any, *, split_config
 ) -> None:
     home = tmp_path / "home"
-    _write_user_providers(home, [_user_provider(name, "user-model")])
+    _write_user_providers(
+        home, [_user_provider(name, "user-model")], split_config=split_config
+    )
 
     with pytest.raises(ConfigError) as error:
         load_config(path=home / ".mewcode" / "config.yaml")
@@ -452,7 +470,7 @@ def test_project_provider_models_requires_non_empty_string_user_provider_names(
 
 
 def test_project_provider_models_rejects_duplicate_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     with pytest.raises(ConfigError) as error:
         _load_trusted_project(
@@ -465,6 +483,7 @@ def test_project_provider_models_rejects_duplicate_overrides(
                     {"name": "primary", "model": "second-project-model"},
                 ]
             },
+            split_config=split_config,
         )
 
     assert "primary" not in str(error.value)
@@ -472,9 +491,12 @@ def test_project_provider_models_rejects_duplicate_overrides(
     assert "second-project-model" not in str(error.value)
 
 
-def test_project_provider_models_is_rejected_in_user_layer(tmp_path: Path) -> None:
+def test_project_provider_models_is_rejected_in_user_layer(
+    tmp_path: Path, *, split_config
+) -> None:
     path = tmp_path / "config.yaml"
-    path.write_text(
+    split_config(
+        path,
         yaml.safe_dump(
             {
                 "providers": [_user_provider("primary", "user-model")],
@@ -495,7 +517,7 @@ def test_project_provider_models_is_rejected_in_user_layer(tmp_path: Path) -> No
 
 
 def test_project_provider_models_must_be_a_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     with pytest.raises(ConfigError) as error:
         _load_trusted_project(
@@ -503,6 +525,7 @@ def test_project_provider_models_must_be_a_list(
             monkeypatch,
             [_user_provider("primary", "user-model")],
             {"provider_models": {"primary": "project-model"}},
+            split_config=split_config,
         )
 
     assert "primary" not in str(error.value)
@@ -522,6 +545,8 @@ def test_project_provider_models_rejects_empty_or_non_string_values(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     override: dict[str, Any],
+    *,
+    split_config,
 ) -> None:
     with pytest.raises(ConfigError):
         _load_trusted_project(
@@ -529,6 +554,7 @@ def test_project_provider_models_rejects_empty_or_non_string_values(
             monkeypatch,
             [_user_provider("primary", "user-model")],
             {"provider_models": [override]},
+            split_config=split_config,
         )
 
 
@@ -547,6 +573,8 @@ def test_project_provider_models_rejects_sensitive_connection_fields(
     monkeypatch: pytest.MonkeyPatch,
     field: str,
     value: Any,
+    *,
+    split_config,
 ) -> None:
     override = {"name": "primary", "model": "project-model", field: value}
 
@@ -556,13 +584,14 @@ def test_project_provider_models_rejects_sensitive_connection_fields(
             monkeypatch,
             [_user_provider("primary", "user-model")],
             {"provider_models": [override]},
+            split_config=split_config,
         )
 
     assert str(value) not in str(error.value)
 
 
 def test_project_provider_models_does_not_allow_project_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     with pytest.raises(
         ConfigError, match="project configuration cannot declare 'providers'"
@@ -577,16 +606,19 @@ def test_project_provider_models_does_not_allow_project_providers(
                     {"name": "primary", "model": "allowed-project-model"}
                 ],
             },
+            split_config=split_config,
         )
 
 
 def test_project_provider_models_requires_trust_before_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_providers(home, [_user_provider("primary", "user-model")])
+    _write_user_providers(
+        home, [_user_provider("primary", "user-model")], split_config=split_config
+    )
     _write_project_config(
         project,
         {
@@ -609,7 +641,7 @@ def test_project_provider_models_requires_trust_before_validation(
 
 
 def test_project_provider_models_updates_automatic_context_window_but_not_explicit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     config = _load_trusted_project(
         tmp_path,
@@ -624,6 +656,7 @@ def test_project_provider_models_updates_automatic_context_window_but_not_explic
                 {"name": "explicit", "model": "gpt-4.1-mini"},
             ]
         },
+        split_config=split_config,
     )
 
     assert config.providers[0].get_context_window() == 1_000_000
@@ -631,12 +664,12 @@ def test_project_provider_models_updates_automatic_context_window_but_not_explic
 
 
 def test_project_layer_cannot_declare_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     project_config = project / ".mewcode" / "config.yaml"
     project_config.parent.mkdir()
     project_config.write_text(
@@ -656,12 +689,12 @@ def test_project_layer_cannot_declare_providers(
 
 
 def test_project_layer_keeps_user_provider_and_security_floor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     project_config = project / ".mewcode" / "config.yaml"
     project_config.parent.mkdir()
     project_config.write_text(
@@ -685,12 +718,12 @@ def test_project_layer_keeps_user_provider_and_security_floor(
 
 
 def test_project_sandbox_partial_config_does_not_treat_defaults_as_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     project_config = project / ".mewcode" / "config.yaml"
     project_config.parent.mkdir(parents=True)
     project_config.write_text(
@@ -716,11 +749,13 @@ def test_project_permission_mode_cannot_override_explicit_user_mode(
     monkeypatch: pytest.MonkeyPatch,
     user_mode: str,
     project_mode: str,
+    *,
+    split_config,
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     user_config = home / ".mewcode" / "config.yaml"
     user_config.write_text(
         user_config.read_text(encoding="utf-8")
@@ -753,14 +788,12 @@ def test_project_permission_mode_cannot_override_explicit_user_mode(
     ],
 )
 def test_project_layer_rejects_security_or_private_fields(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    project_text: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_text: str, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _provider_config(home)
+    _provider_config(home, split_config=split_config)
     project_config = project / ".mewcode" / "config.yaml"
     project_config.parent.mkdir()
     project_config.write_text(project_text, encoding="utf-8")

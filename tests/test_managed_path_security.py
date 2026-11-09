@@ -140,13 +140,14 @@ def test_project_trust_ignores_linked_control_files(
 
 
 def test_project_config_symlink_is_not_loaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     (home / ".mewcode").mkdir(parents=True)
     (project / ".mewcode").mkdir(parents=True)
-    (home / ".mewcode" / "config.yaml").write_text(
+    split_config(
+        home / ".mewcode" / "config.yaml",
         "providers:\n"
         "  - name: primary\n"
         "    protocol: openai\n"

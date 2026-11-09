@@ -9,10 +9,11 @@ from mewcode.project_trust import ProjectTrustStore
 from mewcode.permissions.mcp_policy import MCPToolOverride
 
 
-def _write_user_config(home: Path, *, mcp: str = "") -> Path:
+def _write_user_config(home: Path, *, mcp: str = "", split_config) -> Path:
     path = home / ".mewcode" / "config.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    split_config(
+        path,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -50,12 +51,12 @@ def _server_block(command: str, *, policy: str = "cautious") -> str:
 
 
 def test_flat_mcp_yaml_populates_runtime_and_canonicalizes_aliases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_config(home)
+    _write_user_config(home, split_config=split_config)
     _write_mcp(
         home / ".mewcode" / "mcp.yaml",
         "version: 1\n"
@@ -86,12 +87,12 @@ def test_flat_mcp_yaml_populates_runtime_and_canonicalizes_aliases(
 
 
 def test_mcp_layers_load_user_then_project_shared_then_local(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_config(home)
+    _write_user_config(home, split_config=split_config)
     _write_mcp(
         home / ".mewcode" / "mcp.yaml",
         "version: 1\n"
@@ -135,12 +136,12 @@ def test_mcp_layers_load_user_then_project_shared_then_local(
 
 
 def test_project_mcp_yaml_cannot_replace_user_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_config(home)
+    _write_user_config(home, split_config=split_config)
     _write_mcp(
         home / ".mewcode" / "mcp.yaml",
         "version: 1\nservers:\n  shared:\n    command: user-mcp\n",
@@ -159,12 +160,12 @@ def test_project_mcp_yaml_cannot_replace_user_connection(
 
 
 def test_project_local_mcp_yaml_overrides_project_shared_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_config(home)
+    _write_user_config(home, split_config=split_config)
     _write_mcp(
         project / ".mewcode" / "mcp.yaml",
         "version: 1\nservers:\n  shared:\n    command: project-mcp\n",
@@ -185,19 +186,15 @@ def test_project_local_mcp_yaml_overrides_project_shared_connection(
 
 
 def test_new_mcp_file_takes_precedence_over_legacy_mcp_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
     _write_user_config(
         home,
-        mcp=(
-            "mcp:\n"
-            "  servers:\n"
-            "    filesystem:\n"
-            "      command: legacy-mcp\n"
-        ),
+        mcp=("mcp:\n  servers:\n    filesystem:\n      command: legacy-mcp\n"),
+        split_config=split_config,
     )
     _write_mcp(
         home / ".mewcode" / "mcp.yaml",
@@ -211,19 +208,15 @@ def test_new_mcp_file_takes_precedence_over_legacy_mcp_block(
 
 
 def test_legacy_mcp_block_remains_compatible_without_new_mcp_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
     _write_user_config(
         home,
-        mcp=(
-            "mcp:\n"
-            "  servers:\n"
-            "    filesystem:\n"
-            "      command: legacy-mcp\n"
-        ),
+        mcp=("mcp:\n  servers:\n    filesystem:\n      command: legacy-mcp\n"),
+        split_config=split_config,
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
 

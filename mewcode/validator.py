@@ -634,7 +634,7 @@ def validate_teammate_mode(mode: object) -> str:
 def validate_config_structure(raw: object, *, project_layer: bool = False) -> dict:
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
-    返回的字典包含 providers、permission_mode、shell_dialect、MCP 连接与
+    返回的字典包含 permission_mode、shell_dialect、MCP 连接与
     授权配置、worktree 和 Agent/团队功能开关。
     """
     if not isinstance(raw, dict):
@@ -647,14 +647,17 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
     if project_layer and "providers" in raw:
         raise ConfigError(
             "project configuration cannot declare 'providers'; configure providers "
-            "and API keys only in ~/.mewcode/config.yaml"
+            "and API keys only in ~/.mewcode/providers.yaml"
+        )
+    if "providers" in raw:
+        raise ConfigError(
+            "move the 'providers' section from config.yaml to ~/.mewcode/providers.yaml; "
+            "keep runtime settings in config.yaml"
         )
     if not project_layer and "provider_models" in raw:
         raise ConfigError(
             "'provider_models' is only allowed in project configuration"
         )
-    if not project_layer and "providers" not in raw:
-        raise ConfigError("Config must contain a 'providers' list")
     if project_layer:
         private_fields = {"api_key", "base_url", "model", "protocol"} & set(raw)
         if private_fields:
@@ -684,7 +687,6 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
         mcp_declared_servers = []
 
     return {
-        "providers": validate_providers(raw["providers"]) if "providers" in raw else [],
         "provider_models": (
             validate_provider_models(raw["provider_models"])
             if "provider_models" in raw

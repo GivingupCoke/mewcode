@@ -870,11 +870,12 @@ class TestNotification:
 
 
 class TestConfig:
-    def test_enable_fork_default(self, tmp_path: Path):
+    def test_enable_fork_default(self, tmp_path: Path, *, split_config):
         from mewcode.config import load_config
 
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(
+        split_config(
+            cfg,
             textwrap.dedent("""\
         providers:
           - name: test
@@ -887,11 +888,12 @@ class TestConfig:
         assert config.enable_fork is False
         assert config.enable_verification_agent is False
 
-    def test_enable_fork_true(self, tmp_path: Path):
+    def test_enable_fork_true(self, tmp_path: Path, *, split_config):
         from mewcode.config import load_config
 
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(
+        split_config(
+            cfg,
             textwrap.dedent("""\
         providers:
           - name: test

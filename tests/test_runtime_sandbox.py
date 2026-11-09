@@ -860,14 +860,6 @@ def test_permission_decision_carries_runtime_policy_snapshot(tmp_path: Path) -> 
 
 def test_sandbox_config_is_validated_with_safe_defaults() -> None:
     raw = {
-        "providers": [
-            {
-                "name": "test",
-                "protocol": "openai",
-                "base_url": "https://example.invalid",
-                "model": "test",
-            }
-        ],
         "sandbox": {"required": True, "network_access": False},
     }
 
@@ -884,9 +876,12 @@ def test_sandbox_config_is_validated_with_safe_defaults() -> None:
         validate_config_structure(raw)
 
 
-def test_sandbox_config_is_loaded_into_app_config(tmp_path: Path) -> None:
+def test_sandbox_config_is_loaded_into_app_config(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"

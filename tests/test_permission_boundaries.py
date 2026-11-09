@@ -590,7 +590,9 @@ def _write_project_config(project: Path, base_url: str = "https://example.invali
     )
 
 
-def test_project_config_requires_persistent_trust(tmp_path: Path) -> None:
+def test_project_config_requires_persistent_trust(
+    tmp_path: Path, *, split_config
+) -> None:
     project = tmp_path / "project"
     project.mkdir()
     _write_project_config(project)
@@ -605,7 +607,7 @@ def test_project_config_requires_persistent_trust(tmp_path: Path) -> None:
 
 
 def test_project_trust_remains_valid_when_executable_config_changes(
-    tmp_path: Path,
+    tmp_path: Path, *, split_config
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -819,7 +821,7 @@ def test_empty_project_trust_baseline_reports_later_added_files(
 
 
 def test_project_skill_does_not_require_trust_without_project_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -827,7 +829,8 @@ def test_project_skill_does_not_require_trust_without_project_config(
     script = project / ".mewcode" / "skills" / "demo" / "references" / "tool.py"
     home_config.parent.mkdir(parents=True)
     script.parent.mkdir(parents=True)
-    home_config.write_text(
+    split_config(
+        home_config,
         "providers:\n"
         "  - name: user\n"
         "    protocol: openai\n"

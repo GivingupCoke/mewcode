@@ -165,13 +165,14 @@ def test_cli_does_not_leave_worktree_when_runtime_config_fails(
     )
 
     assert result.returncode == 1
-    assert "No config file found" in result.stderr
+    assert "No user provider file found" in result.stderr
+    assert "~/.mewcode/providers.yaml" in result.stderr
     worktrees = list((home / ".mewcode" / "worktrees").glob("*/wt-*"))
     assert worktrees == []
 
 
 def test_cli_rolls_back_worktree_when_destination_config_is_invalid(
-    git_repo: Path, tmp_path: Path
+    git_repo: Path, tmp_path: Path, *, split_config
 ) -> None:
     project_config = git_repo / ".mewcode" / "config.yaml"
     project_config.parent.mkdir()
@@ -200,7 +201,8 @@ def test_cli_rolls_back_worktree_when_destination_config_is_invalid(
     home = tmp_path / "home"
     user_config = home / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -236,7 +238,7 @@ def test_cli_rolls_back_worktree_when_destination_config_is_invalid(
 
 
 def test_cli_loads_hooks_from_target_commit_and_rolls_back_on_failure(
-    git_repo: Path, tmp_path: Path
+    git_repo: Path, tmp_path: Path, *, split_config
 ) -> None:
     hook_file = git_repo / ".mewcode" / "hooks" / "hooks.yaml"
     hook_file.parent.mkdir(parents=True)
@@ -260,7 +262,8 @@ def test_cli_loads_hooks_from_target_commit_and_rolls_back_on_failure(
     home = tmp_path / "home"
     user_config = home / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -297,14 +300,15 @@ def test_cli_loads_hooks_from_target_commit_and_rolls_back_on_failure(
 
 
 def test_cli_rolls_back_worktree_when_runtime_construction_fails(
-    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     import mewcode.__main__ as entrypoint
 
     home = tmp_path / "home"
     user_config = home / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -340,14 +344,15 @@ def test_cli_rolls_back_worktree_when_runtime_construction_fails(
 
 
 def test_cli_rolls_back_worktree_when_sandbox_initialization_raises(
-    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     import mewcode.__main__ as entrypoint
 
     home = tmp_path / "home"
     user_config = home / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -382,14 +387,15 @@ def test_cli_rolls_back_worktree_when_sandbox_initialization_raises(
 
 
 def test_cli_rolls_back_worktree_when_sandbox_construction_raises(
-    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     import mewcode.__main__ as entrypoint
 
     home = tmp_path / "home"
     user_config = home / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -424,14 +430,15 @@ def test_cli_rolls_back_worktree_when_sandbox_construction_raises(
 
 
 def test_cli_rolls_back_worktree_when_entering_target_fails(
-    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     import mewcode.__main__ as entrypoint
 
     home = tmp_path / "home"
     user_config = home / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"

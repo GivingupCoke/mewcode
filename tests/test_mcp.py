@@ -85,24 +85,30 @@ class TestBuildChildEnv:
 # ===========================================================================
 
 class TestLoadConfigMCP:
-    def _write_config(self, tmp_path: Path, content: str) -> Path:
+    def _write_config(self, tmp_path: Path, content: str, *, split_config) -> Path:
         p = tmp_path / "config.yaml"
-        p.write_text(textwrap.dedent(content))
+        split_config(p, textwrap.dedent(content))
         return p
 
-    def test_no_mcp_servers(self, tmp_path: Path) -> None:
-        path = self._write_config(tmp_path, """\
+    def test_no_mcp_servers(self, tmp_path: Path, *, split_config) -> None:
+        path = self._write_config(
+            tmp_path,
+            """\
             providers:
               - name: test
                 protocol: openai
                 base_url: http://localhost
                 model: gpt-4o
-        """)
+        """,
+            split_config=split_config,
+        )
         config = load_config(path)
         assert config.mcp_servers == []
 
-    def test_stdio_server(self, tmp_path: Path) -> None:
-        path = self._write_config(tmp_path, """\
+    def test_stdio_server(self, tmp_path: Path, *, split_config) -> None:
+        path = self._write_config(
+            tmp_path,
+            """\
             providers:
               - name: test
                 protocol: openai
@@ -115,7 +121,9 @@ class TestLoadConfigMCP:
                   args: ["-y", "@modelcontextprotocol/server-github"]
                   env:
                     GITHUB_TOKEN: "${GITHUB_TOKEN}"
-        """)
+        """,
+            split_config=split_config,
+        )
         config = load_config(path)
         assert len(config.mcp_servers) == 1
         srv = config.mcp_servers[0]
@@ -124,8 +132,10 @@ class TestLoadConfigMCP:
         assert srv.is_stdio is True
         assert srv.args == ["-y", "@modelcontextprotocol/server-github"]
 
-    def test_http_server(self, tmp_path: Path) -> None:
-        path = self._write_config(tmp_path, """\
+    def test_http_server(self, tmp_path: Path, *, split_config) -> None:
+        path = self._write_config(
+            tmp_path,
+            """\
             providers:
               - name: test
                 protocol: openai
@@ -137,15 +147,19 @@ class TestLoadConfigMCP:
                   url: "https://api.example.com/mcp"
                   headers:
                     Authorization: "Bearer ${TOKEN}"
-        """)
+        """,
+            split_config=split_config,
+        )
         config = load_config(path)
         srv = config.mcp_servers[0]
         assert srv.name == "remote"
         assert srv.url == "https://api.example.com/mcp"
         assert srv.is_stdio is False
 
-    def test_both_command_and_url_errors(self, tmp_path: Path) -> None:
-        path = self._write_config(tmp_path, """\
+    def test_both_command_and_url_errors(self, tmp_path: Path, *, split_config) -> None:
+        path = self._write_config(
+            tmp_path,
+            """\
             providers:
               - name: test
                 protocol: openai
@@ -156,12 +170,16 @@ class TestLoadConfigMCP:
                 bad:
                   command: npx
                   url: "https://example.com"
-        """)
+        """,
+            split_config=split_config,
+        )
         with pytest.raises(ConfigError, match="cannot have both"):
             load_config(path)
 
-    def test_neither_command_nor_url_errors(self, tmp_path: Path) -> None:
-        path = self._write_config(tmp_path, """\
+    def test_neither_command_nor_url_errors(self, tmp_path: Path, *, split_config) -> None:
+        path = self._write_config(
+            tmp_path,
+            """\
             providers:
               - name: test
                 protocol: openai
@@ -172,7 +190,9 @@ class TestLoadConfigMCP:
                 bad:
                   env:
                     FOO: bar
-        """)
+        """,
+            split_config=split_config,
+        )
         with pytest.raises(ConfigError, match="must have either"):
             load_config(path)
 

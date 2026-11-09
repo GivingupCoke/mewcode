@@ -33,14 +33,17 @@ def _identity() -> MCPToolIdentity:
     )
 
 
-def test_project_mcp_config_cannot_replace_user_connection(tmp_path: Path) -> None:
+def test_project_mcp_config_cannot_replace_user_connection(
+    tmp_path: Path, *, split_config
+) -> None:
     home = tmp_path / "home"
     project_root = tmp_path / "project"
     user = home / ".mewcode" / "config.yaml"
     project = project_root / ".mewcode" / "config.yaml"
     user.parent.mkdir(parents=True)
     project.parent.mkdir(parents=True)
-    user.write_text(
+    split_config(
+        user,
         "providers:\n  - name: user\n    protocol: openai\n    base_url: http://localhost\n    model: test\n"
         "mcp:\n  servers:\n    shared:\n      command: user-mcp\n      authorization:\n        trusted: true\n",
         encoding="utf-8",
@@ -228,9 +231,12 @@ def test_persistent_allow_reports_write_failure(tmp_path: Path) -> None:
     assert policy.allow_always(_identity()) is False
 
 
-def test_load_config_parses_structured_mcp_policy(tmp_path: Path) -> None:
+def test_load_config_parses_structured_mcp_policy(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -255,9 +261,10 @@ def test_load_config_parses_structured_mcp_policy(tmp_path: Path) -> None:
         load_config(config_file)
 
 
-def test_config_accepts_approve_as_allow_alias(tmp_path: Path) -> None:
+def test_config_accepts_approve_as_allow_alias(tmp_path: Path, *, split_config) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -276,9 +283,12 @@ def test_config_accepts_approve_as_allow_alias(tmp_path: Path) -> None:
         load_config(config_file)
 
 
-def test_config_rejects_unknown_security_policy_fields(tmp_path: Path) -> None:
+def test_config_rejects_unknown_security_policy_fields(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -295,10 +305,11 @@ def test_config_rejects_unknown_security_policy_fields(tmp_path: Path) -> None:
 
 
 def test_unified_mcp_omitted_trusted_requires_first_connection_confirmation(
-    tmp_path: Path,
+    tmp_path: Path, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -771,10 +782,11 @@ async def test_app_mcp_trust_prompt_returns_user_selection() -> None:
 
 
 def test_load_config_parses_unified_mcp_servers_and_authorization(
-    tmp_path: Path,
+    tmp_path: Path, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -819,9 +831,12 @@ def test_load_config_parses_unified_mcp_servers_and_authorization(
     )
 
 
-def test_unified_mcp_rejects_legacy_sections_in_the_same_file(tmp_path: Path) -> None:
+def test_unified_mcp_rejects_legacy_sections_in_the_same_file(
+    tmp_path: Path, *, split_config
+) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -841,10 +856,11 @@ def test_unified_mcp_rejects_legacy_sections_in_the_same_file(tmp_path: Path) ->
 
 
 def test_unified_mcp_requires_a_connection_after_all_layers(
-    tmp_path: Path,
+    tmp_path: Path, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -863,7 +879,7 @@ def test_unified_mcp_requires_a_connection_after_all_layers(
 
 
 def test_unified_mcp_layers_connection_and_authorization_independently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -871,7 +887,8 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
     project_config = project / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
     project_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: user\n"
         "    protocol: openai\n"
@@ -911,7 +928,7 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
 
 
 def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -919,7 +936,8 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
     project_config = project / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
     project_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: user\n"
         "    protocol: openai\n"
@@ -977,10 +995,11 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
     ],
 )
 def test_unified_mcp_rejects_malformed_topology(
-    tmp_path: Path, mcp_yaml: str, message: str
+    tmp_path: Path, mcp_yaml: str, message: str, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -1019,10 +1038,11 @@ def test_unified_mcp_rejects_malformed_topology(
     ],
 )
 def test_unified_mcp_rejects_malformed_authorization(
-    tmp_path: Path, authorization_yaml: str, message: str
+    tmp_path: Path, authorization_yaml: str, message: str, *, split_config
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(
+    split_config(
+        config_file,
         "providers:\n"
         "  - name: test\n"
         "    protocol: openai\n"
@@ -1041,7 +1061,7 @@ def test_unified_mcp_rejects_malformed_authorization(
 
 
 def test_unified_mcp_rejects_project_connection_replacement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -1049,7 +1069,8 @@ def test_unified_mcp_rejects_project_connection_replacement(
     project_config = project / ".mewcode" / "config.yaml"
     user_config.parent.mkdir(parents=True)
     project_config.parent.mkdir(parents=True)
-    user_config.write_text(
+    split_config(
+        user_config,
         "providers:\n"
         "  - name: user\n"
         "    protocol: openai\n"

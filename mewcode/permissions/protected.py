@@ -29,6 +29,7 @@ _PROJECT_CONTROL_FILES = (
 )
 _USER_CONTROL_FILES = (
     "config.yaml",
+    "providers.yaml",
     "mcp.yaml",
     "mcp-state.yaml",
     "mcp-state.yaml.lock",
@@ -40,6 +41,7 @@ _USER_CONTROL_FILES = (
 _RULE_MARKER = re.compile(
     r"(?:^|[\s'\"=;|&()<>/\\])\.mewcode[/\\](?:"
     r"(?:config(?:\.local)?\.yaml|"
+    r"providers\.yaml|"
     r"permissions(?:\.local)?\.yaml|"
     r"mcp(?:\.local)?\.yaml|"
     r"mcp-state\.yaml|mcp-trust\.yaml|mcp-rules\.yaml|"
@@ -51,6 +53,7 @@ _RULE_MARKER = re.compile(
 _CONTROL_BASENAME_MARKER = re.compile(
     r"(?:^|[\s'\"=;|&()<>/\\])(?:"
     r"config(?:\.local)?\.yaml|"
+    r"providers\.yaml|"
     r"permissions(?:\.local)?\.yaml|"
     r"mcp(?:\.local)?\.yaml|"
     r"mcp-state\.yaml|mcp-trust\.yaml|mcp-rules\.yaml|"
