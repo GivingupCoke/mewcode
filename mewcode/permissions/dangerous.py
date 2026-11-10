@@ -442,6 +442,14 @@ def _unwrap_wrapper(tokens: list[str], program: str) -> list[str]:
     return tokens[index:]
 
 
+def unwrap_command_wrapper(argv: list[str] | tuple[str, ...]) -> list[str] | None:
+    """Return the command run by ``sudo``/``command``/``env``; None if not wrapped."""
+
+    if not argv or _program_name(argv[0]) not in _COMMAND_WRAPPERS:
+        return None
+    return _unwrap_wrapper(list(argv), _program_name(argv[0]))
+
+
 def _normalize_powershell_scriptblock(payload: str) -> str:
     """Return the body of a literal ``& { ... }`` or ``. { ... }`` block."""
 

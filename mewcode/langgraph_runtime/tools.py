@@ -226,6 +226,28 @@ def snapshot_permission_checker(
     return snapshot
 
 
+def _permission_check_failed(tool: Tool, exc: Exception) -> Decision:
+    # 权限检查本身出错时只拒绝这一次调用：异常若继续上抛，本轮会中断，
+    # 检查点里会留下没有工具结果的 tool_call，后续每次模型请求都无法通过校验。
+    log.warning("Permission check for %s raised; rejecting the call", tool.name, exc_info=True)
+    return Decision(
+        "deny",
+        f"permission check failed: {type(exc).__name__}: {exc}",
+        persistence_allowed=False,
+    )
+
+
+def _check_permission(
+    checker: PermissionChecker | Any,
+    tool: Tool,
+    arguments: dict[str, Any],
+) -> Decision:
+    try:
+        return checker.check(tool, arguments)
+    except Exception as exc:  # noqa: BLE001 - permission errors must fail closed
+        return _permission_check_failed(tool, exc)
+
+
 def _recheck_permission(
     checker: PermissionChecker | Any,
     tool: Tool,
@@ -234,14 +256,17 @@ def _recheck_permission(
 ) -> Decision:
     """Use an explicitly implemented recheck, not a mock's dynamic attribute."""
 
-    if callable(getattr(type(checker), "recheck", None)):
-        recheck_call = cast(
-            Callable[[Tool, dict[str, Any], ToolExecutionContext | None], Decision],
-            checker.recheck,
-        )
-        return recheck_call(tool, arguments, execution_context)
-    check_call = cast(Callable[[Tool, dict[str, Any]], Decision], checker.check)
-    return check_call(tool, arguments)
+    try:
+        if callable(getattr(type(checker), "recheck", None)):
+            recheck_call = cast(
+                Callable[[Tool, dict[str, Any], ToolExecutionContext | None], Decision],
+                checker.recheck,
+            )
+            return recheck_call(tool, arguments, execution_context)
+        check_call = cast(Callable[[Tool, dict[str, Any]], Decision], checker.check)
+        return check_call(tool, arguments)
+    except Exception as exc:  # noqa: BLE001 - permission errors must fail closed
+        return _permission_check_failed(tool, exc)
 
 
 def _serialize_execution_context(
@@ -469,7 +494,7 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
                     continue
 
             decision = (
-                self.permission_checker.check(tool, canonical)
+                _check_permission(self.permission_checker, tool, canonical)
                 if self.permission_checker is not None
                 else Decision("allow", "no permission checker")
             )
@@ -1395,7 +1420,9 @@ class MewCodeSecureToolNode:
         execution_context = None
         approval_granted = False
         if permission_checker is not None:
-            decision = permission_checker.check(tool, canonical_arguments)
+            decision = _check_permission(
+                permission_checker, tool, canonical_arguments
+            )
             execution_context = self._bind_execution_scope(decision.execution_context)
             denied, approval_granted = await self._resolve_permission(
                 canonical_call, tool, decision, permission_checker

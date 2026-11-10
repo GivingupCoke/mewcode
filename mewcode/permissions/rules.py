@@ -72,6 +72,10 @@ def _program_name(value: str) -> str:
     return name.removesuffix(".exe")
 
 
+def _is_path_qualified(value: str) -> bool:
+    return "/" in value or "\\" in value
+
+
 def _canonical_path(value: str | Path) -> str:
     return os.path.normcase(str(Path(value).expanduser().resolve(strict=False)))
 
@@ -112,12 +116,27 @@ class PrefixRule:
 
     def matches(self, shell_ast: ShellAst | None) -> bool:
         argv = _single_static_command_argv(shell_ast)
-        if argv is None or len(argv) < len(self.pattern):
+        return argv is not None and self.matches_argv(argv)
+
+    def matches_argv(self, argv: tuple[str, ...]) -> bool:
+        """Match the static leading words of one command the shell will run."""
+        if len(argv) < len(self.pattern):
             return False
-        if argv[: len(self.pattern)] != self.pattern:
+        if argv[1 : len(self.pattern)] != self.pattern[1:]:
             return False
+        program = argv[0]
+        if program != self.pattern[0]:
+            # 限制类规则同样拦截用路径调用的同名程序（如 /usr/bin/git）；
+            # 放行规则仍要求逐字匹配，避免把授权扩大到其他可执行文件。
+            if (
+                self.decision == "allow"
+                or not _is_path_qualified(program)
+                or _is_path_qualified(self.pattern[0])
+                or _program_name(program) != _program_name(self.pattern[0])
+            ):
+                return False
         if self.host_executable is not None:
-            return self.host_executable.matches(argv[0])
+            return self.host_executable.matches(program)
         return True
 
 
@@ -149,6 +168,108 @@ def _nested_shells_have_static_structure(
         if not _nested_shells_have_static_structure(nested):
             return False
     return True
+
+
+_MAX_INVOCATION_DEPTH = 12
+
+
+@dataclass(frozen=True)
+class _ShellInvocation:
+    """One command the shell will run, as a rule would see it on its own."""
+
+    argv: tuple[str, ...]
+    """Leading words without expansions; later words cannot be matched."""
+    text: str
+    normalized_text: str
+    """Program basename and words joined by single spaces, for legacy denies."""
+
+    @classmethod
+    def build(
+        cls, argv: tuple[str, ...], static_argc: int, text: str
+    ) -> _ShellInvocation:
+        words = list(argv)
+        if words:
+            words[0] = words[0].replace("\\", "/").rsplit("/", 1)[-1]
+        return cls(argv[:static_argc], text, " ".join(words))
+
+    def matches_legacy(self, rule: Rule) -> bool:
+        if rule.matches("Bash", self.text):
+            return True
+        # 旧版文本规则只在拒绝时放宽到规范化形式（/bin/rm、制表符分隔等），
+        # 放行仍要求原文匹配。
+        return rule.effect == "deny" and rule.matches("Bash", self.normalized_text)
+
+
+def _shell_invocations(shell_analysis: ShellAnalysis | None) -> list[_ShellInvocation]:
+    """Collect every command, including nested ``-c`` shells and wrapped commands."""
+    invocations: list[_ShellInvocation] = []
+    _collect_analysis_invocations(shell_analysis, invocations, depth=0)
+    return invocations
+
+
+def _collect_analysis_invocations(
+    analysis: ShellAnalysis | None,
+    invocations: list[_ShellInvocation],
+    *,
+    depth: int,
+) -> None:
+    if analysis is None or depth > _MAX_INVOCATION_DEPTH:
+        return
+    if analysis.ast is not None:
+        for command in analysis.ast.commands:
+            if command.static_argc is not None:
+                static_argc = command.static_argc
+            else:
+                static_argc = 0 if command.dynamic else len(command.argv)
+            _collect_command_invocations(
+                command.argv, static_argc, command.text, invocations, depth=depth
+            )
+    for nested in analysis.nested_shells:
+        _collect_analysis_invocations(nested, invocations, depth=depth + 1)
+
+
+def _collect_command_invocations(
+    argv: tuple[str, ...],
+    static_argc: int,
+    text: str,
+    invocations: list[_ShellInvocation],
+    *,
+    depth: int,
+) -> None:
+    from mewcode.permissions.dangerous import unwrap_command_wrapper
+    from mewcode.permissions.resources import analyze_inline_shell_command
+    from mewcode.shell_analysis import ShellDialect, analyze_shell_command
+
+    invocations.append(_ShellInvocation.build(argv, static_argc, text))
+    if depth >= _MAX_INVOCATION_DEPTH:
+        return
+    unwrapped = unwrap_command_wrapper(argv[:static_argc])
+    if not unwrapped:
+        return
+    # 只展开静态部分里的包装命令；被包装的命令同样按单独执行时的规则判断。
+    wrapped = tuple(unwrapped) + argv[static_argc:]
+    wrapped_static = len(unwrapped)
+    _collect_command_invocations(
+        wrapped, wrapped_static, " ".join(wrapped), invocations, depth=depth + 1
+    )
+    if wrapped_static < len(wrapped):
+        return
+    # 直接出现的 bash -c 已由 Shell 分析展开；env/sudo 包装后的需要在此解析。
+    inline = analyze_inline_shell_command(list(wrapped))
+    if inline is not None and inline.complete and inline.source is not None:
+        _collect_analysis_invocations(
+            analyze_shell_command(inline.source, ShellDialect.BASH),
+            invocations,
+            depth=depth + 1,
+        )
+
+
+def _strictest_restriction(effects: list[PolicyEffect | None]) -> PolicyEffect | None:
+    if "deny" in effects:
+        return "deny"
+    if "ask" in effects:
+        return "ask"
+    return None
 
 
 def build_shell_prefix_rule(command: str, dialect: ShellDialect) -> PrefixRule | None:
@@ -483,34 +604,70 @@ class RuleEngine:
             tiers = self._load_tiers()
         except InvalidRulesError:
             return "deny"
-        for rules in tiers:
-            for rule in reversed(rules):
-                if isinstance(rule, Rule):
-                    if not rule.matches(tool_name, content):
-                        continue
-                    # Legacy YAML rules match the raw command text.  A raw-text
-                    # allow must not authorize shell syntax that was not
-                    # represented by the matched command itself (for example
-                    # redirections, command lists, or expansions).  The AST is
-                    # therefore a mandatory second gate for Bash allows.  A
-                    # legacy deny remains text-based so it can still fail
-                    # closed when parsing is unavailable or incomplete.
-                    if tool_name == "Bash" and rule.effect == "allow":
-                        ast = shell_analysis.ast if shell_analysis is not None else None
-                        if (
-                            _single_static_command_argv(ast) is None
-                            or not _nested_shells_have_static_structure(shell_analysis)
-                        ):
-                            continue
+        ordered = [rule for rules in tiers for rule in reversed(rules)]
+        effect = self._evaluate_whole_command(
+            ordered, tool_name, content, shell_analysis
+        )
+        if tool_name != "Bash" or effect == "deny":
+            return effect
+        # 放行规则只授权单条静态命令；禁止/确认规则则对组合命令、嵌套 Shell
+        # 和包装命令里的每条子命令生效，取最严格的结果（与 Codex 的
+        # check_multiple 一致）。每条子命令按它单独执行时的规则优先级判断，
+        # 因此本地 allow 仍可覆盖项目级 forbidden。
+        restriction = _strictest_restriction(
+            [
+                self._evaluate_invocation(ordered, invocation)
+                for invocation in _shell_invocations(shell_analysis)
+            ]
+        )
+        return restriction or effect
+
+    @staticmethod
+    def _evaluate_invocation(
+        ordered: list[PolicyRule], invocation: _ShellInvocation
+    ) -> PolicyEffect | None:
+        for rule in ordered:
+            if isinstance(rule, Rule):
+                if invocation.matches_legacy(rule):
                     return rule.effect
-                elif tool_name == "Bash" and rule.matches(
-                    shell_analysis.ast if shell_analysis is not None else None
-                ):
-                    if rule.decision == "allow" and not _nested_shells_have_static_structure(
-                        shell_analysis
+            elif rule.matches_argv(invocation.argv):
+                return _prefix_rule_effect(rule.decision)
+        return None
+
+    @staticmethod
+    def _evaluate_whole_command(
+        ordered: list[PolicyRule],
+        tool_name: str,
+        content: str,
+        shell_analysis: ShellAnalysis | None,
+    ) -> PolicyEffect | None:
+        for rule in ordered:
+            if isinstance(rule, Rule):
+                if not rule.matches(tool_name, content):
+                    continue
+                # Legacy YAML rules match the raw command text.  A raw-text
+                # allow must not authorize shell syntax that was not
+                # represented by the matched command itself (for example
+                # redirections, command lists, or expansions).  The AST is
+                # therefore a mandatory second gate for Bash allows.  A
+                # legacy deny remains text-based so it can still fail
+                # closed when parsing is unavailable or incomplete.
+                if tool_name == "Bash" and rule.effect == "allow":
+                    ast = shell_analysis.ast if shell_analysis is not None else None
+                    if (
+                        _single_static_command_argv(ast) is None
+                        or not _nested_shells_have_static_structure(shell_analysis)
                     ):
                         continue
-                    return _prefix_rule_effect(rule.decision)
+                return rule.effect
+            elif tool_name == "Bash" and rule.matches(
+                shell_analysis.ast if shell_analysis is not None else None
+            ):
+                if rule.decision == "allow" and not _nested_shells_have_static_structure(
+                    shell_analysis
+                ):
+                    continue
+                return _prefix_rule_effect(rule.decision)
         return None
 
     def append_local_rule(self, rule: Rule) -> bool:

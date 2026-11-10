@@ -477,3 +477,324 @@ class TestExecPolicyHardBoundaries:
         decision = checker.check(Bash(ShellDialect.BASH), {"command": "mew inspect"})
 
         assert decision.effect == "deny"
+
+
+def write_local_rules(project: Path, source: str) -> None:
+    auto_rules = project / ".mewcode" / "rules" / "auto.rules"
+    auto_rules.parent.mkdir(parents=True, exist_ok=True)
+    auto_rules.write_text(source, encoding="utf-8")
+
+
+def make_layered_checker(project: Path) -> PermissionChecker:
+    return PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(project)),
+        rule_engine=RuleEngine(
+            project_rules_path=project / ".mewcode" / "permissions.yaml",
+            local_rules_path=project / ".mewcode" / "permissions.local.yaml",
+        ),
+        mode=PermissionMode.DEFAULT,
+        shell_dialect=ShellDialect.BASH,
+    )
+
+
+class TestRestrictiveRulesInsideCompositeCommands:
+    """forbidden/prompt 规则按每条子命令单独执行时的结论取最严格结果。"""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status && git push",
+            "git push; echo done",
+            "git status || git push origin main",
+            "echo start | git push",
+            "cd repo && git push > push.log",
+            "FOO=1 git push",
+            "if true; then git push; fi",
+            "for remote in a b; do git push; done",
+            "echo $(git push)",
+            'git push origin "$(git branch --show-current)"',
+            "bash -c 'git push'",
+            "bash -c 'git status && git push'",
+            "sh -c \"bash -c 'git push'\"",
+            "env git push",
+            "env GIT_TRACE=1 git push --force",
+            "command git push",
+            "sudo -u root git push",
+            "env bash -c 'git push'",
+            "/usr/bin/git push",
+            "./bin/git push",
+        ],
+    )
+    def test_forbidden_rule_denies_nested_or_wrapped_command(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            'prefix_rule(pattern=["git", "push"], decision="forbidden")\n',
+        )
+
+        decision = make_checker(tmp_path, rules_dir).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert decision.effect == "deny"
+        assert decision.reason == "权限规则拒绝"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status && echo push",
+            "echo git push",
+            "git pushx",
+            "git -C repo status && git pull",
+            '"$GIT" push',
+            "bash -c 'echo git push'",
+        ],
+    )
+    def test_forbidden_rule_does_not_match_other_commands(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        baseline = make_checker(tmp_path, rules_dir).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+        write_rules(
+            rules_dir,
+            'prefix_rule(pattern=["git", "push"], decision="forbidden")\n',
+        )
+
+        decision = make_checker(tmp_path, rules_dir).check(
+            Bash(ShellDialect.BASH), {"command": command}
+        )
+
+        assert (decision.effect, decision.reason) == (
+            baseline.effect,
+            baseline.reason,
+        )
+
+    @pytest.mark.parametrize("command", ["ls && pwd", "pwd; ls -la", "bash -c 'ls'"])
+    def test_prompt_rule_stops_read_only_fast_path_inside_composite(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(rules_dir, 'prefix_rule(pattern=["ls"], decision="prompt")\n')
+        checker = make_checker(tmp_path, rules_dir)
+
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": command})
+
+        assert decision.effect == "ask"
+        assert decision.reason == "权限规则要求确认"
+
+    def test_forbidden_wins_over_prompt_across_subcommands(
+        self, tmp_path: Path
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            """
+prefix_rule(pattern=["git", "status"], decision="prompt")
+prefix_rule(pattern=["git", "push"], decision="forbidden")
+""",
+        )
+
+        decision = make_checker(tmp_path, rules_dir).check(
+            Bash(ShellDialect.BASH), {"command": "git status && git push"}
+        )
+
+        assert decision.effect == "deny"
+
+    def test_allow_on_wrapper_does_not_authorize_forbidden_wrapped_command(
+        self, tmp_path: Path
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            """
+prefix_rule(pattern=["env"], decision="allow")
+prefix_rule(pattern=["bash"], decision="allow")
+prefix_rule(pattern=["git", "push"], decision="forbidden")
+""",
+        )
+        checker = make_checker(tmp_path, rules_dir)
+
+        wrapped = checker.check(Bash(ShellDialect.BASH), {"command": "env git push"})
+        nested = checker.check(
+            Bash(ShellDialect.BASH), {"command": "bash -c 'git push'"}
+        )
+
+        assert wrapped.effect == "deny"
+        assert nested.effect == "deny"
+
+    def test_allow_rules_still_only_authorize_one_static_command(
+        self, tmp_path: Path
+    ) -> None:
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            """
+prefix_rule(pattern=["git", "push"], decision="allow")
+prefix_rule(pattern=["git", "status"], decision="allow")
+""",
+        )
+        checker = make_checker(tmp_path, rules_dir)
+
+        single = checker.check(Bash(ShellDialect.BASH), {"command": "git push"})
+        composite = checker.check(
+            Bash(ShellDialect.BASH), {"command": "git status && git push"}
+        )
+
+        assert single.effect == "allow"
+        assert composite.effect == "ask"
+
+    def test_local_allow_keeps_precedence_over_project_forbidden(
+        self, tmp_path: Path
+    ) -> None:
+        write_rules(
+            tmp_path / ".mewcode" / "rules",
+            'prefix_rule(pattern=["git", "push"], decision="forbidden")\n',
+        )
+        write_local_rules(
+            tmp_path,
+            'prefix_rule(pattern=["git", "push"], decision="allow")\n',
+        )
+        checker = make_layered_checker(tmp_path)
+
+        single = checker.check(Bash(ShellDialect.BASH), {"command": "git push"})
+        composite = checker.check(
+            Bash(ShellDialect.BASH), {"command": "git status && git push"}
+        )
+
+        assert single.effect == "allow"
+        assert composite.effect == "ask"
+
+    def test_local_forbidden_overrides_project_allow_inside_composite(
+        self, tmp_path: Path
+    ) -> None:
+        write_rules(
+            tmp_path / ".mewcode" / "rules",
+            'prefix_rule(pattern=["git", "push"], decision="allow")\n',
+        )
+        write_local_rules(
+            tmp_path,
+            'prefix_rule(pattern=["git", "push"], decision="forbidden")\n',
+        )
+
+        decision = make_layered_checker(tmp_path).check(
+            Bash(ShellDialect.BASH), {"command": "git status && git push"}
+        )
+
+        assert decision.effect == "deny"
+
+    def test_host_executable_constraint_applies_to_forbidden_subcommand(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        approved = tmp_path / "approved"
+        approved.mkdir()
+        restricted = approved / "mew"
+        restricted.write_text("placeholder", encoding="utf-8")
+        other = tmp_path / "other-mew"
+        other.write_text("placeholder", encoding="utf-8")
+        rules_dir = tmp_path / ".mewcode" / "rules"
+        write_rules(
+            rules_dir,
+            f"""
+prefix_rule(
+    pattern=["mew", "destroy"],
+    decision="forbidden",
+    host_executable=host_executable("mew", paths=[{str(approved)!r}]),
+)
+""",
+        )
+        checker = make_checker(tmp_path, rules_dir)
+
+        monkeypatch.setattr(
+            rules_module,
+            "shutil",
+            SimpleNamespace(which=lambda _name: str(restricted)),
+            raising=False,
+        )
+        matching = checker.check(
+            Bash(ShellDialect.BASH), {"command": "echo hi && mew destroy"}
+        )
+        monkeypatch.setattr(
+            rules_module,
+            "shutil",
+            SimpleNamespace(which=lambda _name: str(other)),
+            raising=False,
+        )
+        other_binary = checker.check(
+            Bash(ShellDialect.BASH), {"command": "echo hi && mew destroy"}
+        )
+
+        assert matching.effect == "deny"
+        assert other_binary.effect == "ask"
+
+    def test_legacy_yaml_deny_applies_to_each_subcommand(
+        self, tmp_path: Path
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(
+            '- rule: "Bash(git push*)"\n  effect: deny\n', encoding="utf-8"
+        )
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        composite = checker.check(
+            Bash(ShellDialect.BASH), {"command": "git status && git push origin"}
+        )
+        wrapped = checker.check(
+            Bash(ShellDialect.BASH), {"command": "env bash -c 'git push'"}
+        )
+
+        assert composite.effect == "deny"
+        assert wrapped.effect == "deny"
+
+    @pytest.mark.parametrize(
+        "command",
+        ["/bin/rm a.txt", "rm\ta.txt", "ls && /usr/bin/rm -f a.txt", "env rm a.txt"],
+    )
+    def test_legacy_yaml_deny_matches_normalized_program_and_spacing(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('- rule: "Bash(rm *)"\n  effect: deny\n', encoding="utf-8")
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        decision = checker.check(Bash(ShellDialect.BASH), {"command": command})
+
+        assert decision.effect == "deny"
+
+    def test_legacy_yaml_allow_still_requires_the_original_text(
+        self, tmp_path: Path
+    ) -> None:
+        legacy = tmp_path / ".mewcode" / "permissions.yaml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('- rule: "Bash(mew *)"\n  effect: allow\n', encoding="utf-8")
+        checker = PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(str(tmp_path)),
+            rule_engine=RuleEngine(project_rules_path=legacy),
+            mode=PermissionMode.DEFAULT,
+            shell_dialect=ShellDialect.BASH,
+        )
+
+        decision = checker.check(
+            Bash(ShellDialect.BASH), {"command": "./bin/mew --version"}
+        )
+
+        assert decision.effect == "ask"

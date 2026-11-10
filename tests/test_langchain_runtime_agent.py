@@ -1875,3 +1875,125 @@ async def test_run_recovers_from_openai_incomplete_max_output_tokens() -> None:
     assert model.max_tokens == 64_000
     assert any(isinstance(event, RetryEvent) for event in events)
     assert "done" in [message.content for message in conversation.history]
+
+
+class _FailingChecker:
+    """Raise from the first ``check`` call whose index is in ``failing_calls``."""
+
+    mode = "default"
+    plan_file_path = ""
+
+    def __init__(self, failing_calls: set[int]) -> None:
+        self.failing_calls = failing_calls
+        self.calls = 0
+
+    def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+        del tool, arguments
+        self.calls += 1
+        if self.calls in self.failing_calls:
+            raise RuntimeError("Could not determine home directory.")
+        return Decision("allow", "test allow")
+
+
+class _ToolResultModel(_Model):
+    """Request one Write call, then record the tool results it is shown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_tool_results: list[tuple[str, str]] = []
+
+    async def ainvoke(self, messages, **kwargs):
+        if self.invocations >= 1:
+            self.seen_tool_results = [
+                (str(message.tool_call_id), str(message.content))
+                for message in messages
+                if isinstance(message, ToolMessage)
+            ]
+        return await super().ainvoke(messages, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_calls",
+    [{1}, {2}],
+    ids=["preparation-check", "pre-execution-recheck"],
+)
+async def test_permission_check_exception_rejects_call_and_keeps_message_chain(
+    failing_calls: set[int],
+) -> None:
+    calls: list[int] = []
+    registry = ToolRegistry()
+    registry.register(_Tool(calls))
+    model = _ToolResultModel()
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=registry,
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id=f"failing-permission-check-{min(failing_calls)}",
+        permission_checker=_FailingChecker(failing_calls),  # type: ignore[arg-type]
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("write")
+
+    events = [event async for event in runtime.run(conversation)]
+
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    assert calls == []
+    assert model.invocations == 2
+    assert len(model.seen_tool_results) == 1
+    call_id, content = model.seen_tool_results[0]
+    assert call_id == "call-1"
+    assert "Permission denied" in content
+    assert "permission check failed" in content
+    assert "Could not determine home directory" in content
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_tilde_path_is_rejected_without_breaking_the_turn(
+    tmp_path,
+) -> None:
+    from mewcode.tools.bash import Bash
+
+    class _TildeModel(_ToolResultModel):
+        async def ainvoke(self, messages, **kwargs):
+            if self.invocations == 0:
+                self.invocations += 1
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "Bash",
+                            "args": {"command": "ls ~mewcode-no-such-user-1f3a"},
+                        }
+                    ],
+                )
+            return await super().ainvoke(messages, **kwargs)
+
+    checker = PermissionChecker(
+        detector=DangerousCommandDetector(),
+        sandbox=PathSandbox(str(tmp_path)),
+        rule_engine=RuleEngine(),
+        mode=PermissionMode.DEFAULT,
+        shell_dialect="bash",
+    )
+    registry = ToolRegistry()
+    registry.register(Bash())
+    model = _TildeModel()
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=registry,
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="unresolvable-tilde",
+        permission_checker=checker,
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("list it")
+
+    events = [event async for event in runtime.run(conversation)]
+
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    assert [call_id for call_id, _ in model.seen_tool_results] == ["call-1"]
+    assert "permission check failed" in model.seen_tool_results[0][1]

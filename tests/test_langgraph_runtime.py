@@ -1200,7 +1200,7 @@ async def test_create_agent_scope_initialization_failure_cleans_up(
 
 
 @pytest.mark.asyncio
-async def test_create_agent_cleans_up_after_execution_middleware_failure(
+async def test_create_agent_rejects_and_cleans_up_when_revalidation_raises(
     execution_middlewares: list[MewCodeToolExecutionMiddleware],
 ) -> None:
     class _FailingChecker(_RecordingChecker):
@@ -1216,12 +1216,18 @@ async def test_create_agent_cleans_up_after_execution_middleware_failure(
         permission_checker=_FailingChecker(calls),  # type: ignore[arg-type]
     )
 
-    with pytest.raises(RuntimeError, match="revalidation failed"):
-        await asyncio.wait_for(
-            graph.ainvoke({"messages": [HumanMessage(content="run tool")]}),
-            timeout=2,
-        )
+    # 复检异常只拒绝这次调用：工具结果仍写回消息链，本轮正常结束。
+    result = await asyncio.wait_for(
+        graph.ainvoke({"messages": [HumanMessage(content="run tool")]}),
+        timeout=2,
+    )
 
+    assert result["messages"][-1].content == "done"
+    rejected = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in rejected] == ["call-1"]
+    assert rejected[0].status == "error"
+    assert "permission check failed" in rejected[0].content
+    assert "revalidation failed" in rejected[0].content
     assert not any(event == "execute" for event, _ in calls)
     middleware = execution_middlewares[0]
     assert middleware._scheduler._runs == {}
@@ -1558,3 +1564,39 @@ async def test_tool_event_does_not_duplicate_unbounded_tool_output() -> None:
     event = update["tool_events"][0]
     assert "output" not in event
     assert event["output_preview"] == "x" * 1000
+
+
+class _RaisingChecker(_RecordingChecker):
+    def __init__(self, calls: list[tuple[str, Any]], *, fail_on: int) -> None:
+        super().__init__(calls)
+        self.fail_on = fail_on
+
+    def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
+        decision = super().check(tool, arguments)
+        if sum(name == "permission" for name, _ in self.calls) == self.fail_on:
+            raise ValueError("embedded null byte")
+        return decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on", [1, 2], ids=["prepare", "revalidate"])
+async def test_secure_tool_node_rejects_call_when_permission_check_raises(
+    fail_on: int,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(_RecordingTool(calls))
+    node = MewCodeSecureToolNode(
+        registry,
+        permission_checker=_RaisingChecker(calls, fail_on=fail_on),  # type: ignore[arg-type]
+    )
+
+    update = await node({"messages": [_tool_call()]})
+
+    assert "execute" not in [name for name, _ in calls]
+    message = update["messages"][0]
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == "call-1"
+    assert message.status == "error"
+    assert "permission check failed" in str(message.content)
+    assert "embedded null byte" in str(message.content)

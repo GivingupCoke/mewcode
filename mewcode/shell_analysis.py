@@ -43,6 +43,8 @@ class ShellCommandNode:
     start: int = 0
     end: int = 0
     argument_spans: tuple[tuple[int, int], ...] = ()
+    # 开头连续的无展开单词数；None 表示解析器未提供逐词信息。
+    static_argc: int | None = None
 
 
 @dataclass(frozen=True)
@@ -382,7 +384,15 @@ def _parse_bash(
                 assignment_only, _ = _static_assignment_command(node)
                 if assignment_only:
                     continue
-                dynamic = any(getattr(word, "parts", ()) for word in words)
+                static_argc = next(
+                    (
+                        index
+                        for index, word in enumerate(words)
+                        if getattr(word, "parts", ())
+                    ),
+                    len(words),
+                )
+                dynamic = static_argc < len(words)
                 argv = tuple(word.word for word in words)
                 commands.append(
                     ShellCommandNode(
@@ -393,6 +403,7 @@ def _parse_bash(
                         start=node.pos[0],
                         end=node.pos[1],
                         argument_spans=tuple(word.pos for word in words),
+                        static_argc=static_argc,
                     )
                 )
 
