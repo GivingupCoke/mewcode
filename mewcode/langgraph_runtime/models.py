@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Any
 
+import anthropic
 import httpx
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -21,13 +22,27 @@ class ModelConfigurationError(ValueError):
     """Raised when a provider cannot be represented by a LangChain model."""
 
 
+class _HashableTimeout(anthropic.Timeout):
+    """The Anthropic SDK's own timeout type, usable as an ``lru_cache`` key.
+
+    The Anthropic SDK is built on ``httpx2`` and does not convert the legacy
+    ``httpx.Timeout`` (the OpenAI SDK does), so passing one breaks every
+    request. langchain-anthropic also builds its HTTP clients through
+    ``functools.lru_cache`` factories, which require a hashable ``timeout``;
+    the SDK ``Timeout`` defines ``__eq__`` without ``__hash__``.
+    """
+
+    def __hash__(self) -> int:
+        return hash((self.connect, self.read, self.write, self.pool))
+
+
 class _InteractiveChatAnthropic(ChatAnthropic):
     """Use per-phase HTTP deadlines without a total streaming deadline."""
 
     @cached_property
     def _client_params(self) -> dict[str, Any]:
         params = dict(super()._client_params)
-        params["timeout"] = httpx.Timeout(
+        params["timeout"] = _HashableTimeout(
             connect=10.0,
             read=None,
             write=30.0,

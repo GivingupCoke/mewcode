@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator
 
 from anthropic import AsyncAnthropic
+from anthropic import Timeout as AnthropicTimeout
 import httpx
 from openai import AsyncOpenAI
 
@@ -37,6 +38,14 @@ from mewcode.tools.base import (
 # 由下一层 context window 解析逻辑接管。
 ANTHROPIC_MODEL_FETCH_TIMEOUT = 3.0
 INTERACTIVE_HTTP_TIMEOUT: Any = httpx.Timeout(
+    connect=10.0,
+    read=None,
+    write=30.0,
+    pool=30.0,
+)
+# Anthropic SDK 基于 httpx2，且不会像 OpenAI SDK 那样转换旧的 httpx.Timeout；
+# 传入 httpx.Timeout 会让每个请求在建立连接时失败，因此使用 SDK 自己的类型。
+ANTHROPIC_INTERACTIVE_HTTP_TIMEOUT: Any = AnthropicTimeout(
     connect=10.0,
     read=None,
     write=30.0,
@@ -139,7 +148,7 @@ class AnthropicClient(LLMClient):
         self._client = AsyncAnthropic(
             api_key=api_key,
             base_url=config.base_url,
-            timeout=INTERACTIVE_HTTP_TIMEOUT,
+            timeout=ANTHROPIC_INTERACTIVE_HTTP_TIMEOUT,
         )
 
     def set_max_output_tokens(self, tokens: int) -> None:

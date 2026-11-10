@@ -183,3 +183,118 @@ def test_factory_model_can_compile_the_mewcode_graph() -> None:
     assert {"__end__", "__start__", "model", "tools"}.issubset(
         graph.get_graph().nodes
     )
+
+
+def _anthropic_text_stream(text: str) -> bytes:
+    import json
+
+    events = [
+        {"type": "message_start", "message": {"id": "msg_local", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 3, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    ]
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
+@pytest.fixture
+def local_anthropic_server():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["content-length"]))
+            requests.append(self.path)
+            payload = _anthropic_text_stream("hello from local")
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_model_streams_a_real_request(local_anthropic_server) -> None:
+    base_url, requests = local_anthropic_server
+    chat_model = create_langchain_chat_model(
+        _provider("anthropic", model="claude-sonnet-4-6", base_url=base_url)
+    )
+
+    reply = await chat_model.ainvoke("hi")
+
+    assert reply.content == "hello from local"
+    assert requests == ["/v1/messages"]
+
+
+def test_anthropic_clients_keep_per_phase_stream_timeouts() -> None:
+    import anthropic
+
+    chat_model = create_langchain_chat_model(
+        _provider("anthropic", model="claude-sonnet-4-6")
+    )
+    assert isinstance(chat_model, ChatAnthropic)
+
+    for client in (chat_model._client, chat_model._async_client):
+        timeout = client.timeout
+        assert isinstance(timeout, anthropic.Timeout)
+        assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (
+            10.0,
+            None,
+            30.0,
+            30.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_direct_anthropic_client_streams_a_real_request(
+    local_anthropic_server,
+) -> None:
+    """The compaction and memory client shares the Anthropic HTTP stack."""
+    from mewcode.client import AnthropicClient
+    from mewcode.conversation import ConversationManager
+    from mewcode.tools.base import StreamEnd, TextDelta
+
+    base_url, requests = local_anthropic_server
+    client = AnthropicClient(
+        _provider("anthropic", model="claude-sonnet-4-6", base_url=base_url)
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("hi")
+
+    try:
+        events = [event async for event in client.stream(conversation)]
+    finally:
+        await client._client.close()
+
+    assert "".join(e.text for e in events if isinstance(e, TextDelta)) == "hello from local"
+    assert any(isinstance(e, StreamEnd) for e in events)
+    assert requests == ["/v1/messages"]
+    import anthropic
+
+    timeout = client._client.timeout
+    assert isinstance(timeout, anthropic.Timeout)
+    assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (
+        10.0,
+        None,
+        30.0,
+        30.0,
+    )

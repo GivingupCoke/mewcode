@@ -1808,6 +1808,11 @@ async def test_run_recovers_from_max_tokens_with_larger_output_limit() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.max_tokens = 1024
+            self.bound_limits: list[int | None] = []
+
+        def bind(self, **kwargs):
+            self.bound_limits.append(kwargs.get("max_tokens"))
+            return self
 
         async def ainvoke(self, messages, **kwargs):
             del messages, kwargs
@@ -1833,7 +1838,9 @@ async def test_run_recovers_from_max_tokens_with_larger_output_limit() -> None:
     events = [event async for event in runtime.run(conversation)]
 
     assert model.invocations == 2
-    assert model.max_tokens == 64_000
+    # 只有续写这一次请求使用更高的上限，模型自身的配置保持不变。
+    assert model.bound_limits == [None, 64_000]
+    assert model.max_tokens == 1024
     assert any(isinstance(event, RetryEvent) for event in events)
     assert "done" in [message.content for message in conversation.history]
 
@@ -1844,6 +1851,11 @@ async def test_run_recovers_from_openai_incomplete_max_output_tokens() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.max_tokens = 1024
+            self.bound_limits: list[int | None] = []
+
+        def bind(self, **kwargs):
+            self.bound_limits.append(kwargs.get("max_tokens"))
+            return self
 
         async def ainvoke(self, messages, **kwargs):
             del messages, kwargs
@@ -1872,7 +1884,9 @@ async def test_run_recovers_from_openai_incomplete_max_output_tokens() -> None:
     events = [event async for event in runtime.run(conversation)]
 
     assert model.invocations == 2
-    assert model.max_tokens == 64_000
+    # 只有续写这一次请求使用更高的上限，模型自身的配置保持不变。
+    assert model.bound_limits == [None, 64_000]
+    assert model.max_tokens == 1024
     assert any(isinstance(event, RetryEvent) for event in events)
     assert "done" in [message.content for message in conversation.history]
 

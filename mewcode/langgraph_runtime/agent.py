@@ -50,6 +50,8 @@ from mewcode.langgraph_runtime.streaming import (
     normalize_usage_metadata,
 )
 from mewcode.langgraph_runtime.tools import (
+    OUTPUT_LIMIT_CONTINUATION,
+    OUTPUT_LIMIT_RECOVERY_TOKENS,
     ModelCallLimitExceeded,
     ModelCompaction,
     snapshot_permission_checker,
@@ -94,15 +96,12 @@ from mewcode.tools.base import (
 
 log = logging.getLogger(__name__)
 
-MAX_TOKENS_CEILING = 64_000
+# 只有紧接着截断响应的恢复请求使用这个上限，见 MewCodeOutputLimitRecoveryMiddleware。
+MAX_TOKENS_CEILING = OUTPUT_LIMIT_RECOVERY_TOKENS
 MAX_OUTPUT_TOKENS_RECOVERIES = 3
 LANGGRAPH_RECURSION_LIMIT_FLOOR = 1_000
 LANGGRAPH_RECURSION_STEPS_PER_MODEL_BUDGET = 20
 LANGGRAPH_RECURSION_MARGIN = 100
-_MAX_TOKENS_CONTINUATION = (
-    "Output token limit hit. Resume directly from where you stopped. "
-    "Do not apologize or repeat previous content."
-)
 
 
 def noninteractive_permission_response(mode: PermissionMode) -> PermissionResponse:
@@ -640,11 +639,11 @@ class LangChainRuntimeAgent:
                                 yield ModelUsageEvent(
                                     *normalize_usage_metadata(message.usage_metadata)
                                 )
-                            stop_reason = _stop_reason_from_metadata(
+                            # 以最后一次模型调用为准：前一次调用的截断标记不能
+                            # 延续到之后没有携带停止原因的响应上。
+                            model_stop_reason = _stop_reason_from_metadata(
                                 message.response_metadata
                             )
-                            if stop_reason is not None:
-                                model_stop_reason = stop_reason
                             if (
                                 not streamed_text
                                 and isinstance(message.content, str)
@@ -731,7 +730,6 @@ class LangChainRuntimeAgent:
             if stop_reason == "max_tokens":
                 retry_reason: str | None = None
                 if not max_tokens_escalated:
-                    self._set_max_output_tokens(MAX_TOKENS_CEILING)
                     max_tokens_escalated = True
                     retry_reason = "max_tokens escalation"
                 elif output_recoveries < MAX_OUTPUT_TOKENS_RECOVERIES:
@@ -741,7 +739,7 @@ class LangChainRuntimeAgent:
                         f"{output_recoveries}/{MAX_OUTPUT_TOKENS_RECOVERIES}"
                     )
                 if retry_reason is not None:
-                    continuation = _MAX_TOKENS_CONTINUATION
+                    continuation = OUTPUT_LIMIT_CONTINUATION
                     if output_recoveries:
                         continuation += " Break remaining work into smaller pieces."
                     conversation.add_user_message(continuation)
@@ -1118,18 +1116,6 @@ class LangChainRuntimeAgent:
         if isinstance(result, str):
             return ModelCompaction(messages=None, event=ErrorEvent(result))
         return None
-
-    def _set_max_output_tokens(self, value: int) -> None:
-        for target in (self.model, self.client):
-            setter = getattr(target, "set_max_output_tokens", None)
-            if callable(setter):
-                setter(value)
-                continue
-            for attribute in ("max_tokens", "max_output_tokens"):
-                if hasattr(target, attribute):
-                    setattr(target, attribute, value)
-                    break
-        self._graph_signature = None
 
     def set_work_dir(self, work_dir: str) -> None:
         resolved = str(Path(work_dir).expanduser().resolve())

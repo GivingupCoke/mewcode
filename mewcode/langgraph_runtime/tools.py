@@ -16,11 +16,13 @@ from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
+    HumanMessage,
     RemoveMessage,
     SystemMessage,
     ToolMessage,
 )
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_openai import ChatOpenAI
 from langgraph.config import get_stream_writer
 from langgraph.errors import GraphInterrupt
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -34,7 +36,11 @@ from mewcode.langgraph_runtime.state import (
     PreparedToolCall,
     ToolExecutionEvent,
 )
-from mewcode.langgraph_runtime.streaming import langchain_messages_to_conversation
+from mewcode.langgraph_runtime.state import RUNTIME_NOTIFICATION_MESSAGE_KEY
+from mewcode.langgraph_runtime.streaming import (
+    _stop_reason_from_metadata,
+    langchain_messages_to_conversation,
+)
 from mewcode.path_security import absolute_path, secure_read_text
 from mewcode.permissions import Decision, PermissionChecker
 from mewcode.permissions.rules import Rule, build_shell_prefix_rule, extract_content
@@ -53,6 +59,60 @@ log = logging.getLogger(__name__)
 
 ApprovalResponse = Literal["allow", "allow_session", "allow_always", "deny"]
 MAX_EVENT_OUTPUT_CHARS = 1000
+OUTPUT_LIMIT_RECOVERY_TOKENS = 64_000
+OUTPUT_LIMIT_CONTINUATION = (
+    "Output token limit hit. Resume directly from where you stopped. "
+    "Do not apologize or repeat previous content."
+)
+_TRUNCATED_TOOL_CALL_REASON = (
+    "Not executed: the model response stopped at the output token limit, so "
+    "this tool call's arguments may be incomplete (for example truncated file "
+    "content or a cut-off command). Reissue it with complete arguments and keep "
+    "each call well within the output limit, e.g. write a large file in several "
+    "smaller edits."
+)
+
+
+def _response_hit_output_limit(message: BaseMessage) -> bool:
+    """Whether the provider stopped this response at its output token limit."""
+    return (
+        isinstance(message, AIMessage)
+        and _stop_reason_from_metadata(message.response_metadata) == "max_tokens"
+    )
+
+
+def _needs_output_limit_recovery(messages: Sequence[BaseMessage]) -> bool:
+    """Raise the limit only for the request that recovers the truncated output.
+
+    The latest model response must have been truncated, and everything after
+    it must be runtime-generated: tool results (including rejected truncated
+    calls), notifications, or the continuation prompt. A new user message
+    starts a new request with the configured limit.
+    """
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return _response_hit_output_limit(message)
+        if isinstance(message, ToolMessage):
+            continue
+        if isinstance(message, HumanMessage) and (
+            message.additional_kwargs.get(RUNTIME_NOTIFICATION_MESSAGE_KEY)
+            or str(message.content).startswith(OUTPUT_LIMIT_CONTINUATION)
+        ):
+            continue
+        return False
+    return False
+
+
+def _output_limit_settings(model: Any, tokens: int) -> dict[str, int]:
+    """Per-call settings that raise the output limit without mutating ``model``."""
+    current = getattr(model, "max_tokens", None)
+    if isinstance(current, int) and current >= tokens:
+        return {}
+    # langchain-openai maps max_completion_tokens to both Chat Completions and
+    # the Responses API max_output_tokens; a per-call max_tokens is dropped by
+    # the Responses API payload builder.
+    key = "max_completion_tokens" if isinstance(model, ChatOpenAI) else "max_tokens"
+    return {key: tokens}
 
 
 def _canonical_arguments(tool: Tool, params: BaseModel) -> dict[str, Any]:
@@ -456,12 +516,20 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
             return {"prepared_calls": {}, "interrupt_responses": {}}
 
         _validate_tool_call_ids(messages[-1])
+        # 输出因上限被截断时，LangChain 会把不完整的参数 JSON 宽松补全成合法
+        # 调用。整批调用都不能证明完整，必须在 Hook、权限和执行之前拒绝。
+        truncated = _response_hit_output_limit(messages[-1])
         batch_id = uuid.uuid4().hex
         prepared: dict[str, PreparedToolCall] = {}
         for call_index, raw in enumerate(messages[-1].tool_calls):
             call_id = str(raw["id"])
             name = str(raw["name"])
             arguments = dict(raw.get("args") or {})
+            if truncated:
+                prepared[call_id] = self._rejected(
+                    call_id, name, arguments, _TRUNCATED_TOOL_CALL_REASON
+                )
+                continue
             tool = self.registry.get(name)
             if tool is None or not self.registry.is_enabled(name):
                 prepared[call_id] = self._rejected(
@@ -1271,6 +1339,29 @@ class MewCodeModelCallLimitMiddleware(AgentMiddleware[MewCodeState, None]):
         if count >= self.max_model_calls:
             raise ModelCallLimitExceeded(self.max_model_calls)
         return {"model_call_count": count + 1}
+
+
+class MewCodeOutputLimitRecoveryMiddleware(AgentMiddleware[MewCodeState, None]):
+    """Give only the request that recovers a truncated response a larger limit.
+
+    The limit is passed as a per-call model setting; the shared model and the
+    provider configuration are never modified, so later requests use the
+    configured value again.
+    """
+
+    state_schema = MewCodeState
+
+    def __init__(self, recovery_tokens: int = OUTPUT_LIMIT_RECOVERY_TOKENS) -> None:
+        self.recovery_tokens = recovery_tokens
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        if _needs_output_limit_recovery(request.messages):
+            settings = _output_limit_settings(request.model, self.recovery_tokens)
+            if settings:
+                request = request.override(
+                    model_settings={**request.model_settings, **settings}
+                )
+        return await handler(request)
 
 
 class MewCodeSecureToolNode:
