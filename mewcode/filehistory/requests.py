@@ -138,10 +138,15 @@ class RequestHistoryMixin:
                 # A partial write is an unknown outcome, not permission to overwrite later.
                 raise
             else:
-                data = content.encode("utf-8")
-                # Path.write_text uses native newline translation on Windows.
-                if os.name == "nt":
-                    data = content.replace("\n", "\r\n").encode("utf-8")
+                if isinstance(content, bytes):
+                    # File tools pass the exact bytes they write, including
+                    # the line endings preserved from the original file.
+                    data = content
+                else:
+                    data = content.encode("utf-8")
+                    # Path.write_text uses native newline translation on Windows.
+                    if os.name == "nt":
+                        data = content.replace("\n", "\r\n").encode("utf-8")
                 snap.after[resolved] = hashlib.sha256(data).hexdigest()
                 snap.pending_paths.discard(resolved)
                 self._save_locked()

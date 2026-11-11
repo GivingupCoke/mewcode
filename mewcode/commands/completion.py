@@ -7,6 +7,8 @@ from __future__ import annotations
 from textual.message import Message as TMessage
 from textual.widgets import Static
 
+from mewcode.ui_markup import SafeMarkup
+
 
 class CompletionPopup(Static):
 
@@ -67,13 +69,15 @@ class CompletionPopup(Static):
         return self._values[self._cursor]
 
     def _refresh_content(self) -> None:
+        # File names such as app/[id]/page.tsx must not be read as markup.
+        markup = SafeMarkup()
         lines = []
         for i, display in enumerate(self._displays):
             if i == self._cursor:
-                lines.append(f"[bold reverse] {display} [/]")
+                lines.append(f"[bold reverse] {markup.text(display)} [/]")
             else:
-                lines.append(f"  [dim]{display}[/]")
-        self.update("\n".join(lines))
+                lines.append(f"  [dim]{markup.text(display)}[/]")
+        self.update(markup.build("\n".join(lines)))
 
     def on_click(self) -> None:
         selected = self.get_selected()

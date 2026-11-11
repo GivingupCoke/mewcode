@@ -8,10 +8,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.message import Message
+from textual.content import Content
 from textual.widgets import Static
-from rich.markup import escape
 
 from mewcode.runtime.events import PermissionResponse
+from mewcode.ui_markup import SafeMarkup
 
 
 _PERM_OPTIONS = [
@@ -81,10 +82,13 @@ class InlinePermissionWidget(Vertical, can_focus=True):
     def on_mount(self) -> None:
         self.focus()
 
-    def _build_content(self) -> str:
+    def _build_content(self) -> Content:
+        # Tool names and descriptions come from the model: insert them as
+        # template values so brackets cannot restyle or hide the command.
+        markup = SafeMarkup()
         lines = []
-        lines.append(f"\n  [bold yellow]{self._tool_name} operation[/bold yellow]\n")
-        lines.append(f"    {self._description}\n")
+        lines.append(f"\n  [bold yellow]{markup.text(self._tool_name)} operation[/bold yellow]\n")
+        lines.append(f"    {markup.text(self._description)}\n")
         lines.append("  [dim]This command requires approval[/dim]\n")
         lines.append("  Do you want to proceed?\n")
 
@@ -94,7 +98,7 @@ class InlinePermissionWidget(Vertical, can_focus=True):
             else:
                 lines.append(f"   {i + 1}. [dim]{label}[/dim]")
 
-        return "\n".join(lines)
+        return markup.build("\n".join(lines))
 
 
     def _refresh(self) -> None:
@@ -156,12 +160,13 @@ class InlineMCPServerTrustWidget(Vertical, can_focus=True):
     def on_mount(self) -> None:
         self.focus()
 
-    def _build_content(self) -> str:
+    def _build_content(self) -> Content:
+        markup = SafeMarkup()
         lines = [
             "\n  [bold yellow]Trust MCP server?[/bold yellow]\n",
-            f"    Server: [bold]{escape(self._server_name)}[/bold]",
-            f"    Connection: {escape(self._connection)}\n",
-            f"    Sandbox: {escape(self._sandbox)}\n",
+            f"    Server: [bold]{markup.text(self._server_name)}[/bold]",
+            f"    Connection: {markup.text(self._connection)}\n",
+            f"    Sandbox: {markup.text(self._sandbox)}\n",
             "  [dim]The server is started only after approval. "
             "Header and environment values are not shown.[/dim]\n",
         ]
@@ -172,7 +177,7 @@ class InlineMCPServerTrustWidget(Vertical, can_focus=True):
                 )
             else:
                 lines.append(f"   {index + 1}. [dim]{label}[/dim]")
-        return "\n".join(lines)
+        return markup.build("\n".join(lines))
 
     def _refresh(self) -> None:
         self.query_one("#mcp-trust-content", Static).update(self._build_content())

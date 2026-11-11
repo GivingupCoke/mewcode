@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
-from mewcode.file_access import FileVersion, locked_file
+from mewcode.file_access import FileVersion, locked_file, replace_preserving_newlines
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -98,13 +98,20 @@ class EditFile(Tool[Params]):
                     ok, err_msg = self._state_cache.check(str(path), snapshot.version, expected=expected)
                     if not ok:
                         return ToolResult(output=err_msg, is_error=True)
+                # Match against the text the model read (universal newlines),
+                # then splice only that region into the original bytes so other
+                # lines keep their line endings.
                 content = snapshot.text
-                count = content.count(params.old_string)
+                old_string = params.old_string.replace("\r\n", "\n")
+                count = content.count(old_string)
                 if count == 0:
                     return ToolResult(output="Error: old_string not found in file", is_error=True)
                 if count > 1:
                     return ToolResult(output=f"Error: old_string found {count} times, must be unique", is_error=True)
-                new_content = content.replace(params.old_string, params.new_string, 1)
+                start = content.index(old_string)
+                new_content = replace_preserving_newlines(
+                    snapshot, start, start + len(old_string), params.new_string
+                )
                 history_snapshot = getattr(self.file_history, "edit_snapshot", None)
                 history_edit = getattr(self.file_history, "edit", None)
                 if callable(history_snapshot):

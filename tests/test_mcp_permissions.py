@@ -736,7 +736,7 @@ def test_mcp_server_trust_widget_describes_connection_without_credentials() -> N
         connection="HTTP https://example.com/mcp",
     )
 
-    content = widget._build_content()
+    content = widget._build_content().plain
     assert "Trust MCP server" in content
     assert "github" in content
     assert "https://example.com/mcp" in content

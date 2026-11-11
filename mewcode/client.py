@@ -382,9 +382,15 @@ class OpenAIClient(LLMClient):
                             tool_name=current_tool_name,
                             tool_id=current_call_id,
                         )
-                elif event.type == "response.completed":
+                elif event.type in ("response.completed", "response.incomplete"):
                     resp = getattr(event, "response", None)
                     usage = getattr(resp, "usage", None) if resp else None
+                    # An incomplete response (for example max_output_tokens)
+                    # must not be reported as a normal end of turn.
+                    stop_reason = "end_turn"
+                    if event.type == "response.incomplete":
+                        details = getattr(resp, "incomplete_details", None)
+                        stop_reason = getattr(details, "reason", None) or "incomplete"
                     # Responses API 通过 input_tokens_details.cached_tokens
                     # 暴露 cache 命中数，没有 creation 计数。注意这里的
                     # input_tokens *包含*了缓存 token，所以需要减去它们，
@@ -393,7 +399,7 @@ class OpenAIClient(LLMClient):
                     cache_read = getattr(details, "cached_tokens", 0) or 0
                     input_tokens = getattr(usage, "input_tokens", 0) or 0
                     yield StreamEnd(
-                        stop_reason="end_turn",
+                        stop_reason=stop_reason,
                         input_tokens=max(input_tokens - cache_read, 0),
                         output_tokens=getattr(usage, "output_tokens", 0) or 0,
                         cache_read=cache_read,
@@ -414,6 +420,14 @@ class OpenAIClient(LLMClient):
             raise NetworkError(f"Network error: {e}") from e
         except _openai.APIStatusError as e:
             raise LLMError(f"API error ({e.status_code}): {e.message}") from e
+
+
+# Chat Completions finish_reason -> 统一的 StreamEnd.stop_reason。
+_CHAT_FINISH_REASONS = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+}
 
 
 class OpenAICompatClient(LLMClient):
@@ -442,6 +456,12 @@ class OpenAICompatClient(LLMClient):
 
     def set_max_output_tokens(self, tokens: int) -> None:
         self.max_output_tokens = tokens
+
+    async def fetch_model_context_window(self) -> int | None:
+        return await _fetch_openai_context_window(self._client, self.model)
+
+    async def close(self) -> None:
+        await self._client.close()
 
     @staticmethod
     def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -497,29 +517,23 @@ class OpenAICompatClient(LLMClient):
         # 用于累积 streaming tool call 的状态。Chat Completions 流按
         # tool_calls 列表中的位置索引下发 delta，我们按索引跟踪每个进行中的调用。
         active_calls: dict[int, dict[str, str]] = {}  # 索引 -> {id, name, args}
+        finish_reason: str | None = None
+        usage_input = usage_output = usage_cache_read = 0
 
         try:
             response = await self._client.chat.completions.create(**kwargs)
             async for chunk in response:
+                if chunk.usage:
+                    # 部分兼容 provider 通过 prompt_tokens_details.cached_tokens
+                    # 上报 cache 命中数，大多数不上报（cache_read 保持 0）。
+                    # prompt_tokens 包含了缓存 token，需要减去以保持
+                    # input + cache_read 可加性。没有 provider 上报 creation 计数。
+                    details = getattr(chunk.usage, "prompt_tokens_details", None)
+                    usage_cache_read = getattr(details, "cached_tokens", 0) or 0
+                    usage_input = max((chunk.usage.prompt_tokens or 0) - usage_cache_read, 0)
+                    usage_output = chunk.usage.completion_tokens or 0
                 if not chunk.choices:
-                    # 最后一个 chunk，只包含 usage 数据。
-                    if chunk.usage:
-                        # 部分兼容 provider 通过 prompt_tokens_details.cached_tokens
-                        # 上报 cache 命中数，大多数不上报（cache_read 保持 0）。
-                        # prompt_tokens 包含了缓存 token，需要减去以保持
-                        # input + cache_read 可加性。没有 provider 上报 creation 计数。
-                        details = getattr(
-                            chunk.usage, "prompt_tokens_details", None
-                        )
-                        cache_read = getattr(details, "cached_tokens", 0) or 0
-                        prompt_tokens = chunk.usage.prompt_tokens or 0
-                        yield StreamEnd(
-                            stop_reason="end_turn",
-                            input_tokens=max(prompt_tokens - cache_read, 0),
-                            output_tokens=chunk.usage.completion_tokens or 0,
-                            cache_read=cache_read,
-                            cache_creation=0,
-                        )
+                    # usage-only chunk（stream_options.include_usage）。
                     continue
 
                 choice = chunk.choices[0]
@@ -550,6 +564,8 @@ class OpenAICompatClient(LLMClient):
                             yield ToolCallDelta(text=tc.function.arguments)
 
                 # --- 结束原因 ---
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
                 if choice.finish_reason in ("tool_calls", "stop"):
                     if choice.finish_reason == "tool_calls":
                         for _idx, call in sorted(active_calls.items()):
@@ -563,6 +579,18 @@ class OpenAICompatClient(LLMClient):
                                 arguments=args,
                             )
                         active_calls.clear()
+
+            # 流正常结束后只发一次 StreamEnd。不依赖 usage chunk：不支持
+            # stream_options 的 provider 不会发送它。finish_reason=length
+            # 表示输出被截断，必须如实上报，不能报告为正常结束。
+            if finish_reason is not None:
+                yield StreamEnd(
+                    stop_reason=_CHAT_FINISH_REASONS.get(finish_reason, finish_reason),
+                    input_tokens=usage_input,
+                    output_tokens=usage_output,
+                    cache_read=usage_cache_read,
+                    cache_creation=0,
+                )
 
         except _openai.AuthenticationError as e:
             raise AuthenticationError(f"Invalid API key: {e}") from e

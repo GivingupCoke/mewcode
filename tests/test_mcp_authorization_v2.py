@@ -728,7 +728,7 @@ def test_first_connection_widget_shows_stdio_sandbox_boundary() -> None:
         sandbox="bubblewrap enforced; mode=workspace-write; network=denied",
     )
 
-    content = widget._build_content()
+    content = widget._build_content().plain
     assert "bubblewrap enforced" in content
     assert "network=denied" in content
 

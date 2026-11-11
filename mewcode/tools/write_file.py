@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
 
-from mewcode.file_access import FileVersion, locked_file
+from mewcode.file_access import FileVersion, detect_newline, encode_text, locked_file
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -108,18 +108,23 @@ class WriteFile(Tool[Params]):
                     ok, err_msg = self._state_cache.check(str(path), snapshot.version, expected=expected)
                     if not ok:
                         return ToolResult(output=err_msg, is_error=True)
+                # Overwrites keep the existing file's line-ending style; new
+                # files (and files without line breaks) use the platform default.
+                data = encode_text(
+                    params.content, None if create else detect_newline(snapshot.data)
+                )
                 history_snapshot = getattr(self.file_history, "edit_snapshot", None)
                 history_edit = getattr(self.file_history, "edit", None)
                 if callable(history_snapshot):
-                    lease = history_snapshot(str(path), params.content, None if create else snapshot.data)
+                    lease = history_snapshot(str(path), data, None if create else snapshot.data)
                 elif callable(history_edit):
-                    lease = history_edit(str(path), params.content)
+                    lease = history_edit(str(path), data)
                 else:
                     if self.file_history is not None:
                         self.file_history.track_edit(str(path))
                     lease = nullcontext()
                 with cast(AbstractContextManager[Any], lease):
-                    version = target.write(params.content, expected=snapshot.version)
+                    version = target.write(data, expected=snapshot.version)
                 if self._cache is not None:
                     self._cache.invalidate(str(path))
                 if self._state_cache:

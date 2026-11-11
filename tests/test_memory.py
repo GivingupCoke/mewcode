@@ -969,3 +969,37 @@ class TestMemoryExtraction:
 
         assert "使用空格缩进" in manager.user_path.read_text(encoding="utf-8")
         assert not manager.project_path.exists()
+
+
+class TestMemoryInHomeDirectory:
+    """Launching from the home directory makes both memory levels one file."""
+
+    @pytest.fixture
+    def manager(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MemoryManager:
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        manager = MemoryManager(str(tmp_path))
+        assert manager.user_path == manager.project_path
+        return manager
+
+    def test_project_memory_does_not_erase_user_preferences(self, manager: MemoryManager) -> None:
+        manager._merge_memory_items([("用户偏好", "回答用中文")])
+        manager._merge_memory_items([("项目知识", "项目用 Python 3.12")])
+        manager._merge_memory_items([("纠正反馈", "不要跳过测试")])
+
+        content = manager.user_path.read_text(encoding="utf-8")
+        assert "- 回答用中文" in content
+        assert "- 项目用 Python 3.12" in content
+        assert "- 不要跳过测试" in content
+
+    def test_one_extraction_with_both_levels_keeps_everything(self, manager: MemoryManager) -> None:
+        manager._merge_memory_items([("用户偏好", "回答用中文"), ("参考资料", "https://example.com")])
+
+        content = manager.user_path.read_text(encoding="utf-8")
+        assert "- 回答用中文" in content
+        assert "- https://example.com" in content
+
+    def test_shared_file_is_loaded_once(self, manager: MemoryManager) -> None:
+        manager._merge_memory_items([("用户偏好", "回答用中文")])
+
+        assert manager.load().count("回答用中文") == 1
+        assert manager.get_display_text().count("回答用中文") == 1

@@ -6,12 +6,14 @@ stop an editor or shell command that ignores them, or an external path rename.
 
 from __future__ import annotations
 
+import bisect
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import time
@@ -132,10 +134,55 @@ class FileSnapshot:
         return io.StringIO(self.data.decode("utf-8"), newline=None).read()
 
 
-def encode_text(content: str) -> bytes:
-    if os.name == "nt":
-        content = content.replace("\n", "\r\n")
+_PLATFORM_NEWLINE = "\r\n" if os.name == "nt" else "\n"
+_CRLF = re.compile("\r\n")
+
+
+def detect_newline(data: bytes | str) -> str | None:
+    """Return the dominant line ending in ``data``; None if it has no breaks."""
+    crlf, cr, lf = ("\r\n", "\r", "\n") if isinstance(data, str) else (b"\r\n", b"\r", b"\n")
+    pairs = data.count(crlf)  # type: ignore[arg-type]
+    counts = {
+        "\r\n": pairs,
+        "\n": data.count(lf) - pairs,  # type: ignore[arg-type]
+        "\r": data.count(cr) - pairs,  # type: ignore[arg-type]
+    }
+    dominant = max(counts, key=lambda newline: counts[newline])
+    return dominant if counts[dominant] else None
+
+
+def encode_text(content: str, newline: str | None = None) -> bytes:
+    """Encode model text (``\\n`` line breaks) with ``newline`` line endings.
+
+    ``None`` selects the platform default, used for files without an
+    existing style such as newly created ones.
+    """
+    target = newline or _PLATFORM_NEWLINE
+    if target != "\n":
+        content = content.replace("\r\n", "\n").replace("\n", target)
     return content.encode("utf-8")
+
+
+def replace_preserving_newlines(
+    snapshot: FileSnapshot, start: int, end: int, replacement: str
+) -> bytes:
+    """Replace ``snapshot.text[start:end]`` without rewriting other line endings.
+
+    ``snapshot.text`` uses universal newlines, which is what the model reads.
+    Only ``\\r\\n`` changes length under that normalization, so offsets are
+    mapped back to the raw text through the positions of those pairs. Line
+    breaks in ``replacement`` follow the replaced region's style, then the
+    file's dominant style, then the platform default.
+    """
+    raw = snapshot.data.decode("utf-8")
+    # Normalized index of the "\n" produced by each "\r\n" pair.
+    pair_indices = [match.start() - rank for rank, match in enumerate(_CRLF.finditer(raw))]
+    raw_start = start + bisect.bisect_left(pair_indices, start)
+    raw_end = end + bisect.bisect_left(pair_indices, end)
+    region = raw[raw_start:raw_end]
+    newline = detect_newline(region) or detect_newline(raw)
+    replaced = encode_text(replacement, newline).decode("utf-8")
+    return (raw[:raw_start] + replaced + raw[raw_end:]).encode("utf-8")
 
 
 def _windows_file_lock(
@@ -261,14 +308,15 @@ class LockedFile:
             raise FileConflictError("file changed while reading it; read it again")
         return FileSnapshot(data, FileVersion.from_bytes(data, after))
 
-    def write(self, content: str, *, expected: FileVersion) -> FileVersion:
+    def write(self, content: str | bytes, *, expected: FileVersion) -> FileVersion:
+        """Write ``content``; ``bytes`` are written exactly, ``str`` uses the platform newline."""
         if not self.exclusive:
             raise RuntimeError("writing requires an exclusive target file lock")
         # History acquisition can take time. Reject changes observed just
         # before commit too, without pretending this is a filesystem CAS.
         if self.snapshot().version != expected:
             raise FileConflictError("file changed before writing; read it again")
-        data = encode_text(content)
+        data = content if isinstance(content, bytes) else encode_text(content)
         if self.create:
             _write_bytes(self.handle, data)
             # The private staged file is published exclusively, never replacing

@@ -193,13 +193,25 @@ class MCPManager:
                             profile_matched += 1
                         else:
                             profile_drifted += 1
-                    wrapper = MCPToolWrapper(
-                        name,
-                        tool_def,
-                        client,
-                        server_fingerprint=fingerprint,
-                        assessment=assessment,
-                    )
+                    try:
+                        wrapper = MCPToolWrapper(
+                            name,
+                            tool_def,
+                            client,
+                            server_fingerprint=fingerprint,
+                            assessment=assessment,
+                        )
+                    except Exception as exc:
+                        # One malformed tool definition must not hide the
+                        # server's remaining tools.
+                        detail = str(exc).strip().splitlines()
+                        msg = (
+                            f"MCP server '{name}': tool '{tool_def.name}' skipped: "
+                            f"invalid input schema: {detail[0] if detail else type(exc).__name__}"
+                        )
+                        logger.warning(msg)
+                        errors.append(msg)
+                        continue
                     registry.register(wrapper)
                     registered += 1
                     logger.info("Registered MCP tool: %s", wrapper.name)

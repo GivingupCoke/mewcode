@@ -7,10 +7,12 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
+from textual.content import Content
 from textual.message import Message
 from textual.widgets import Static
 
 from mewcode.memory.session import SessionMeta
+from mewcode.ui_markup import SafeMarkup
 
 
 def _format_size(size: int) -> str:
@@ -66,7 +68,9 @@ class InlineResumeWidget(Vertical, can_focus=True):
     def on_mount(self) -> None:
         self.focus()
 
-    def _build_content(self) -> str:
+    def _build_content(self) -> Content:
+        # Titles come from user messages; search text and paths are external.
+        markup = SafeMarkup()
         lines = []
         total = len(self._sessions)
         showing = len(self._filtered)
@@ -74,7 +78,7 @@ class InlineResumeWidget(Vertical, can_focus=True):
 
         if self._search:
             lines.append(f"┌{'─' * 30}┐")
-            lines.append(f"│⌕ {self._search:<28}│")
+            lines.append(f"│⌕ {markup.text(f'{self._search:<28}')}│")
             lines.append(f"└{'─' * 30}┘")
         else:
             lines.append(f"┌{'─' * 30}┐")
@@ -82,10 +86,10 @@ class InlineResumeWidget(Vertical, can_focus=True):
             lines.append(f"└{'─' * 30}┘")
 
         if self._project:
-            lines.append(f"\n  [dim]{self._project}[/]\n")
+            lines.append(f"\n  [dim]{markup.text(self._project)}[/]\n")
 
         for i, meta in enumerate(self._filtered[:10]):  # 最多显示 10 条
-            title = meta.title or "(empty session)"
+            title = markup.text(meta.title or "(empty session)")
             if i == self._cursor:
                 lines.append(f"[bold cyan]❯[/] [bold]{title}[/]")
             else:
@@ -94,7 +98,7 @@ class InlineResumeWidget(Vertical, can_focus=True):
             parts = [_relative_time(meta)]
             branch = getattr(meta, "branch", None)
             if branch:
-                parts.append(str(branch))
+                parts.append(markup.text(branch))
             file_size = getattr(meta, "file_size", None)
             if isinstance(file_size, int) and file_size:
                 parts.append(_format_size(file_size))
@@ -105,7 +109,7 @@ class InlineResumeWidget(Vertical, can_focus=True):
             lines.append(f"  [dim]↓ {showing - 10} more session(s)[/]")
 
         lines.append("[dim]Type to search · Enter to select · Esc to cancel[/]")
-        return "\n".join(lines)
+        return markup.build("\n".join(lines))
 
     def _refresh(self) -> None:
         self.query_one("#resume-content", Static).update(self._build_content())

@@ -90,9 +90,15 @@ class BoundaryValidator:
         if not write and self._inside(path, self.deny_read):
             raise ValueError(f"path is unreadable in the worker boundary: {raw_path}")
         if tool in {"Glob", "Grep"}:
-            pattern = arguments.get("pattern", "")
-            include = arguments.get("include", "")
-            for candidate in (pattern, include):
+            # Only file-name globs select paths: Glob's pattern and Grep's
+            # include filter. Grep's pattern is a regular expression matched
+            # against file contents, so "// TODO" or "/api/users" are not paths.
+            globs = (
+                (arguments.get("pattern", ""),)
+                if tool == "Glob"
+                else (arguments.get("include", ""),)
+            )
+            for candidate in globs:
                 if isinstance(candidate, str) and (
                     Path(candidate).is_absolute() or ".." in Path(candidate).parts
                 ):

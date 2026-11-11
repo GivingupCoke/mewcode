@@ -81,7 +81,9 @@ def is_commit_ancestor(
 def count_worktree_changes(wt_path: str, head_commit: str) -> Changes:
     changes = Changes()
     try:
-        status = _run_git(["status", "--porcelain"], cwd=wt_path)
+        # --untracked-files=all overrides status.showUntrackedFiles=no; otherwise
+        # new files look clean and a forced worktree removal deletes them.
+        status = _run_git(["status", "--porcelain", "--untracked-files=all"], cwd=wt_path)
     except (subprocess.SubprocessError, OSError, UnicodeError) as error:
         changes.inspection_error = f"git status failed: {error}"
         return changes

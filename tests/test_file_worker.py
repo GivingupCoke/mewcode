@@ -1375,3 +1375,58 @@ async def test_plan_mode_worker_can_write_only_the_authorized_plan_file(
             await worker.close()
     finally:
         manager.close()
+
+
+def _search_server(root: Path) -> FileWorkerServer:
+    session_tmp = root / "session-tmp"
+    session_tmp.mkdir()
+    server = FileWorkerServer(
+        {
+            "cwd": str(root),
+            "mode": "workspace-write",
+            "workspace_roots": [str(root)],
+            "writable_roots": [str(root)],
+            "protected_paths": [],
+            "deny_read": [],
+            "session_tmp": str(session_tmp),
+        },
+        max_message_bytes=1024 * 1024,
+    )
+    server._dispatch_sync("scope.create", {"scope_id": "search"})
+    return server
+
+
+@pytest.mark.parametrize("pattern", ["// TODO", "/api/users", "..", "^/"])
+def test_grep_regex_is_not_validated_as_a_path(tmp_path: Path, pattern: str) -> None:
+    (tmp_path / "app.js").write_text(
+        "// TODO: remove\nfetch('/api/users')\n", encoding="utf-8"
+    )
+    server = _search_server(tmp_path)
+
+    result = server._dispatch_sync(
+        "file.execute",
+        {"scope_id": "search", "tool": "Grep", "arguments": {"pattern": pattern, "path": "."}},
+    )
+
+    assert result["is_error"] is False
+    assert result["output"].startswith("app.js:")
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("Grep", {"pattern": "x", "path": ".", "include": "../*.py"}),
+        ("Grep", {"pattern": "x", "path": ".", "include": "/etc/*"}),
+        ("Glob", {"pattern": "../*", "path": "."}),
+        ("Glob", {"pattern": "/etc/*", "path": "."}),
+    ],
+)
+def test_file_globs_still_cannot_escape_the_base_path(
+    tmp_path: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    server = _search_server(tmp_path)
+
+    with pytest.raises(ValueError, match="glob patterns may not escape"):
+        server._dispatch_sync(
+            "file.execute", {"scope_id": "search", "tool": tool, "arguments": arguments}
+        )

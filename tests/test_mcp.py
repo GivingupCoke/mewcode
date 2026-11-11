@@ -588,3 +588,61 @@ class TestMCPManagerPartialFailure:
         assert len(errors) == 1
         assert "bad" in errors[0]
         assert registry.get("mcp__good__test_tool") is not None
+
+
+class TestMCPInvalidToolSchema:
+    """One tool with an invalid input schema must not hide the server's other tools."""
+
+    @staticmethod
+    async def _register(tools: list[Any]) -> tuple[Any, Any, list[str]]:
+        from mewcode.mcp.manager import MCPManager
+        from mewcode.permissions.mcp_policy import (
+            MCPPolicyConfig,
+            MCPServerPolicyConfig,
+            MCPToolPolicy,
+        )
+        from mewcode.tools import ToolRegistry
+
+        manager = MCPManager(
+            MCPToolPolicy(MCPPolicyConfig(servers={"srv": MCPServerPolicyConfig(trusted=True)}))
+        )
+        manager.load_configs([MCPServerConfig(name="srv", url="http://127.0.0.1:9/mcp")])
+        client = AsyncMock()
+        client.supports_task_tools = False
+        client.list_tools.return_value = tools
+        registry = ToolRegistry()
+        with patch.object(manager, "_new_client", return_value=client):
+            errors = await manager.register_all_tools(registry)
+        return manager, registry, errors
+
+    @staticmethod
+    def _tool(name: str, value_type: str = "string") -> Any:
+        from mcp import types as mcp_types
+
+        return mcp_types.Tool(
+            name=name,
+            inputSchema={"type": "object", "properties": {"q": {"type": value_type}}},
+        )
+
+    @pytest.mark.asyncio
+    async def test_invalid_schema_skips_only_that_tool(self) -> None:
+        manager, registry, errors = await self._register(
+            [self._tool("search"), self._tool("broken", "strng"), self._tool("fetch"), self._tool("write")]
+        )
+
+        names = sorted(name for name in registry._tools if name.startswith("mcp__"))
+        assert names == ["mcp__srv__fetch", "mcp__srv__search", "mcp__srv__write"]
+        assert len(errors) == 1
+        assert "srv" in errors[0] and "broken" in errors[0]
+        assert "invalid input schema" in errors[0]
+        assert "\n" not in errors[0]
+
+        status = manager.server_status("srv")
+        assert (status.discovered_tools, status.registered_tools) == (4, 3)
+
+    @pytest.mark.asyncio
+    async def test_valid_tools_produce_no_errors(self) -> None:
+        manager, registry, errors = await self._register([self._tool("search"), self._tool("fetch")])
+
+        assert errors == []
+        assert manager.server_status("srv").registered_tools == 2

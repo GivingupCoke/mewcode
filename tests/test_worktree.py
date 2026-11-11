@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from mewcode.cache import FileCache
 from mewcode.config import ConfigError, WorktreeConfig, load_config
@@ -981,3 +982,45 @@ def test_worktree_metadata_rejects_junction_like_root(
         worktree_metadata.WorktreeMetadataError, match="ordinary directory"
     ):
         worktree_metadata.validate_git_worktree_metadata(root)
+
+
+@pytest.mark.asyncio
+class TestHiddenUntrackedFilesAreChanges:
+    """status.showUntrackedFiles=no must not make new agent files look clean."""
+
+    @pytest_asyncio.fixture
+    async def worktree(self, manager, git_repo):
+        subprocess.run(
+            ["git", "config", "status.showUntrackedFiles", "no"],
+            cwd=git_repo, check=True, capture_output=True,
+        )
+        wt = await manager.create("hidden-untracked")
+        (Path(wt.path) / "new_feature.py").write_text("print('agent work')\n", encoding="utf-8")
+        return wt
+
+    async def test_change_count_includes_hidden_untracked_files(self, manager, worktree):
+        _, changes = await manager.inspect_changes(worktree.id)
+
+        assert changes.status == "dirty"
+        assert count_worktree_changes(worktree.path, worktree.head_commit).status == "dirty"
+
+    async def test_auto_cleanup_keeps_new_agent_files(self, manager, worktree):
+        result = await manager.auto_cleanup(worktree.id, worktree.head_commit)
+
+        assert result.kept
+        assert (Path(worktree.path) / "new_feature.py").exists()
+
+    async def test_unforced_remove_refuses(self, manager, worktree):
+        with pytest.raises(WorktreeError, match="1 uncommitted"):
+            await manager.remove(worktree.id)
+
+        assert (Path(worktree.path) / "new_feature.py").exists()
+
+    async def test_stale_cleanup_keeps_new_agent_files(self, manager, worktree, monkeypatch):
+        os.utime(worktree.path, (1, 1))
+        monkeypatch.setattr(worktree_cleanup, "has_unpushed_commits", lambda path: False)
+
+        removed = await cleanup_stale_worktrees(manager, cutoff_hours=1)
+
+        assert removed == 0
+        assert (Path(worktree.path) / "new_feature.py").exists()

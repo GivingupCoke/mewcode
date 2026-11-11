@@ -322,7 +322,9 @@ class WorktreeManager:
 
     async def _count_changes_async(self, wt: Worktree) -> Changes:
         try:
-            status = await self._run_git_async(["status", "--porcelain"], cwd=wt.path)
+            # --untracked-files=all overrides status.showUntrackedFiles=no; otherwise
+            # new files look clean and a forced worktree removal deletes them.
+            status = await self._run_git_async(["status", "--porcelain", "--untracked-files=all"], cwd=wt.path)
         except (OSError, subprocess.SubprocessError, TimeoutError, WorktreeError, UnicodeError) as error:
             return Changes(inspection_error=f"git status failed: {error}")
         if status.returncode != 0:

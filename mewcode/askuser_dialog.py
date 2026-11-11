@@ -7,8 +7,11 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
+from textual.content import Content
 from textual.message import Message
 from textual.widgets import Static
+
+from mewcode.ui_markup import SafeMarkup
 
 
 class InlineAskUserWidget(Vertical, can_focus=True):
@@ -56,23 +59,27 @@ class InlineAskUserWidget(Vertical, can_focus=True):
     def _option_count(self, q_idx: int) -> int:
         return len(self._questions[q_idx].get("options", [])) + 1  # +1 是为 Other 选项预留的
 
-    def _build_content(self) -> str:
+    def _build_content(self) -> Content:
+        # Questions, options and answers are external text: insert them as
+        # template values.  "color(99)" is Rich syntax that Textual markup
+        # rejects; #875fff is the same xterm-256 colour.
+        markup = SafeMarkup()
         if self._on_submit:
-            return self._render_submit()
-        return self._render_question()
+            return markup.build(self._render_submit(markup))
+        return markup.build(self._render_question(markup))
 
-    def _render_question(self) -> str:
+    def _render_question(self, markup: SafeMarkup) -> str:
         lines = []
         multi = len(self._questions) > 1
 
         if multi:
-            nav = self._render_nav_bar()
+            nav = self._render_nav_bar(markup)
             lines.append(nav)
             lines.append("")
 
         q = self._questions[self._q_idx]
         header = q.get("question", q.get("message", f"Question {self._q_idx + 1}"))
-        lines.append(f" [bold color(99)]{header}[/]\n")
+        lines.append(f" [bold #875fff]{markup.text(header)}[/]\n")
 
         options = q.get("options", [])
         is_multi = q.get("multiSelect", False)
@@ -91,8 +98,8 @@ class InlineAskUserWidget(Vertical, can_focus=True):
             else:
                 check = ""
 
-            desc_part = f" — [dim]{desc}[/]" if desc else ""
-            lines.append(f"{prefix}{check}{bold}{label}{end_bold}{desc_part}")
+            desc_part = f" — [dim]{markup.text(desc)}[/]" if desc else ""
+            lines.append(f"{prefix}{check}{bold}{markup.text(label)}{end_bold}{desc_part}")
 
         # "Other" 选项
         other_idx = len(options)
@@ -103,7 +110,7 @@ class InlineAskUserWidget(Vertical, can_focus=True):
 
         if cursor == other_idx:
             text = self._others[self._q_idx]
-            display = text if text else "[dim]Type your answer here...[/]"
+            display = markup.text(text) if text else "[dim]Type your answer here...[/]"
             lines.append(f"      {display}█")
 
         if is_multi:
@@ -113,10 +120,10 @@ class InlineAskUserWidget(Vertical, can_focus=True):
 
         return "\n".join(lines)
 
-    def _render_nav_bar(self) -> str:
+    def _render_nav_bar(self, markup: SafeMarkup) -> str:
         parts = []
         for i, q in enumerate(self._questions):
-            header = q.get("header", f"Q{i+1}")
+            header = markup.text(q.get("header", f"Q{i+1}"))
             check = "☑" if i in self._answered else "☐"
             if i == self._q_idx and not self._on_submit:
                 parts.append(f"[bold reverse] {header} {check} [/]")
@@ -128,13 +135,13 @@ class InlineAskUserWidget(Vertical, can_focus=True):
         right = "[bold]→[/]"
         return f" {left} {'|'.join(parts)} {right}"
 
-    def _render_submit(self) -> str:
-        lines = ["\n [bold color(99)]Review your answers:[/]\n"]
+    def _render_submit(self, markup: SafeMarkup) -> str:
+        lines = ["\n [bold #875fff]Review your answers:[/]\n"]
         for i, q in enumerate(self._questions):
-            header = q.get("header", q.get("question", f"Q{i+1}"))
+            header = markup.text(q.get("header", q.get("question", f"Q{i+1}")))
             ans = self._answered.get(i, "")
             if ans:
-                lines.append(f"   {header}: {ans}")
+                lines.append(f"   {header}: {markup.text(ans)}")
             else:
                 lines.append(f"   {header}: [dim](not answered)[/]")
         lines.append("")

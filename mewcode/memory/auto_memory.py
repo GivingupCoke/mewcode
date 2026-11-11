@@ -69,6 +69,20 @@ class MemoryManager:
     def _write(self, path: Path, content: str) -> None:
         _atomic_write_private(path, content, root=self._root_for(path))
 
+    def _memory_files(self) -> list[tuple[Path, set[str]]]:
+        """Return each distinct memory file with the categories it stores.
+
+        Launched from the home directory, the user-level and project-level
+        files are the same path; that one file must keep every category, or
+        each write would drop the other level's sections.
+        """
+        if self._user_path == self._project_path:
+            return [(self._user_path, set(_ALL_HEADERS))]
+        return [
+            (self._user_path, set(_USER_LEVEL_HEADERS)),
+            (self._project_path, set(_PROJECT_LEVEL_HEADERS)),
+        ]
+
     @property
     def user_path(self) -> Path:
         return self._user_path
@@ -107,12 +121,13 @@ class MemoryManager:
         except (OSError, UnicodeError):
             pass
 
-        try:
-            content = self._read(self._project_path).strip()
-            if content:
-                sections.append(content)
-        except (OSError, UnicodeError):
-            pass
+        if self._project_path != self._user_path:
+            try:
+                content = self._read(self._project_path).strip()
+                if content:
+                    sections.append(content)
+            except (OSError, UnicodeError):
+                pass
 
         return "\n\n".join(sections)
 
@@ -230,10 +245,7 @@ class MemoryManager:
         return items
 
     def _merge_memory_items(self, items: list[tuple[str, str]]) -> None:
-        for path, allowed in (
-            (self._user_path, _USER_LEVEL_HEADERS),
-            (self._project_path, _PROJECT_LEVEL_HEADERS),
-        ):
+        for path, allowed in self._memory_files():
             path_items = [(category, memory) for category, memory in items if category in allowed]
             if not path_items:
                 continue
@@ -301,7 +313,7 @@ class MemoryManager:
 
 
     def clear(self) -> None:
-        for path in (self._user_path, self._project_path):
+        for path, _ in self._memory_files():
             with state_file_lock(path):
                 try:
                     self._read(path)
@@ -319,12 +331,13 @@ class MemoryManager:
         except (OSError, UnicodeError):
             pass
 
-        try:
-            content = self._read(self._project_path).strip()
-            if content:
-                parts.append(f"[项目级] {self._project_path}\n{content}")
-        except (OSError, UnicodeError):
-            pass
+        if self._project_path != self._user_path:
+            try:
+                content = self._read(self._project_path).strip()
+                if content:
+                    parts.append(f"[项目级] {self._project_path}\n{content}")
+            except (OSError, UnicodeError):
+                pass
 
         if not parts:
             return "当前没有任何自动记忆。"

@@ -22,6 +22,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message as TMessage
 from textual.theme import Theme
+from textual.content import Content
 from textual.widgets import Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -420,8 +421,10 @@ class ToolCallBlock(Static, can_focus=True):
         elapsed = _format_elapsed(now - self._started_at)
         idle = _format_elapsed(now - self._last_activity_at)
         self.update(
-            f"  ● {self._title}\n"
-            f"    运行 {elapsed} · 最近活动 {idle}前 · Esc 取消"
+            Content(
+                f"  ● {self._title}\n"
+                f"    运行 {elapsed} · 最近活动 {idle}前 · Esc 取消"
+            )
         )
         self.add_class("tool-block-loading")
 
@@ -446,9 +449,9 @@ class ToolCallBlock(Static, can_focus=True):
 
     def _render_collapsed(self) -> None:
         if self._is_error:
-            self.update(f"  ✗ {self._title} ({self._elapsed:.1f}s)")
+            self.update(Content(f"  ✗ {self._title} ({self._elapsed:.1f}s)"))
         else:
-            self.update(f"  ✓ {self._title} ({self._elapsed:.1f}s)")
+            self.update(Content(f"  ✓ {self._title} ({self._elapsed:.1f}s)"))
 
     def _render_expanded(self) -> None:
         if self._is_error:
@@ -456,7 +459,7 @@ class ToolCallBlock(Static, can_focus=True):
         else:
             header = f"  ✓ {self._title} ({self._elapsed:.1f}s)"
         detail = _format_detail(self.tool_name, self._arguments, self._full_output)
-        self.update(f"{header}\n{detail}")
+        self.update(Content(f"{header}\n{detail}"))
 
     def on_click(self) -> None:
         if self._loading:
@@ -566,7 +569,7 @@ class SubAgentBlock(Static, can_focus=True):
 
     def _render_running(self) -> None:
         desc = f"({self._description})" if self._description else ""
-        self.update(f"● {self._agent_type}{desc}\n     Running…")
+        self.update(Content(f"● {self._agent_type}{desc}\n     Running…"))
 
     def set_result(self, output: str, is_error: bool, elapsed: float) -> None:
         self._done = True
@@ -586,16 +589,16 @@ class SubAgentBlock(Static, can_focus=True):
         desc = f"({self._description})" if self._description else ""
         tool_info = f"{self._tool_count} tool uses · " if self._tool_count else ""
         if self._collapsed:
-            self.update(
+            self.update(Content(
                 f"● {self._agent_type}{desc}\n"
                 f"    ⎿  Done ({tool_info}{self._elapsed:.1f}s)  (ctrl+o to expand)"
-            )
+            ))
         else:
-            self.update(
+            self.update(Content(
                 f"● {self._agent_type}{desc}\n"
                 f"    ⎿  Done ({tool_info}{self._elapsed:.1f}s)\n"
                 f"  {self._result_preview}"
-            )
+            ))
 
     def on_click(self) -> None:
         if not self._done:
@@ -760,7 +763,7 @@ class MewCodeApp(App):
                 yield Static("Select a Provider", id="select-label")
                 yield OptionList(
                     *[
-                        Option(f"{p.name}  [{p.model}]", id=p.name)
+                        Option(Content(f"{p.name}  [{p.model}]"), id=p.name)
                         for p in self.providers
                     ],
                     id="provider-list",
@@ -1052,7 +1055,7 @@ class MewCodeApp(App):
                 key="system:mcp-initialization",
             )
 
-        self.query_one("#model-label", Static).update(provider.model)
+        self.query_one("#model-label", Static).update(Content(provider.model))
         work_dir = os.getcwd()
         self.query_one("#title-bar", Static).update(
             self._make_banner(provider.model, work_dir)
@@ -2337,13 +2340,13 @@ class MewCodeApp(App):
 
     def _show_error(self, text: str) -> None:
         chat = self.query_one("#chat-area", VerticalScroll)
-        error_widget = Static(f"✖ {text}", classes="message error-message")
+        error_widget = Static(Content(f"✖ {text}"), classes="message error-message")
         chat.mount(error_widget)
         self.call_after_refresh(chat.scroll_end, animate=False)
 
     def _show_system_message(self, text: str) -> None:
         chat = self.query_one("#chat-area", VerticalScroll)
-        msg = Static(f"  {text}", classes="message system-message")
+        msg = Static(Content(f"  {text}"), classes="message system-message")
         chat.mount(msg)
         self.call_after_refresh(chat.scroll_end, animate=False)
 
@@ -2368,9 +2371,13 @@ class MewCodeApp(App):
             model_label = self.query_one("#model-label", Static)
             model_text = self._selected_provider.model if self._selected_provider else ""
             if self._mcp_connecting:
-                model_label.update(f"[yellow]MCP connecting…[/yellow]  {model_text}")
+                model_label.update(
+                    Content.from_markup(
+                        "[yellow]MCP connecting…[/yellow]  $model", model=model_text
+                    )
+                )
             else:
-                model_label.update(model_text)
+                model_label.update(Content(model_text))
         except Exception:
             pass
 
