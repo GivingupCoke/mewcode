@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +6,9 @@ from typing import Any
 
 from jsonschema import ValidationError as JSONSchemaValidationError
 from jsonschema.validators import validator_for
+import httpx
 from mcp import types as mcp_types
+from mcp.shared.exceptions import McpError
 from pydantic import BaseModel, ConfigDict, create_model, model_validator
 
 from mewcode.mcp.client import MCPClient
@@ -24,6 +22,17 @@ from mewcode.permissions.mcp_policy import (
     mcp_tool_definition_fingerprint,
 )
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+
+
+# 只有这两类协议错误说明连接本身已失效；其他 JSON-RPC 错误（如参数无效、
+# 未知工具）由仍然健康的服务返回，不应触发重连。
+_CONNECTION_FAILURE_CODES = frozenset(
+    {mcp_types.CONNECTION_CLOSED, httpx.codes.REQUEST_TIMEOUT}
+)
+
+
+def _is_connection_failure(error: McpError) -> bool:
+    return error.error.code in _CONNECTION_FAILURE_CODES
 
 
 def _compat_field(
@@ -227,6 +236,13 @@ class MCPToolWrapper(Tool[BaseModel]):
                     remote=True,
                 )
             raise
+        except McpError as e:
+            if _is_connection_failure(e):
+                self._client.mark_unavailable()
+            return ToolResult(
+                output=f"MCP tool call failed: {e}",
+                is_error=True,
+            )
         except Exception as e:
             self._client.mark_unavailable()
             return ToolResult(

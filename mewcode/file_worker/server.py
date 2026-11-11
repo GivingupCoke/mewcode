@@ -87,6 +87,13 @@ class BoundaryValidator:
         if write and self._inside(path, self.protected_paths):
             if not self._is_exact_hook_config_write(path):
                 raise ValueError(f"path is protected by the worker boundary: {raw_path}")
+        if (
+            write and self.mode != "full-access"
+            and self._inside(path, self.protected_directories)
+            and path not in self.additional_writable_paths
+            and not self._inside(path, (self.session_tmp,))
+        ):
+            raise ValueError(f"path is protected by the worker boundary: {raw_path}")
         if not write and self._inside(path, self.deny_read):
             raise ValueError(f"path is unreadable in the worker boundary: {raw_path}")
         if tool in {"Glob", "Grep"}:

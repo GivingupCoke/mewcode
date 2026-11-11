@@ -215,11 +215,10 @@ class BackgroundTaskSupervisor:
         if record is None:
             return None
         task = record._async_task
-        if task is not None:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        if task is not None and not task.done():
+            # asyncio.wait 只观察任务结束：调用方被取消（包括 wait_for 超时）时
+            # 取消信号只作用于调用方，不会顺带取消后台任务，也不会被这里吞掉。
+            await asyncio.wait({task})
         return record
 
     def cancel(self, task_id: str) -> bool:

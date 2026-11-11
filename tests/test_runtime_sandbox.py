@@ -205,6 +205,9 @@ def test_optional_fallback_is_explicit_and_does_not_claim_enforcement(
         backend=StubBackend(available=False),
     )
     try:
+        with pytest.raises(SandboxUnavailableError):
+            manager.initialize()
+        manager.allow_unsandboxed()
         status = manager.initialize()
 
         assert status.enforced is False
@@ -869,6 +872,7 @@ def test_sandbox_config_is_validated_with_safe_defaults() -> None:
         "enabled": True,
         "required": True,
         "network_access": False,
+        "weaker_nested_proc": False,
     }
 
     raw["sandbox"] = {"required": "yes"}

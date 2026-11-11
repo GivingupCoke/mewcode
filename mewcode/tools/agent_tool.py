@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import asyncio
@@ -357,7 +353,7 @@ class AgentTool(Tool[AgentToolParams]):
                 project_rules_path=(
                     Path(self._parent_agent.work_dir)
                     / ".mewcode"
-                    / "permissions.yaml"
+                    / "rules.yaml"
                 )
             )
         )
@@ -366,6 +362,8 @@ class AgentTool(Tool[AgentToolParams]):
             sandbox=PathSandbox(self._parent_agent.work_dir),
             rule_engine=rule_engine,
             mode=child_permissions.mode,
+            parent_checker=(self._parent_agent.permission_checker if isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
+            mode_ceiling=(self._parent_agent.permission_mode if not isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
             shell_dialect=child_permissions.shell_dialect,
             mcp_policy=getattr(parent_checker, "mcp_policy", None),
             sandbox_manager=getattr(parent_checker, "sandbox_manager", None),
@@ -777,7 +775,7 @@ class AgentTool(Tool[AgentToolParams]):
             else RuleEngine(
                 project_rules_path=Path(wt.path)
                 / ".mewcode"
-                / "permissions.yaml"
+                / "rules.yaml"
             )
         )
         checker = PermissionChecker(
@@ -785,6 +783,8 @@ class AgentTool(Tool[AgentToolParams]):
             sandbox=PathSandbox(wt.path),
             rule_engine=rule_engine,
             mode=child_permissions.mode,
+            parent_checker=(self._parent_agent.permission_checker if isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
+            mode_ceiling=(self._parent_agent.permission_mode if not isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
             shell_dialect=child_permissions.shell_dialect,
             mcp_policy=(
                 self._parent_agent.permission_checker.mcp_policy
@@ -1442,7 +1442,7 @@ class AgentTool(Tool[AgentToolParams]):
             parent_rule_engine.derive_for_worktree(Path(wt.path))
             if parent_rule_engine is not None
             else RuleEngine(
-                project_rules_path=Path(wt.path) / ".mewcode" / "permissions.yaml"
+                project_rules_path=Path(wt.path) / ".mewcode" / "rules.yaml"
             )
         )
         sandbox_manager = getattr(parent_checker, "sandbox_manager", None)
@@ -1451,6 +1451,8 @@ class AgentTool(Tool[AgentToolParams]):
             sandbox=PathSandbox(wt.path),
             rule_engine=rule_engine,
             mode=child_permissions.mode,
+            parent_checker=(self._parent_agent.permission_checker if isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
+            mode_ceiling=(self._parent_agent.permission_mode if not isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
             shell_dialect=child_permissions.shell_dialect,
             mcp_policy=getattr(parent_checker, "mcp_policy", None),
             sandbox_manager=sandbox_manager,

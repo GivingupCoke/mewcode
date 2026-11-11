@@ -175,6 +175,53 @@ class TestBackgroundTaskSupervisor:
         records = supervisor.list_tasks()
         assert [record.name for record in records] == ["hook-1", "hook-2"]
 
+    @pytest.mark.asyncio
+    async def test_wait_timeout_is_reported_without_cancelling_the_task(
+        self,
+    ) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        release = asyncio.Event()
+        record = supervisor.start(release.wait, kind=TaskKind.SYSTEM, name="slow")
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(supervisor.wait(record.id), timeout=0.05)
+
+        assert record.status is TaskStatus.RUNNING
+        release.set()
+        await supervisor.wait(record.id)
+        assert record.status is TaskStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_cancelling_a_waiter_propagates_to_the_waiter_only(
+        self,
+    ) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        release = asyncio.Event()
+        record = supervisor.start(release.wait, kind=TaskKind.SYSTEM, name="slow")
+        waiter = asyncio.create_task(supervisor.wait(record.id))
+        await asyncio.sleep(0)
+
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert record.status is TaskStatus.RUNNING
+        release.set()
+        await supervisor.wait(record.id)
+        assert record.status is TaskStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_wait_returns_record_of_a_cancelled_task(self) -> None:
+        supervisor = BackgroundTaskSupervisor()
+        record = supervisor.start(
+            asyncio.Event().wait, kind=TaskKind.SYSTEM, name="cancelled"
+        )
+        await asyncio.sleep(0)
+        supervisor.cancel(record.id)
+
+        assert await supervisor.wait(record.id) is record
+        assert record.status is TaskStatus.CANCELLED
+
 
 class TestBackgroundTaskIntegration:
     @pytest.mark.asyncio

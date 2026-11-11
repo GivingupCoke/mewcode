@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 """MCP 客户端系统的测试（第 6 章）。"""
 from __future__ import annotations
 
@@ -588,6 +583,158 @@ class TestMCPManagerPartialFailure:
         assert len(errors) == 1
         assert "bad" in errors[0]
         assert registry.get("mcp__good__test_tool") is not None
+
+
+# ===========================================================================
+# 真实 stdio 进程：协议错误、连接失效与重连
+# ===========================================================================
+
+_RAW_JSONRPC_SERVER = textwrap.dedent(
+    """
+    import json, os, sys
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        if mid is None:
+            continue
+        if method == "initialize":
+            result = {
+                "protocolVersion": msg["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "raw", "version": "1"},
+            }
+            out = {"jsonrpc": "2.0", "id": mid, "result": result}
+        elif method == "tools/list":
+            tools = [
+                {"name": name, "inputSchema": {"type": "object", "properties": {}}}
+                for name in ("pid", "bad", "crash")
+            ]
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
+        elif method == "tools/call":
+            name = msg["params"]["name"]
+            if name == "bad":
+                error = {"code": -32602, "message": "Invalid arguments for tool bad"}
+                out = {"jsonrpc": "2.0", "id": mid, "error": error}
+            elif name == "crash":
+                os._exit(3)
+            else:
+                text = str(os.getpid())
+                out = {"jsonrpc": "2.0", "id": mid,
+                       "result": {"content": [{"type": "text", "text": text}]}}
+        else:
+            out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+        sys.stdout.write(json.dumps(out) + "\\n")
+        sys.stdout.flush()
+    """
+)
+
+
+async def _raw_stdio_wrappers(tmp_path: Path) -> tuple[Any, dict[str, Any]]:
+    import sys
+
+    from mewcode.mcp.client import MCPClient
+    from mewcode.mcp.tool_wrapper import MCPToolWrapper
+    from mewcode.sandbox.backend import UnsandboxedBackend
+    from mewcode.sandbox.policy import SandboxPolicy
+
+    script = tmp_path / "raw_server.py"
+    script.write_text(_RAW_JSONRPC_SERVER, encoding="utf-8")
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "session-tmp").mkdir()
+    client = MCPClient(
+        MCPServerConfig(name="raw", command=sys.executable, args=[str(script)]),
+        sandbox_backend=UnsandboxedBackend(),
+        sandbox_policy=SandboxPolicy(
+            workspace_roots=(tmp_path / "ws",),
+            session_tmp=tmp_path / "session-tmp",
+        ),
+    )
+    await client.connect()
+    tools = await client.list_tools()
+    wrappers = {tool.name: MCPToolWrapper("raw", tool, client) for tool in tools}
+    return client, wrappers
+
+
+async def _call(wrapper: Any) -> Any:
+    return await asyncio.wait_for(
+        wrapper.execute_authorized(wrapper.params_model()), timeout=10
+    )
+
+
+def _process_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as stream:
+            return stream.read().split()[2] != "Z"
+    except OSError:
+        return True
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_reported_error_keeps_connection_usable(
+    tmp_path: Path,
+) -> None:
+    client, wrappers = await _raw_stdio_wrappers(tmp_path)
+    try:
+        first_pid = int((await _call(wrappers["pid"])).output)
+
+        failed = await _call(wrappers["bad"])
+
+        assert failed.is_error is True
+        assert "Invalid arguments" in failed.output
+        assert client.is_alive is True
+        second = await _call(wrappers["pid"])
+        assert second.is_error is False
+        assert int(second.output) == first_pid
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_reconnect_closes_the_stale_server_process(tmp_path: Path) -> None:
+    import gc
+
+    client, wrappers = await _raw_stdio_wrappers(tmp_path)
+    try:
+        stale_pid = int((await _call(wrappers["pid"])).output)
+        client.mark_unavailable()
+
+        reconnected = await _call(wrappers["pid"])
+        gc.collect()
+        await asyncio.sleep(0.2)
+        again = await _call(wrappers["pid"])
+
+        assert reconnected.is_error is False
+        assert int(reconnected.output) != stale_pid
+        assert again.output == reconnected.output
+        assert _process_running(stale_pid) is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_reconnects_after_server_process_exits(tmp_path: Path) -> None:
+    import gc
+
+    client, wrappers = await _raw_stdio_wrappers(tmp_path)
+    try:
+        crashed = await _call(wrappers["crash"])
+        assert crashed.is_error is True
+        assert client.is_alive is False
+
+        recovered = await _call(wrappers["pid"])
+        gc.collect()
+        await asyncio.sleep(0.2)
+        again = await _call(wrappers["pid"])
+
+        assert recovered.is_error is False
+        assert again.output == recovered.output
+    finally:
+        await client.close()
 
 
 class TestMCPInvalidToolSchema:

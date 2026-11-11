@@ -500,9 +500,7 @@ def test_project_provider_models_is_rejected_in_user_layer(
         yaml.safe_dump(
             {
                 "providers": [_user_provider("primary", "user-model")],
-                "provider_models": [
-                    {"name": "primary", "model": "project-model"}
-                ],
+                "provider_models": [{"name": "primary", "model": "project-model"}],
             },
             sort_keys=False,
         ),
@@ -684,7 +682,9 @@ def test_project_layer_cannot_declare_providers(
     store = ProjectTrustStore(tmp_path / "trusted.json")
     store.trust(project)
 
-    with pytest.raises(ConfigError, match="project configuration cannot declare 'providers'"):
+    with pytest.raises(
+        ConfigError, match="project configuration cannot declare 'providers'"
+    ):
         load_config(project_root=project, trust_store=store)
 
 
@@ -727,8 +727,7 @@ def test_project_sandbox_partial_config_does_not_treat_defaults_as_overrides(
     project_config = project / ".mewcode" / "config.yaml"
     project_config.parent.mkdir(parents=True)
     project_config.write_text(
-        "sandbox:\n"
-        "  network_access: false\n",
+        "sandbox:\n  network_access: false\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
@@ -744,7 +743,7 @@ def test_project_sandbox_partial_config_does_not_treat_defaults_as_overrides(
 
 @pytest.mark.parametrize("user_mode", ["default", "plan"])
 @pytest.mark.parametrize("project_mode", ["acceptEdits", "dontAsk"])
-def test_project_permission_mode_cannot_override_explicit_user_mode(
+def test_user_and_project_config_do_not_select_permission_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     user_mode: str,
@@ -758,31 +757,25 @@ def test_project_permission_mode_cannot_override_explicit_user_mode(
     _provider_config(home, split_config=split_config)
     user_config = home / ".mewcode" / "config.yaml"
     user_config.write_text(
-        user_config.read_text(encoding="utf-8")
-        + f"permission_mode: {user_mode}\n",
+        user_config.read_text(encoding="utf-8") + f"permission_mode: {user_mode}\n",
         encoding="utf-8",
     )
     project_config = project / ".mewcode" / "config.yaml"
     project_config.parent.mkdir()
-    project_config.write_text(
-        f"permission_mode: {project_mode}\n", encoding="utf-8"
-    )
+    project_config.write_text(f"permission_mode: {project_mode}\n", encoding="utf-8")
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
     store = ProjectTrustStore(tmp_path / "trusted.json")
     store.trust(project)
 
     config = load_config(project_root=project, trust_store=store)
 
-    assert config.permission_mode == user_mode
+    assert config.permission_mode == "default"
 
 
 @pytest.mark.parametrize(
     "project_text",
     [
-        "permission_mode: bypassPermissions\n",
         "api_key: leaked\n",
-        "sandbox:\n  enabled: false\n",
-        "sandbox:\n  required: false\n",
         "sandbox:\n  network_access: true\n",
         "mcp:\n  servers:\n    local:\n      authorization:\n        trusted: true\n",
     ],

@@ -102,12 +102,20 @@ class SandboxManager:
         self._status: SandboxStatus | None = None
         self._restricted_backend: SandboxBackend | None = None
         self._restricted_ready = False
+        self._unsandboxed_consent = False
+
+    def allow_unsandboxed(self) -> None:
+        """Record a user decision for this process, never a config-file grant."""
+        self._unsandboxed_consent = True
+        self._restricted_ready = False
 
     def initialize(self, mode: PermissionMode | str = PermissionMode.DEFAULT) -> SandboxStatus:
         if self._status is not None:
             self._activate_mode(PermissionMode(mode))
             return self._status
-        self._candidate_backend = self._candidate_backend or select_backend()
+        self._candidate_backend = self._candidate_backend or select_backend(
+            weaker_nested_proc=self.config.weaker_nested_proc
+        )
         self._backend = _ModeBackend(self)
         self._activate_mode(PermissionMode(mode))
         self._session_tmp = Path(tempfile.mkdtemp(prefix="mewcode-session-"))
@@ -151,7 +159,8 @@ class SandboxManager:
             availability = candidate.probe()
             if availability.available:
                 backend = candidate
-            elif self.config.required:
+                warning = availability.warning
+            elif not self._unsandboxed_consent:
                 raise SandboxUnavailableError(
                     f"Required sandbox backend '{candidate.name}' is unavailable: "
                     f"{availability.reason}"
@@ -159,7 +168,7 @@ class SandboxManager:
             else:
                 warning = (
                     f"OS sandbox unavailable ({candidate.name}: {availability.reason}); "
-                    "running without OS enforcement because sandbox.required=false"
+                    "running without OS enforcement after explicit user consent"
                 )
                 backend = UnsandboxedBackend(warning)
 

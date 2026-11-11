@@ -160,6 +160,263 @@ def test_external_edit_blocks_rewind_without_changing_any_file(workspace):
     assert (workspace / "B.py").read_text() == "user change\n"
 
 
+def test_rewind_partial_write_failure_rolls_back_and_can_retry(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    original_bytes = (workspace / "B.py").read_bytes()
+    history.begin_request(0, "both")
+    for name in ("A.py", "B.py"):
+        write(history, workspace / name, "changed\n")
+    finish(history)
+    original = Path.write_bytes
+
+    def fail_second(path, data):
+        if path == workspace / "B.py" and data == original_bytes:
+            original(path, b"partial")
+            raise OSError("second write failed")
+        return original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", fail_second)
+        with pytest.raises(OSError, match="second write failed"):
+            history.rewind(0)
+
+    assert (workspace / "A.py").read_text() == "changed\n"
+    assert (workspace / "B.py").read_text() == "changed\n"
+    reloaded = FileHistory(str(workspace), "test")
+    assert len(reloaded.get_snapshots()) == 1
+    assert len(reloaded.rewind(0)) == 2
+    assert (workspace / "A.py").read_text() == "original\n"
+    assert (workspace / "B.py").read_text() == "original\n"
+
+
+def test_rewind_failure_recreates_a_deleted_new_file(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    original_bytes = (workspace / "B.py").read_bytes()
+    history.begin_request(0, "new and existing")
+    new = workspace / "new.py"
+    write(history, new, "created\n")
+    new.chmod(0o755)
+    original_mode = new.stat().st_mode & 0o7777
+    write(history, workspace / "B.py", "changed\n")
+    finish(history)
+    original = Path.write_bytes
+
+    def fail_existing(path, data):
+        if path == workspace / "B.py" and data == original_bytes:
+            raise OSError("write failed after delete")
+        return original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", fail_existing)
+        with pytest.raises(OSError, match="write failed after delete"):
+            history.rewind(0)
+    assert new.read_text() == "created\n"
+    assert new.stat().st_mode & 0o7777 == original_mode
+    assert (workspace / "B.py").read_text() == "changed\n"
+    history.rewind(0)
+    assert not new.exists()
+
+
+def test_rewind_delete_failure_rolls_back_previous_writes(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    history.begin_request(0, "existing and new")
+    write(history, workspace / "A.py", "changed\n")
+    new = workspace / "new.py"
+    write(history, new, "created\n")
+    finish(history)
+    original = Path.unlink
+
+    def fail_delete(path, *args, **kwargs):
+        if path == new:
+            raise OSError("delete failed")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_delete)
+        with pytest.raises(OSError, match="delete failed"):
+            history.rewind(0)
+    assert (workspace / "A.py").read_text() == "changed\n"
+    assert new.read_text() == "created\n"
+    history.rewind(0)
+    assert (workspace / "A.py").read_text() == "original\n"
+    assert not new.exists()
+
+
+def test_rewind_index_failure_rolls_back_files_and_history(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    history.begin_request(0, "both")
+    for name in ("A.py", "B.py"):
+        write(history, workspace / name, "changed\n")
+    finish(history)
+    coordinator = history._coordinator
+    original = coordinator._save_locked
+
+    def fail_retired_index():
+        if not coordinator._all_snapshots():
+            original()
+            raise OSError("index save failed after publication")
+        return original()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator, "_save_locked", fail_retired_index)
+        with pytest.raises(OSError, match="index save failed"):
+            history.rewind(0)
+    assert (workspace / "A.py").read_text() == "changed\n"
+    assert (workspace / "B.py").read_text() == "changed\n"
+    reloaded = FileHistory(str(workspace), "test")
+    assert len(reloaded.get_snapshots()) == 1
+    assert len(reloaded.rewind(0)) == 2
+
+
+def test_rewind_rollback_failure_preserves_recovery_data_and_blocks_retry(workspace, monkeypatch):
+    import base64
+    import json
+
+    history = FileHistory(str(workspace), "test")
+    original_bytes = (workspace / "B.py").read_bytes()
+    history.begin_request(0, "both")
+    for name in ("A.py", "B.py"):
+        write(history, workspace / name, "changed\n")
+    finish(history)
+    changed_bytes = (workspace / "A.py").read_bytes()
+    original = Path.write_bytes
+
+    def fail_write_and_rollback(path, data):
+        if path == workspace / "B.py" and data == original_bytes:
+            raise OSError("second write failed")
+        if path == workspace / "A.py" and data == changed_bytes:
+            raise OSError("rollback failed")
+        return original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", fail_write_and_rollback)
+        with pytest.raises(RuntimeError, match="rollback incomplete"):
+            history.rewind(0)
+
+    record = history._coordinator.session_dir / "rewind-failure.json"
+    recovery = json.loads(record.read_text())
+    assert base64.b64decode(recovery["files"][str(workspace / "A.py")]["content"]) == changed_bytes
+    assert str(workspace / "A.py") in recovery["failed_paths"]
+    assert len(FileHistory(str(workspace), "test").get_snapshots()) == 1
+    with pytest.raises(RuntimeError, match="pending rewind recovery"):
+        FileHistory(str(workspace), "test").rewind(0)
+    assert (workspace / "A.py").read_text() == "original\n"
+    assert (workspace / "B.py").read_text() == "changed\n"
+
+
+def test_rewind_interruption_rolls_back_and_can_retry(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    original_bytes = (workspace / "B.py").read_bytes()
+    history.begin_request(0, "both")
+    for name in ("A.py", "B.py"):
+        write(history, workspace / name, "changed\n")
+    finish(history)
+    original = Path.write_bytes
+
+    def interrupt_second(path, data):
+        if path == workspace / "B.py" and data == original_bytes:
+            raise KeyboardInterrupt()
+        return original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", interrupt_second)
+        with pytest.raises(KeyboardInterrupt):
+            history.rewind(0)
+    assert (workspace / "A.py").read_text() == "changed\n"
+    assert (workspace / "B.py").read_text() == "changed\n"
+    assert len(history.rewind(0)) == 2
+
+
+def test_rewind_index_rollback_failure_keeps_original_index_in_recovery_record(workspace, monkeypatch):
+    import base64
+    import json
+
+    history = FileHistory(str(workspace), "test")
+    history.begin_request(0, "A")
+    write(history, workspace / "A.py", "changed\n")
+    finish(history)
+    coordinator = history._coordinator
+    saved_state = coordinator.state_path.read_bytes()
+    saved_backups = payloads(history)
+    save = coordinator._save_locked
+    replace = coordinator._durable_replace
+    published = False
+
+    def fail_after_save():
+        nonlocal published
+        save()
+        if not coordinator._all_snapshots():
+            published = True
+            raise OSError("index publication failed")
+
+    def fail_index_rollback(destination, data):
+        if published and destination == coordinator.state_path:
+            raise OSError("index rollback failed")
+        return replace(destination, data)
+
+    monkeypatch.setattr(coordinator, "_save_locked", fail_after_save)
+    monkeypatch.setattr(coordinator, "_durable_replace", fail_index_rollback)
+    with pytest.raises(RuntimeError, match="rollback incomplete"):
+        history.rewind(0)
+    recovery = json.loads(coordinator.rewind_failure_path.read_text())
+    assert base64.b64decode(recovery["state"]) == saved_state
+    assert str(coordinator.state_path) in recovery["failed_paths"]
+    assert (workspace / "A.py").read_text() == "changed\n"
+    reloaded = FileHistory(str(workspace), "test")
+    reloaded.get_snapshots()
+    assert all(path.exists() for path in saved_backups)
+    with pytest.raises(RuntimeError, match="pending rewind recovery"):
+        reloaded.rewind(0)
+
+
+def test_rewind_reports_failure_to_save_recovery_record(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    original_bytes = (workspace / "B.py").read_bytes()
+    history.begin_request(0, "both")
+    for name in ("A.py", "B.py"):
+        write(history, workspace / name, "changed\n")
+    finish(history)
+    changed_bytes = (workspace / "A.py").read_bytes()
+    saved_backups = payloads(history)
+    coordinator = history._coordinator
+    write_bytes = Path.write_bytes
+    replace = coordinator._durable_replace
+
+    def fail_file(path, data):
+        if (path == workspace / "B.py" and data == original_bytes
+                or path == workspace / "A.py" and data == changed_bytes):
+            raise OSError("file unavailable")
+        return write_bytes(path, data)
+
+    def fail_record(destination, data):
+        if destination == coordinator.rewind_failure_path:
+            raise OSError("storage unavailable")
+        return replace(destination, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_file)
+    monkeypatch.setattr(coordinator, "_durable_replace", fail_record)
+    with pytest.raises(RuntimeError, match="recovery record could not be saved.*storage unavailable"):
+        history.rewind(0)
+    assert all(path.exists() for path in saved_backups)
+
+
+def test_rewind_collection_failure_does_not_undo_committed_restore(workspace, monkeypatch):
+    history = FileHistory(str(workspace), "test")
+    history.begin_request(0, "both")
+    for name in ("A.py", "B.py"):
+        write(history, workspace / name, "changed\n")
+    finish(history)
+
+    def fail_collection():
+        raise OSError("collection unavailable")
+
+    monkeypatch.setattr(history._coordinator, "_collect_locked", fail_collection)
+    assert len(history.rewind(0)) == 2
+    assert (workspace / "A.py").read_text() == "original\n"
+    assert (workspace / "B.py").read_text() == "original\n"
+    assert FileHistory(str(workspace), "test").get_snapshots() == []
+
+
 def test_failed_index_save_does_not_delete_backup(workspace, monkeypatch):
     history = FileHistory(str(workspace), "test")
     history.begin_request(0, "A")

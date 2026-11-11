@@ -28,6 +28,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
 from mewcode.client import LLMClient
+from mewcode.validator import DEFAULT_CONTEXT_WINDOW
 from mewcode.context import (
     CompactCircuitBreaker,
     CompactEvent,
@@ -59,6 +60,7 @@ from mewcode.langgraph_runtime.tools import (
 from mewcode.memory.auto_memory import MemoryManager
 from mewcode.path_security import absolute_path, ensure_secure_directory, is_link_like
 from mewcode.permissions import PermissionChecker, PermissionMode
+from mewcode.permissions.rules import PermissionRulesChangedError
 from mewcode.prompts import (
     build_environment_context,
     build_plan_mode_reminder,
@@ -127,6 +129,20 @@ class LangChainRuntimeAgent:
     the CLI and TUI are being kept deliberately UI-framework agnostic.
     """
 
+    @property
+    def permission_mode(self) -> PermissionMode:
+        checker = getattr(self, "permission_checker", None)
+        if isinstance(checker, PermissionChecker):
+            return checker.mode
+        return self._permission_mode
+
+    @permission_mode.setter
+    def permission_mode(self, mode: PermissionMode) -> None:
+        self._permission_mode = PermissionMode(mode)
+        checker = getattr(self, "permission_checker", None)
+        if isinstance(checker, PermissionChecker):
+            checker.mode = mode
+
     def __init__(
         self,
         *,
@@ -137,7 +153,7 @@ class LangChainRuntimeAgent:
         work_dir: str = ".",
         max_iterations: int = 50,
         permission_checker: PermissionChecker | None = None,
-        context_window: int = 200_000,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
         instructions_content: str = "",
         project_instructions_content: str | None = None,
         memory_manager: MemoryManager | None = None,
@@ -226,6 +242,12 @@ class LangChainRuntimeAgent:
         self._plan_path_cache: Path | None = None
         self.compact_breaker = CompactCircuitBreaker()
         self.recovery_state = RecoveryState()
+        self._full_access_rule_snapshot = (
+            self.permission_checker.rule_engine.snapshot_sources()
+            if self.permission_mode is PermissionMode.BYPASS and self.permission_checker is not None
+            else None
+        )
+        self._pending_rule_review: dict[str, str] | None = None
         if self.hook_engine is not None:
             self.hook_engine.set_permission_mode(self.permission_mode)
 
@@ -1149,8 +1171,37 @@ class LangChainRuntimeAgent:
 
     def set_permission_mode(self, mode: PermissionMode) -> None:
         # Validate before changing any agent, permission or Hook state.
+        if isinstance(self.permission_checker, PermissionChecker):
+            self.permission_checker.validate_mode(mode)
+            from mewcode.permissions.child_policy import permission_mode_widens
+            from mewcode.teams.manager import TeamManager
+
+            team_manager = getattr(self, "_team_manager", None)
+            if (
+                mode != self.permission_mode
+                and permission_mode_widens(mode, self.permission_mode)
+                and isinstance(team_manager, TeamManager)
+                and team_manager.has_live_panes()
+            ):
+                raise ValueError("请先停止独立终端中的子 Agent，再降低父 Agent 权限")
+            engine = self.permission_checker.rule_engine
+            baseline = getattr(self, "_full_access_rule_snapshot", None)
+            if self.permission_mode is PermissionMode.BYPASS and mode is not PermissionMode.BYPASS and baseline is not None:
+                current = engine.snapshot_sources()
+                if current != baseline:
+                    self._pending_rule_review = current
+                    raise PermissionRulesChangedError(
+                        "Full Access 期间权限规则发生变化，请检查后确认：\n" + engine.source_diff(baseline, current)
+                    )
         if self.permission_checker is not None and self.permission_checker.sandbox_manager is not None:
             self.permission_checker.sandbox_manager.policy_for(mode, workspace_root=self.work_dir)
+        if isinstance(self.permission_checker, PermissionChecker):
+            if mode is PermissionMode.BYPASS:
+                if self.permission_mode is not PermissionMode.BYPASS:
+                    self._full_access_rule_snapshot = self.permission_checker.rule_engine.snapshot_sources()
+            else:
+                self._full_access_rule_snapshot = None
+            self._pending_rule_review = None
         self.permission_mode = mode
         if self.permission_checker is not None:
             self.permission_checker.mode = mode
@@ -1159,6 +1210,16 @@ class LangChainRuntimeAgent:
         if self.permission_checker is not None and mode != PermissionMode.PLAN:
             self.permission_checker.plan_file_path = ""
         self._sync_execution_boundary()
+
+    def accept_permission_rule_changes(self) -> None:
+        checker = self.permission_checker
+        pending = getattr(self, "_pending_rule_review", None)
+        if checker is None or pending is None:
+            raise ValueError("请先尝试切换模式，查看权限规则差异")
+        if checker.rule_engine.snapshot_sources() != pending:
+            raise ValueError("权限规则再次变化，请重新查看差异后确认")
+        checker.rule_engine._load_tiers()
+        self._full_access_rule_snapshot = pending
 
     def _sync_execution_boundary(self) -> None:
         policy = None

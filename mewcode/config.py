@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import os
@@ -68,7 +64,7 @@ class ProviderConfig:
     max_output_tokens: int = 0
     # 运行时 cache，存放从 provider 的 /v1/models 端点自动拉取的 context window
     # （get_context_window 的第 2 层）。通过 set_fetched_context_window() 写入一次；
-    # 0 表示"尚未拉取"。不会持久化。
+    # 0 表示"尚无成功获取的值"。不会持久化。
     _fetched_context_window: int = field(default=0, repr=False)
 
     def resolve_api_key(self) -> str:
@@ -80,10 +76,9 @@ class ProviderConfig:
     def set_fetched_context_window(self, window: int) -> None:
         """记录从 provider 自动拉取到的 context window（第 2 层）。
 
-        非正数会被忽略，这样一次失败的拉取就不会污染 cache。在解析
-        context window 时，每个 provider 只会调用一次。
+        非整数或非正数会被忽略，成功值缓存在当前 provider，不持久化。
         """
-        if window > 0:
+        if type(window) is int and window > 0:
             self._fetched_context_window = window
 
     def get_context_window(self) -> int:
@@ -91,10 +86,9 @@ class ProviderConfig:
 
           1. 配置文件提供的 context_window（> 0）——显式覆盖，永远优先。
           2. 从 provider 的 /v1/models 端点自动拉取并通过 set_fetched_context_window
-             缓存的值（只有 anthropic 协议的 provider 才会设置它；拉取失败或缺失时
-             保持为 0 并跳过）。
+             缓存的值（三种协议均尝试查询；拉取失败或缺失时保持为 0 并跳过）。
           3. 内置的「模型名 -> window」映射表（按子串匹配）。
-          4. 保守的默认值（claude -> 200000，其他 -> 128000）。
+          4. 未知模型默认值（256K tokens，即 262144）。
         """
         if self.context_window > 0:
             return self.context_window
@@ -103,9 +97,7 @@ class ProviderConfig:
         window = lookup_model_context_window(self.model)
         if window > 0:
             return window
-        if "claude" in self.model.lower():
-            return DEFAULT_CONTEXT_WINDOW
-        return 128_000
+        return DEFAULT_CONTEXT_WINDOW
 
     def get_max_output_tokens(self) -> int:
         if self.max_output_tokens > 0:
@@ -302,7 +294,7 @@ def _load_single_file(
         providers=[],
         provider_models=validated["provider_models"],
         permission_mode=validated["permission_mode"],
-        permission_mode_explicit="permission_mode" in raw,
+        permission_mode_explicit=False,
         shell_dialect=ShellDialect(validated["shell_dialect"]),
         shell_dialect_explicit="shell_dialect" in raw,
         sandbox=SandboxConfig(**validated["sandbox"]),
@@ -425,13 +417,6 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
                     "project provider_models references an unknown user provider"
                 )
             provider.model = provider_model["model"]
-    if override.permission_mode_explicit:
-        if override.permission_mode == "bypassPermissions":
-            raise ConfigError(
-                "project configuration cannot raise permission_mode to bypassPermissions"
-            )
-        if not base.permission_mode_explicit:
-            base.permission_mode = override.permission_mode
     if override.shell_dialect_explicit:
         base.shell_dialect = override.shell_dialect
         base.shell_dialect_explicit = True
@@ -447,6 +432,14 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
             and override.sandbox.network_access
         ):
             raise ConfigError("project configuration cannot enable sandbox.network_access")
+        if (
+            "weaker_nested_proc" in fields
+            and not base.sandbox.weaker_nested_proc
+            and override.sandbox.weaker_nested_proc
+        ):
+            raise ConfigError(
+                "project configuration cannot enable sandbox.weaker_nested_proc"
+            )
         base.sandbox = SandboxConfig(
             enabled=base.sandbox.enabled
             or (override.sandbox.enabled if "enabled" in fields else False),
@@ -454,6 +447,12 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
             or (override.sandbox.required if "required" in fields else False),
             network_access=base.sandbox.network_access
             and (override.sandbox.network_access if "network_access" in fields else True),
+            weaker_nested_proc=base.sandbox.weaker_nested_proc
+            and (
+                override.sandbox.weaker_nested_proc
+                if "weaker_nested_proc" in fields
+                else True
+            ),
         )
         base.sandbox_explicit = True
         base.sandbox_fields_explicit = base.sandbox_fields_explicit | fields

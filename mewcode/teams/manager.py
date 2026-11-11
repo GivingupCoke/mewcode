@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import asyncio
@@ -46,6 +42,12 @@ class TeamManager:
         self._trace_manager = trace_manager
         self._teammate_team_map: dict[str, str] = {}  # agent_id -> team_name
         self._ownerships: dict[str, SidecarLock] = {}
+
+    def has_live_panes(self) -> bool:
+        return any(
+            member.is_reachable and member.backend_type != BackendType.IN_PROCESS.value
+            for team in self._teams.values() for member in team.members
+        )
 
     def detect_backend(
         self,

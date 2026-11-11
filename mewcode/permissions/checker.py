@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import os
@@ -57,11 +53,15 @@ class PermissionChecker:
         mcp_policy: MCPToolPolicy | None = None,
         sandbox_manager: SandboxManager | None = None,
         control_roots: Iterable[str | Path] | None = None,
+        parent_checker: PermissionChecker | None = None,
+        mode_ceiling: PermissionMode | None = None,
     ) -> None:
         self.detector = detector
         self.sandbox = sandbox
         self.rule_engine = rule_engine
-        self.mode = mode
+        self._mode = mode
+        self.parent_checker = parent_checker
+        self.mode_ceiling = mode_ceiling
         self.shell_dialect = ShellDialect(shell_dialect or default_shell_dialect())
         self.mcp_policy = mcp_policy or MCPToolPolicy()
         self.sandbox_manager = sandbox_manager
@@ -72,6 +72,31 @@ class PermissionChecker:
             )
         )
         self.plan_file_path: str = ""
+
+    @property
+    def mode(self) -> PermissionMode:
+        from mewcode.permissions.child_policy import derive_child_permission_settings
+
+        mode = self._mode
+        for ceiling in self.permission_ceilings():
+            mode = derive_child_permission_settings(ceiling, None, mode).mode
+        return mode
+
+    @mode.setter
+    def mode(self, mode: PermissionMode) -> None:
+        self._mode = PermissionMode(mode)
+
+    def permission_ceilings(self) -> tuple[PermissionMode, ...]:
+        return (
+            *((self.parent_checker.mode,) if self.parent_checker is not None else ()),
+            *((self.mode_ceiling,) if self.mode_ceiling is not None else ()),
+        )
+
+    def validate_mode(self, mode: PermissionMode) -> None:
+        from mewcode.permissions.child_policy import permission_mode_widens
+
+        if any(permission_mode_widens(ceiling, mode) for ceiling in self.permission_ceilings()):
+            raise ValueError("子 Agent 的权限不能超过父 Agent 的权限")
 
 
     def check(self, tool: Tool, arguments: dict[str, Any]) -> Decision:
@@ -569,4 +594,6 @@ class PermissionChecker:
             mcp_policy=self.mcp_policy,
             sandbox_manager=self.sandbox_manager,
             control_roots=self.control_roots,
+            parent_checker=self.parent_checker,
+            mode_ceiling=self.mode_ceiling,
         )

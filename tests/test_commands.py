@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 """Slash Command 框架测试——registry、parser、补全、handler。"""
 from __future__ import annotations
 
@@ -408,7 +403,7 @@ class TestStatusHandler:
 
         await handle_status(ctx)
         assert "MewCode 状态" in ui.messages[0]
-        assert "default" in ui.messages[0]
+        assert "Default" in ui.messages[0]
 
     @pytest.mark.asyncio
     async def test_status_context_usage_comes_from_conversation_current_tokens(self) -> None:
@@ -519,8 +514,8 @@ class TestRegisterAllCommands:
         names = {c.name for c in cmds}
         expected = {
             "help", "compact", "clear", "plan", "do",
-            "session", "mcp", "memory", "permission",
-            "rewind", "status", "skill", "diff", "processes",
+            "session", "mcp", "memory", "permissions",
+            "rewind", "status", "skill", "diff", "processes", "tools",
         }
         assert names == expected
 

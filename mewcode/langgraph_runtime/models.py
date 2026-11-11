@@ -77,7 +77,7 @@ def create_langchain_chat_model(config: ProviderConfig) -> BaseChatModel:
     if not api_key:
         raise ModelConfigurationError(
             f"{config.protocol} API key not found. Set it in "
-            ".mewcode/config.yaml or the provider environment variable."
+            "~/.mewcode/providers.yaml or the provider environment variable."
         )
 
     common: dict[str, Any] = {

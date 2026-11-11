@@ -188,9 +188,7 @@ def test_cli_rolls_back_worktree_when_destination_config_is_invalid(
         capture_output=True,
     )
     subprocess.run(["git", "branch", "old-config"], cwd=git_repo, check=True)
-    project_config.write_text(
-        "worktree:\n  stale_cutoff_hours: 12\n", encoding="utf-8"
-    )
+    project_config.write_text("worktree:\n  stale_cutoff_hours: 12\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
     subprocess.run(
         ["git", "commit", "-m", "current config"],
@@ -334,10 +332,13 @@ def test_cli_rolls_back_worktree_when_runtime_construction_fails(
         ],
     )
 
-    with patch(
-        "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent",
-        side_effect=RuntimeError("runtime construction failed"),
-    ), pytest.raises(RuntimeError, match="runtime construction failed"):
+    with (
+        patch(
+            "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent",
+            side_effect=RuntimeError("runtime construction failed"),
+        ),
+        pytest.raises(RuntimeError, match="runtime construction failed"),
+    ):
         entrypoint.main()
 
     assert list((home / ".mewcode" / "worktrees").glob("*/wt-*")) == []
@@ -376,11 +377,14 @@ def test_cli_rolls_back_worktree_when_sandbox_initialization_raises(
         ],
     )
 
-    with patch.object(
-        entrypoint.SandboxManager,
-        "initialize",
-        side_effect=OSError("sandbox initialization failed"),
-    ), pytest.raises(OSError, match="sandbox initialization failed"):
+    with (
+        patch.object(
+            entrypoint.SandboxManager,
+            "initialize",
+            side_effect=OSError("sandbox initialization failed"),
+        ),
+        pytest.raises(OSError, match="sandbox initialization failed"),
+    ):
         entrypoint.main()
 
     assert list((home / ".mewcode" / "worktrees").glob("*/wt-*")) == []
@@ -419,11 +423,14 @@ def test_cli_rolls_back_worktree_when_sandbox_construction_raises(
         ],
     )
 
-    with patch.object(
-        entrypoint,
-        "SandboxManager",
-        side_effect=RuntimeError("sandbox construction failed"),
-    ), pytest.raises(RuntimeError, match="sandbox construction failed"):
+    with (
+        patch.object(
+            entrypoint,
+            "SandboxManager",
+            side_effect=RuntimeError("sandbox construction failed"),
+        ),
+        pytest.raises(RuntimeError, match="sandbox construction failed"),
+    ):
         entrypoint.main()
 
     assert list((home / ".mewcode" / "worktrees").glob("*/wt-*")) == []

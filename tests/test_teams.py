@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 """Agent Team（智能体团队）系统的测试（第 14 章）。"""
 
 from __future__ import annotations
@@ -613,6 +608,7 @@ class TestConfigExtensions:
 
     def test_load_config_with_team_fields(self, tmp_dir, *, split_config):
         from mewcode.config import load_config
+
         config_path = Path(tmp_dir) / "config.yaml"
         split_config(
             config_path,
@@ -622,7 +618,7 @@ class TestConfigExtensions:
             "    base_url: http://localhost\n"
             "    model: test-model\n"
             "teammate_mode: 'in-process'\n"
-            "enable_coordinator_mode: true\n"
+            "enable_coordinator_mode: true\n",
         )
         cfg = load_config(config_path)
         assert cfg.teammate_mode == "in-process"
@@ -630,6 +626,7 @@ class TestConfigExtensions:
 
     def test_invalid_teammate_mode(self, tmp_dir, *, split_config):
         from mewcode.config import ConfigError, load_config
+
         config_path = Path(tmp_dir) / "config.yaml"
         split_config(
             config_path,
@@ -638,7 +635,7 @@ class TestConfigExtensions:
             "    protocol: anthropic\n"
             "    base_url: http://localhost\n"
             "    model: test-model\n"
-            "teammate_mode: 'invalid'\n"
+            "teammate_mode: 'invalid'\n",
         )
         with pytest.raises(ConfigError):
             load_config(config_path)

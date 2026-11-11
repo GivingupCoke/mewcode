@@ -262,7 +262,7 @@ def test_cli_writes_events_relative_to_launch_directory(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["mewcode", "-C", str(workspace), "--mode", "bypassPermissions",
+        ["mewcode", "-C", str(workspace), "--allow-no-sandbox",
          "--events-jsonl", "out/run.jsonl", "-p", "hello"],
     )
     (launch_dir / "out").mkdir()

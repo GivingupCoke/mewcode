@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import asyncio
@@ -799,8 +795,8 @@ class MewCodeApp(App):
             detector=DangerousCommandDetector(),
             sandbox=PathSandbox(work_dir),
             rule_engine=RuleEngine(
-                project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
-                local_rules_path=Path(work_dir) / ".mewcode" / "permissions.local.yaml",
+                project_rules_path=Path(work_dir) / ".mewcode" / "rules.yaml",
+                local_rules_path=Path(work_dir) / ".mewcode" / "rules.local.yaml",
             ),
             mode=self._initial_permission_mode,
             shell_dialect=self._shell_dialect,
@@ -1109,12 +1105,16 @@ class MewCodeApp(App):
     def set_plan_mode(self, enabled: bool) -> None:
         if self.agent is None:
             return
-        if enabled:
-            self._pre_plan_mode = self.agent.permission_mode
-            self.agent.set_permission_mode(PermissionMode.PLAN)
-        else:
-            restore = getattr(self, "_pre_plan_mode", PermissionMode.DEFAULT)
-            self.agent.set_permission_mode(restore)
+        try:
+            if enabled:
+                self._pre_plan_mode = self.agent.permission_mode
+                self.agent.set_permission_mode(PermissionMode.PLAN)
+            else:
+                restore = getattr(self, "_pre_plan_mode", PermissionMode.DEFAULT)
+                self.agent.set_permission_mode(restore)
+        except (SandboxUnavailableError, ValueError) as exc:
+            self._show_error(f"权限模式未切换：{exc}")
+            return
         self._update_mode_label()
 
     def get_token_count(self) -> tuple[int, int]:
@@ -1338,8 +1338,8 @@ class MewCodeApp(App):
         next_mode = _MODE_CYCLE[(idx + 1) % len(_MODE_CYCLE)]
         try:
             self.agent.set_permission_mode(next_mode)
-        except SandboxUnavailableError as exc:
-            self._show_error(f"权限模式未切换，沙箱不可用：{exc}")
+        except (SandboxUnavailableError, ValueError) as exc:
+            self._show_error(f"权限模式未切换：{exc}")
             return
         self._update_mode_label()
 

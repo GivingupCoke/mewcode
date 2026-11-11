@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +5,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from mewcode.conversation import ConversationManager, Message
-from mewcode.permissions import PermissionMode
+from mewcode.permissions import PermissionChecker, PermissionMode
 from mewcode.runtime.events import (
     AskUserEvent,
     ErrorEvent,
@@ -117,6 +113,12 @@ class SkillExecutor:
             if parent_hook_engine is not None
             else None
         )
+        fork_checker = (
+            self.agent.permission_checker.derive()
+            if self.agent.permission_checker is not None else None
+        )
+        if isinstance(fork_checker, PermissionChecker):
+            fork_checker.parent_checker = self.agent.permission_checker
         fork_agent = LangChainRuntimeAgent(
             model=self.agent.model,
             client=self.client,
@@ -124,11 +126,7 @@ class SkillExecutor:
             protocol=self.protocol,
             work_dir=self.agent.work_dir,
             max_iterations=self.agent.max_iterations,
-            permission_checker=(
-                self.agent.permission_checker.derive()
-                if self.agent.permission_checker is not None
-                else None
-            ),
+            permission_checker=fork_checker,
             context_window=self.agent.context_window,
             hook_engine=child_hook_engine,
             task_supervisor=getattr(self.agent, "task_supervisor", None),

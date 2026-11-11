@@ -9,6 +9,9 @@ from mewcode.conversation import ConversationManager
 
 
 DEFAULT_ITEMS = [
+    "model", "current-dir", "context-used", "permission-mode",
+]
+LEGACY_ITEMS = [
     "model",
     "current-dir",
     "context-used",
@@ -16,6 +19,37 @@ DEFAULT_ITEMS = [
     "permissions",
     "approval-mode",
 ]
+
+
+@pytest.mark.parametrize("mode,label", [
+    ("default", "Default"), ("acceptEdits", "Accept Edits"),
+    ("plan", "Plan"), ("dontAsk", "Auto"),
+    ("bypassPermissions", "Full Access"), ("custom", "Custom"),
+])
+@pytest.mark.parametrize("items", [LEGACY_ITEMS, DEFAULT_ITEMS + ["run-state", "approval-mode"], ["approval-mode"]])
+def test_saved_statusline_uses_picker_names_without_duplicate_mode_labels(mode, label, items):
+    from types import SimpleNamespace
+    from mewcode.statusline import StatusLine
+
+    agent = SimpleNamespace(permission_mode=SimpleNamespace(value=mode), permission_checker=None)
+    for width in [None, 80, 32, 18]:
+        rendered = StatusLine(agent=agent, items=items).render(width=width)
+        assert label in rendered
+        assert rendered.split(" · ").count(label) == 1
+        assert "No approval" not in rendered
+        assert "Don't ask" not in rendered
+
+
+def test_duplicate_full_access_fields_keep_first_mode_position_and_config():
+    from types import SimpleNamespace
+    from mewcode.statusline import StatusLine
+
+    manager = SimpleNamespace(status=SimpleNamespace(enforced=True), policy_for=lambda *args, **kwargs: SimpleNamespace(mode="full-access"))
+    agent = SimpleNamespace(permission_mode=SimpleNamespace(value="bypassPermissions"), permission_checker=SimpleNamespace(sandbox_manager=manager))
+    items = ["approval-mode", "model", "permissions", "permission-mode"]
+    status = StatusLine(agent=agent, model="model", items=items)
+    assert status.render() == "Full Access · model"
+    assert status.items == items
 
 
 def test_statusline_defaults_are_stable_and_show_all_user_facing_items() -> None:
@@ -30,8 +64,19 @@ def test_statusline_defaults_are_stable_and_show_all_user_facing_items() -> None
 
     assert statusline.items == DEFAULT_ITEMS
     assert statusline.render() == (
-        "gpt-test · ~/project · Context 0% used · Ready · Workspace · Ask for approval"
+        "gpt-test · ~/project · Context 0% used · Default"
     )
+
+
+@pytest.mark.parametrize("mode", ["default", "plan", "bypassPermissions", "dontAsk", "acceptEdits"])
+def test_compact_defaults_follow_permission_mode_and_home_directory(mode):
+    from types import SimpleNamespace
+    from mewcode.statusline import StatusLine
+
+    agent = SimpleNamespace(work_dir=str(Path.home()), permission_mode=SimpleNamespace(value=mode), permission_checker=None)
+    rendered = StatusLine(model="model", agent=agent).render()
+    label = {"default": "Default", "plan": "Plan", "bypassPermissions": "Full Access", "dontAsk": "Auto", "acceptEdits": "Accept Edits"}[mode]
+    assert rendered == f"model · ~ · Context 0% used · {label}"
 
 
 def test_statusline_context_used_uses_conversation_current_tokens_not_cumulative_api_tokens() -> None:
@@ -110,21 +155,21 @@ def test_statusline_config_persistence_replaces_the_file_as_one_valid_document(t
     assert not list(tmp_path.glob(".statusline.yaml.*"))
 
 
-def test_statusline_picker_keeps_all_six_rows_and_supports_live_single_key_editing(
+def test_statusline_picker_keeps_all_items_and_supports_live_single_key_editing(
     tmp_path: Path,
 ) -> None:
-    from mewcode.statusline import DEFAULT_STATUS_ITEMS, StatusLinePicker
+    from mewcode.statusline import ALL_STATUS_ITEMS, DEFAULT_STATUS_ITEMS, StatusLinePicker
 
     picker = StatusLinePicker(tmp_path / "statusline.yaml")
-    assert [row.key for row in picker.snapshot().rows] == DEFAULT_STATUS_ITEMS
-    assert all(row.enabled for row in picker.snapshot().rows)
+    assert [row.key for row in picker.snapshot().rows] == ALL_STATUS_ITEMS
+    assert [row.key for row in picker.snapshot().rows if row.enabled] == DEFAULT_STATUS_ITEMS
 
     picker.handle_key("down")
     assert picker.snapshot().selected_key == "current-dir"
     before = picker.snapshot()
     picker.handle_key("space")
     disabled = picker.snapshot()
-    assert [row.key for row in disabled.rows] == DEFAULT_STATUS_ITEMS
+    assert [row.key for row in disabled.rows] == ALL_STATUS_ITEMS
     assert disabled.rows[1].enabled is False
     assert disabled.preview != before.preview
     picker.handle_key("space")
@@ -188,7 +233,7 @@ def test_statusline_runtime_follows_agent_workspace_run_state_sandbox_mode_and_c
     manager.policy_for = lambda mode, workspace_root: object()
     agent.permission_checker = type("Checker", (), {"sandbox_manager": manager})()
 
-    statusline = StatusLine(agent=agent, conversation=conversation, model="gpt-test", context_window=100)
+    statusline = StatusLine(agent=agent, conversation=conversation, model="gpt-test", context_window=100, items=LEGACY_ITEMS)
     conversation.current_tokens = lambda: 150
     statusline.run_state = "Working"
     assert "/workspace/one" in statusline.render()
@@ -203,8 +248,8 @@ def test_statusline_runtime_follows_agent_workspace_run_state_sandbox_mode_and_c
     rendered = statusline.render()
     assert "/workspace/two" in rendered
     assert "Context 0% used" in rendered
-    assert "UNSANDBOXED" in rendered
-    assert "No approval" in rendered
+    assert "UNSANDBOXED" not in rendered
+    assert "Full Access" in rendered
 
 
 def test_statusline_narrow_terminal_keeps_safety_items_and_stays_one_line() -> None:
@@ -215,6 +260,7 @@ def test_statusline_narrow_terminal_keeps_safety_items_and_stays_one_line() -> N
         current_dir="/a/very/long/project/path",
         permissions="Workspace",
         approval_mode="Ask for approval",
+        items=LEGACY_ITEMS,
     ).render(width=32)
 
     assert "Workspace" in rendered
@@ -226,12 +272,12 @@ def test_statusline_narrow_terminal_keeps_safety_items_and_stays_one_line() -> N
 @pytest.mark.parametrize(
     ("mode", "policy_mode", "approval"),
     [
-        ("default", "workspace-write", "Ask for approval"),
-        ("acceptEdits", "workspace-write", "Accept edits"),
-        ("plan", "read-only", "Plan mode"),
-        ("bypassPermissions", "full-access", "No approval"),
-        ("custom", "workspace-write", "Ask for approval"),
-        ("dontAsk", "workspace-write", "Don't ask"),
+        ("default", "workspace-write", "Default"),
+        ("acceptEdits", "workspace-write", "Accept Edits"),
+        ("plan", "read-only", "Plan"),
+        ("bypassPermissions", "full-access", "Full Access"),
+        ("custom", "workspace-write", "Custom"),
+        ("dontAsk", "workspace-write", "Auto"),
     ],
 )
 def test_statusline_uses_real_permission_mode_and_sandbox_policy(
@@ -251,14 +297,14 @@ def test_statusline_uses_real_permission_mode_and_sandbox_policy(
     agent.permission_checker = type("Checker", (), {"sandbox_manager": manager})()
 
     rendered = StatusLine(
-        model="gpt-test", agent=agent, conversation=conversation, context_window=100
+        model="gpt-test", agent=agent, conversation=conversation, context_window=100, items=LEGACY_ITEMS
     ).render()
 
     assert approval in rendered
-    assert policy_mode in rendered
+    assert ("Full Access" if policy_mode == "full-access" else policy_mode) in rendered
 
     manager.status.enforced = False
-    assert "UNSANDBOXED" in StatusLine(agent=agent).render()
+    assert "UNSANDBOXED" not in StatusLine(agent=agent).render()
 
 
 def test_statusline_width_uses_display_cells_for_cjk_combining_and_zwj() -> None:
@@ -313,6 +359,7 @@ def test_statusline_true_narrow_width_keeps_complete_safety_fields(width: int) -
         current_dir="/home/user/projects/mewcode-line-terminal-ui",
         permissions="Workspace",
         approval_mode="Ask for approval",
+        items=LEGACY_ITEMS,
     ).render(width=width)
 
     assert "Workspace" in rendered
@@ -330,7 +377,7 @@ def test_statusline_narrow_selection_keeps_user_item_order() -> None:
         items=["approval-mode", "permissions", "model", "current-dir"],
     ).render(width=28)
 
-    assert rendered.index("Ask approval") < rendered.index("Workspace")
+    assert rendered.index("Ask for approval") < rendered.index("Workspace")
 
 
 def test_statusline_command_is_registered_and_visible_in_command_values() -> None:
@@ -363,6 +410,8 @@ def test_statusline_command_is_registered_and_visible_in_command_values() -> Non
 
 
 def test_slash_menu_and_statusline_occupy_separate_non_overlapping_layout_rows() -> None:
+    from prompt_toolkit.input import DummyInput
+    from prompt_toolkit.output import DummyOutput
     from prompt_toolkit.layout import ConditionalContainer, HSplit
     from mewcode.line_terminal import _create_prompt_application
 
@@ -370,6 +419,7 @@ def test_slash_menu_and_statusline_occupy_separate_non_overlapping_layout_rows()
         ["/statusline"],
         {"/statusline": "Configure status line"},
         statusline=lambda: "gpt-test | ~/project",
+        input=DummyInput(), output=DummyOutput(),
     )
     root = app.layout.container
     assert isinstance(root, HSplit)

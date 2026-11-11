@@ -1,13 +1,10 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 from __future__ import annotations
 
 import os
 
 from mewcode.commands.registry import Command, CommandContext, CommandType
+from mewcode.validator import DEFAULT_CONTEXT_WINDOW
+from mewcode.permissions.modes import permission_mode_label
 
 
 VERSION = "v0.9.0"
@@ -16,7 +13,7 @@ VERSION = "v0.9.0"
 async def handle_status(ctx: CommandContext) -> None:
     lines = ["MewCode 状态", "─────────────"]
 
-    mode = ctx.agent.permission_mode.value if ctx.agent else "unknown"
+    mode = permission_mode_label(ctx.agent.permission_mode.value) if ctx.agent else "unknown"
     lines.append(f"模式: {mode}")
 
     if ctx.session:
@@ -28,7 +25,7 @@ async def handle_status(ctx: CommandContext) -> None:
     input_tokens, output_tokens = ctx.ui.get_token_count()
     if ctx.conversation is not None and hasattr(ctx.conversation, "current_tokens"):
         input_tokens = ctx.conversation.current_tokens()
-    context_window = ctx.agent.context_window if ctx.agent else 200_000
+    context_window = ctx.agent.context_window if ctx.agent else DEFAULT_CONTEXT_WINDOW
     pct = int(input_tokens / context_window * 100) if context_window else 0
     lines.append(f"Token: {input_tokens:,} / {context_window:,}（{pct}%）")
 

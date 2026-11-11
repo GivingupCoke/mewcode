@@ -34,6 +34,8 @@ class ProjectTrustRecord:
 _TRUST_SURFACES = (
     ".mewcode/config.yaml",
     ".mewcode/config.local.yaml",
+    ".mewcode/rules.yaml",
+    ".mewcode/rules.local.yaml",
     ".mewcode/permissions.yaml",
     ".mewcode/permissions.local.yaml",
     ".mewcode/mcp.yaml",
@@ -42,6 +44,13 @@ _TRUST_SURFACES = (
 _TRUST_GLOBS = (
     ".mewcode/rules/*.rules",
 )
+
+
+def _is_permission_rule_surface(name: str) -> bool:
+    return name in {
+        ".mewcode/rules.yaml", ".mewcode/rules.local.yaml",
+        ".mewcode/permissions.yaml", ".mewcode/permissions.local.yaml",
+    } or (name.startswith(".mewcode/rules/") and name.endswith(".rules"))
 
 
 def _canonical_project(project_root: str | Path) -> Path:
@@ -148,11 +157,19 @@ class ProjectTrustStore:
     def is_trusted(self, project_root: str | Path) -> bool:
         root = _canonical_project(project_root)
         record = self._load().get(os.path.normcase(str(root)))
-        # Trust is a user decision for the project identity, not an approval
-        # for one immutable snapshot of its executable configuration. Changes
-        # remain available through ``changes()`` for audit/diagnostics, while
-        # each tool call is still protected by its normal permission checks.
-        return record is not None
+        if record is None:
+            return False
+        current_rules = {
+            name: value for name, value in project_trust_inventory(root).items()
+            if _is_permission_rule_surface(name)
+        }
+        previous_rules = {
+            name: value for name, value in record.files.items()
+            if _is_permission_rule_surface(name)
+        }
+        # Config identity trust is retained. Permission rules require approval
+        # for their actual contents, including after a full-access session.
+        return current_rules == previous_rules
 
     def changes(self, project_root: str | Path) -> list[str]:
         """Describe trust-surface changes since the project was approved."""

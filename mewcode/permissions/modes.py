@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 from __future__ import annotations
 
 from enum import Enum
@@ -21,6 +16,22 @@ class PermissionMode(str, Enum):
     BYPASS = "bypassPermissions"
     CUSTOM = "custom"
     DONT_ASK = "dontAsk"
+
+
+def permission_mode_label(mode: PermissionMode | str) -> str:
+    """Use one public name while retaining existing mode identifiers."""
+    try:
+        normalized = PermissionMode.BYPASS if mode == "bypass" else PermissionMode(mode)
+    except ValueError:
+        return str(mode)
+    return {
+        PermissionMode.DEFAULT: "Default",
+        PermissionMode.ACCEPT_EDITS: "Accept Edits",
+        PermissionMode.PLAN: "Plan",
+        PermissionMode.DONT_ASK: "Auto",
+        PermissionMode.BYPASS: "Full Access",
+        PermissionMode.CUSTOM: "Custom",
+    }[normalized]
 
 
 _MODE_MATRIX: dict[PermissionMode, dict[ToolCategory, DecisionEffect]] = {

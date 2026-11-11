@@ -1,9 +1,7 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
+import base64
+import copy
 import hashlib
 import json
 import logging
@@ -143,6 +141,7 @@ class _HistoryCoordinator(RequestHistoryMixin):
             raise ValueError("history storage escaped its managed root")
         ensure_secure_directory(self.session_dir, root=root)
         self.state_path = self.session_dir / "state.json"
+        self.rewind_failure_path = self.session_dir / "rewind-failure.json"
         self._lock = threading.RLock()
         self._scopes: dict[str, _ScopeState] = {}
         self._sequence = 0
@@ -206,6 +205,8 @@ class _HistoryCoordinator(RequestHistoryMixin):
         self._backup_sequence = 0
 
     def _load_state(self) -> None:
+        if self.rewind_failure_path.exists() or is_link_like(self.rewind_failure_path):
+            self._gc_safe = False
         try:
             raw = json.loads(
                 secure_read_text(self.state_path, root=self.session_dir)
@@ -771,6 +772,8 @@ class _HistoryCoordinator(RequestHistoryMixin):
 
     def rewind(self, scope_id: str, snapshot_index: int, *, expected_sequence=None, validate_path=None) -> list[str]:
         with self._lock:
+            if self.rewind_failure_path.exists() or is_link_like(self.rewind_failure_path):
+                raise RuntimeError(f"pending rewind recovery; inspect {self.rewind_failure_path} before restoring")
             if self._active_descendant_exists(scope_id):
                 raise RuntimeError("cannot rewind while a descendant scope is active")
 
@@ -799,22 +802,88 @@ class _HistoryCoordinator(RequestHistoryMixin):
             self._check_request_conflicts(entries, affected)
             self._validate_rewind_snapshots([snapshot for _, snapshot in entries])
             effective_backups = self._effective_snapshot_backups(entries)
-            operations, changed = self._plan_rewind_operations(
+            operations, changed, initial_data = self._plan_rewind_operations(
                 to_apply, effective_backups
             )
-            for operation, file_path, data in operations:
-                file = Path(file_path)
-                if operation == "delete":
-                    file.unlink()
-                else:
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    file.write_bytes(data if data is not None else b"")
-
-            for candidate_id in visible_scope_ids:
-                self._rewind_scope_state(self._scope(candidate_id), cutoff)
-            self._save_locked()
-            self._collect_locked()
+            modes = {path: Path(path).stat().st_mode & 0o7777 for path, data in initial_data.items() if data is not None}
+            original_scopes = copy.deepcopy(self._scopes)
+            try:
+                original_state = secure_read_bytes(self.state_path, root=self.session_dir)
+            except FileNotFoundError:
+                original_state = None
+            attempted: list[str] = []
+            state_changed = False
+            try:
+                for operation, file_path, data in operations:
+                    # The failing operation may already have changed or truncated a file.
+                    attempted.append(file_path)
+                    self._restore_rewind_file(file_path, None if operation == "delete" else data)
+                state_changed = True
+                for candidate_id in visible_scope_ids:
+                    self._rewind_scope_state(self._scope(candidate_id), cutoff)
+                self._save_locked()
+            except BaseException as exc:
+                failed: list[str] = []
+                for file_path in reversed(dict.fromkeys(attempted)):
+                    try:
+                        self._restore_rewind_file(file_path, initial_data[file_path], modes.get(file_path))
+                    except (OSError, RuntimeError, ValueError):
+                        failed.append(file_path)
+                self._scopes = original_scopes
+                if state_changed:
+                    try:
+                        if original_state is None:
+                            self.state_path.unlink(missing_ok=True)
+                        else:
+                            self._durable_replace(self.state_path, original_state)
+                    except OSError:
+                        failed.append(str(self.state_path))
+                if failed:
+                    self._gc_safe = False
+                    recovery = {
+                        "version": 1,
+                        "failed_paths": failed,
+                        "error": str(exc),
+                        "files": {
+                            path: {"content": None if data is None else base64.b64encode(data).decode("ascii"),
+                                   "mode": modes.get(path)}
+                            for path, data in initial_data.items()
+                        },
+                        "state": None if original_state is None else base64.b64encode(original_state).decode("ascii"),
+                    }
+                    try:
+                        self._durable_replace(self.rewind_failure_path, json.dumps(recovery).encode("utf-8"))
+                    except OSError as recovery_error:
+                        raise RuntimeError(
+                            f"rewind rollback incomplete for {failed}; recovery record could not be saved: {recovery_error}"
+                        ) from exc
+                    raise RuntimeError(
+                        f"rewind rollback incomplete for {failed}; recovery data saved to {self.rewind_failure_path}"
+                    ) from exc
+                raise
+            # Collection happens after commit; its failure must not undo a published rewind.
+            try:
+                self._collect_locked()
+            except OSError as exc:
+                log.warning("Could not collect backups after committed rewind: %s", exc)
         return changed
+
+    def _restore_rewind_file(self, file_path: str, data: bytes | None, mode: int | None = None) -> None:
+        file = Path(self._safe_target_path(file_path))
+        if str(file) != file_path:
+            raise RuntimeError("history target path changed during rewind")
+        try:
+            current = file.read_bytes()
+        except FileNotFoundError:
+            current = None
+        if current != data:
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+        if data is not None and mode is not None:
+            file.chmod(mode)
 
     @staticmethod
     def _effective_snapshot_backups(
@@ -847,7 +916,7 @@ class _HistoryCoordinator(RequestHistoryMixin):
         self,
         entries: list[tuple[str, Snapshot]],
         effective_backups: set[tuple[str, int, str]],
-    ) -> tuple[list[tuple[str, str, bytes | None]], list[str]]:
+    ) -> tuple[list[tuple[str, str, bytes | None]], list[str], dict[str, bytes | None]]:
         initial_data: dict[str, bytes | None] = {}
         backup_data: list[tuple[str, bytes | None]] = []
 
@@ -905,7 +974,7 @@ class _HistoryCoordinator(RequestHistoryMixin):
                 if file_path not in changed_paths:
                     changed_paths.add(file_path)
                     changed.append(file_path)
-        return operations, changed
+        return operations, changed, initial_data
 
     @staticmethod
     def _rewind_scope_state(scope: _ScopeState, cutoff: int) -> None:

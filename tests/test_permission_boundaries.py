@@ -602,7 +602,9 @@ def test_project_config_requires_persistent_trust(
         load_config(project_root=project, trust_store=store)
 
     store.trust(project)
-    with pytest.raises(ConfigError, match="project configuration cannot declare 'providers'"):
+    with pytest.raises(
+        ConfigError, match="project configuration cannot declare 'providers'"
+    ):
         load_config(project_root=project, trust_store=store)
 
 
@@ -616,7 +618,9 @@ def test_project_trust_remains_valid_when_executable_config_changes(
     store.trust(project)
     _write_project_config(project, base_url="https://changed.invalid")
 
-    with pytest.raises(ConfigError, match="project configuration cannot declare 'providers'"):
+    with pytest.raises(
+        ConfigError, match="project configuration cannot declare 'providers'"
+    ):
         load_config(project_root=project, trust_store=store)
 
 

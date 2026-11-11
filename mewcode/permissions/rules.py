@@ -1,10 +1,7 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import ast
+import difflib
 import json
 import os
 import re
@@ -420,6 +417,20 @@ class InvalidRulesError(ValueError):
     """An existing rule file could not be loaded in its entirety."""
 
 
+class PermissionRulesChangedError(ValueError):
+    """Full-access changes need a user review before restricted execution."""
+
+
+def _effective_yaml_path(path: Path) -> Path:
+    """Read the former filename until the canonical file has been created."""
+    legacy_name = {"rules.yaml": "permissions.yaml", "rules.local.yaml": "permissions.local.yaml"}.get(path.name)
+    if legacy_name is not None and not os.path.lexists(path):
+        legacy = path.with_name(legacy_name)
+        if os.path.lexists(legacy):
+            return legacy
+    return path
+
+
 def _load_rules_file(path: Path) -> list[Rule]:
     try:
         content = secure_read_text(path, root=_managed_root(path))
@@ -571,27 +582,53 @@ class RuleEngine:
 
         root = Path(worktree_root)
         return RuleEngine(
-            project_rules_path=root / ".mewcode" / "permissions.yaml",
+            project_rules_path=root / ".mewcode" / "rules.yaml",
             local_rules_path=self._local_path,
         )
 
     def _load_tiers(self) -> list[list[PolicyRule]]:
         project_rules: list[PolicyRule] = []
         if self._project_path:
-            project_rules.extend(_load_rules_file(self._project_path))
+            project_rules.extend(_load_rules_file(_effective_yaml_path(self._project_path)))
         project_rules.extend(
             _load_exec_rules_dir(self._project_exec_dir, exclude=self._local_exec_path)
         )
 
         local_rules: list[PolicyRule] = []
         if self._local_path:
-            local_rules.extend(_load_rules_file(self._local_path))
+            local_rules.extend(_load_rules_file(_effective_yaml_path(self._local_path)))
         if self._local_exec_path is not None:
             local_rules.extend(_load_exec_rules_file(self._local_exec_path))
         # More-specific project-local rules must win over shared project
         # rules.  ``auto.rules`` is excluded from the project tier and loaded
         # as part of the local tier below.
         return [local_rules, project_rules]
+
+    def snapshot_sources(self) -> dict[str, str]:
+        paths = {path for path in (self._project_path, self._local_path, self._local_exec_path) if path is not None}
+        for path in tuple(paths):
+            if path.name in {"rules.yaml", "rules.local.yaml"}:
+                paths.add(path.with_name(path.name.replace("rules", "permissions", 1)))
+        if self._project_exec_dir is not None:
+            paths.update(self._project_exec_dir.glob("*.rules"))
+        snapshot = {}
+        for path in sorted(paths):
+            if os.path.lexists(path):
+                snapshot[str(path)] = secure_read_text(path, root=_managed_root(path), max_bytes=_MAX_POLICY_BYTES)
+        return snapshot
+
+    @staticmethod
+    def source_diff(before: dict[str, str], after: dict[str, str]) -> str:
+        changes = []
+        for path in sorted(before.keys() | after.keys()):
+            if before.get(path) == after.get(path):
+                continue
+            diff = "\n".join(difflib.unified_diff(
+                before.get(path, "").splitlines(), after.get(path, "").splitlines(),
+                fromfile=path + " (before)", tofile=path + " (after)", lineterm="",
+            ))
+            changes.append(diff or f"{'added' if path in after else 'removed'}: {path}")
+        return "\n".join(changes)
 
     def evaluate(
         self,
@@ -675,7 +712,7 @@ class RuleEngine:
             return False
         try:
             with state_file_lock(self._local_path):
-                existing = _load_rules_file(self._local_path)
+                existing = _load_rules_file(_effective_yaml_path(self._local_path))
                 existing.append(rule)
                 entries = [
                     {"rule": f"{r.tool_name}({r.pattern})", "effect": r.effect}
@@ -720,10 +757,10 @@ class RuleEngine:
             if path is None:
                 continue
             configured = True
-            if os.path.lexists(path):
+            if os.path.lexists(_effective_yaml_path(path)):
                 try:
                     with state_file_lock(path):
-                        if os.path.lexists(path):
+                        if os.path.lexists(_effective_yaml_path(path)):
                             secure_atomic_write_text(path, "", root=_managed_root(path))
                 except OSError:
                     return False

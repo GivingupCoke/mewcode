@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import asyncio
@@ -84,6 +80,13 @@ class MCPClient:
     async def connect(self) -> None:
         if self._alive:
             return
+
+        if self._stack is not None:
+            # 被标记为不可用的旧连接仍持有服务进程和传输任务。必须在当前任务中
+            # 显式关闭；直接覆盖会让垃圾回收在其他任务里退出 anyio 取消范围，
+            # 进而把 CancelledError 注入后续工具调用。
+            self._session = None
+            await self._cleanup_stack(timeout=self._close_timeout)
 
         self._stack = AsyncExitStack()
         await self._stack.__aenter__()

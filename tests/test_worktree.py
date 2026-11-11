@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 """Git Worktree 管理系统的测试（第 13 章）。"""
 from __future__ import annotations
 
@@ -137,7 +132,7 @@ class TestWorktreeConfig:
             "  - name: test\n"
             "    protocol: openai\n"
             "    base_url: http://localhost\n"
-            "    model: gpt-4\n"
+            "    model: gpt-4\n",
         )
         cfg = load_config(config_file)
         assert cfg.worktree.stale_cleanup_interval == 3600
@@ -153,7 +148,7 @@ class TestWorktreeConfig:
             "    model: gpt-4\n"
             "worktree:\n"
             "  stale_cleanup_interval: 1800\n"
-            "  stale_cutoff_hours: 12\n"
+            "  stale_cutoff_hours: 12\n",
         )
         cfg = load_config(config_file)
         assert cfg.worktree.stale_cleanup_interval == 1800
@@ -170,7 +165,7 @@ class TestWorktreeConfig:
             "    model: gpt-4\n"
             "worktree:\n"
             "  symlink_directories:\n"
-            "    - .venv\n"
+            "    - .venv\n",
         )
 
         with pytest.raises(ConfigError, match="has been removed"):

@@ -202,8 +202,7 @@ def test_removed_mcp_authorization_formats_fail_with_migration_help(
         "  - name: test\n"
         "    protocol: openai\n"
         "    base_url: http://localhost\n"
-        "    model: test\n"
-        + legacy,
+        "    model: test\n" + legacy,
         encoding="utf-8",
     )
 

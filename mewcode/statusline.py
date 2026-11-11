@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from mewcode.permissions.modes import permission_mode_label
 
 from mewcode.path_security import (
     absolute_path,
@@ -19,9 +20,12 @@ from mewcode.path_security import (
 from mewcode.locking import state_file_lock
 
 DEFAULT_STATUS_ITEMS = [
-    "model", "current-dir", "context-used", "run-state", "permissions", "approval-mode"
+    "model", "current-dir", "context-used", "permission-mode"
 ]
-VALID_STATUS_ITEMS = frozenset(DEFAULT_STATUS_ITEMS)
+ALL_STATUS_ITEMS = [
+    "model", "current-dir", "context-used", "permission-mode", "run-state", "permissions", "approval-mode"
+]
+VALID_STATUS_ITEMS = frozenset(ALL_STATUS_ITEMS)
 
 
 @dataclass
@@ -122,7 +126,7 @@ class StatusLinePicker:
             config.items = items
         enabled = set(config.items)
         self._order = list(config.items)
-        self._order.extend(item for item in DEFAULT_STATUS_ITEMS if item not in self._order)
+        self._order.extend(item for item in ALL_STATUS_ITEMS if item not in self._order)
         self._enabled = enabled
         self.cursor = 0
         self.open = True
@@ -236,20 +240,13 @@ class StatusLine:
         agent = self.agent
         current_dir = str(getattr(agent, "work_dir", self.current_dir)) if agent else self.current_dir
         permissions, approval = self.permissions, self.approval_mode
+        mode = "default"
         if agent is not None:
             mode = getattr(getattr(agent, "permission_mode", None), "value", "default")
-            approval = {
-                "default": "Ask for approval",
-                "acceptEdits": "Accept edits",
-                "plan": "Plan mode",
-                "bypassPermissions": "No approval",
-                "bypass": "No approval",
-                "custom": "Ask for approval",
-                "dontAsk": "Don't ask",
-            }.get(mode, "Ask for approval")
+            approval = permission_mode_label(mode)
             manager = getattr(getattr(agent, "permission_checker", None), "sandbox_manager", None)
             if manager is None:
-                permissions = "UNSANDBOXED"
+                permissions = ""
             else:
                 try:
                     policy = manager.policy_for(mode, workspace_root=current_dir)
@@ -257,22 +254,34 @@ class StatusLine:
                     permissions = (
                         getattr(policy_mode, "value", policy_mode) or "Workspace"
                         if manager.status.enforced
-                        else "UNSANDBOXED"
+                        else ""
                     )
                 except (AttributeError, RuntimeError, ValueError):
-                    permissions = "UNSANDBOXED"
+                    permissions = ""
+            if permissions == "full-access":
+                permissions = permission_mode_label("bypassPermissions")
         current = self.conversation.current_tokens() if self.conversation is not None else 0
+        home = str(Path.home())
+        if current_dir == home:
+            current_dir = "~"
+        elif current_dir.startswith(home + "/") or current_dir.startswith(home + "\\"):
+            current_dir = "~" + current_dir[len(home):]
         percent = int(current / self.context_window * 100) if self.context_window else 0
         percent = max(0, min(100, percent))
         return {
             "model": self.model, "current-dir": current_dir,
             "context-used": f"Context {percent}% used", "run-state": self.run_state,
             "permissions": permissions, "approval-mode": approval,
+            "permission-mode": permission_mode_label(mode),
         }
 
     def render(self, width: int | None = None) -> str:
         values = self._runtime_values()
-        selected = [values[item] for item in self.items if item in values]
+        items = list(self.items)
+        mode_item = next((item for item in items if item in {"permission-mode", "approval-mode"} and values.get(item)), None)
+        if mode_item is not None:
+            items = [item for item in items if item == mode_item or item not in {"permission-mode", "approval-mode", "permissions"} or values.get(item) != values[mode_item]]
+        selected = [values[item] for item in items if values.get(item)]
         rendered = " · ".join(selected)
         from prompt_toolkit.utils import get_cwidth
 
@@ -281,7 +290,7 @@ class StatusLine:
 
         compact = dict(values)
         compact["current-dir"] = _compact_directory(compact["current-dir"])
-        compact_rendered = " · ".join(compact[item] for item in self.items if item in compact)
+        compact_rendered = " · ".join(compact[item] for item in items if compact.get(item))
         if get_cwidth(compact_rendered) <= width:
             return compact_rendered
 
@@ -299,27 +308,27 @@ class StatusLine:
         narrow["permissions"] = {
             "workspace-write": "Workspace",
             "read-only": "Read-only",
-            "full-access": "Full access",
+            "full-access": "Full Access",
         }.get(narrow["permissions"], narrow["permissions"])
 
         narrow_rendered = " · ".join(
-            narrow[item] for item in self.items if item in narrow
+            narrow[item] for item in items if narrow.get(item)
         )
         if get_cwidth(narrow_rendered) <= width:
             return narrow_rendered
 
         priority = [
-            "permissions", "approval-mode", "run-state", "context-used", "model", "current-dir"
+            "permission-mode", "permissions", "approval-mode", "run-state", "context-used", "model", "current-dir"
         ]
         chosen: list[str] = []
         for item in priority:
-            if item not in self.items:
+            if item not in items or not narrow[item]:
                 continue
             candidate = chosen + [item]
             candidate_rendered = " · ".join(
-                narrow[key] for key in self.items if key in candidate
+                narrow[key] for key in items if key in candidate
             )
             if get_cwidth(candidate_rendered) <= width:
                 chosen.append(item)
 
-        return " · ".join(narrow[item] for item in self.items if item in chosen)
+        return " · ".join(narrow[item] for item in items if item in chosen)

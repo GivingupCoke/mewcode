@@ -28,10 +28,25 @@ _SYSTEM_RUNTIME_PATHS = (
 )
 
 
+_SELF_TEST_SCRIPT = "test -c /dev/null && : >/dev/null"
+
+_WEAKER_NESTED_PROC_HINT = (
+    "set sandbox.weaker_nested_proc: true in ~/.mewcode/config.yaml to reuse the "
+    "existing /proc read-only instead; sandboxed commands can then see other "
+    "processes and their command lines"
+)
+
+_WEAKER_NESTED_PROC_WARNING = (
+    "bubblewrap is reusing the existing /proc read-only (sandbox.weaker_nested_proc): "
+    "sandboxed commands can see other processes and their command lines"
+)
+
+
 @dataclass(frozen=True)
 class BackendAvailability:
     available: bool
     reason: str = ""
+    warning: str = ""
 
 
 class SandboxBackend(ABC):
@@ -125,45 +140,68 @@ class UnavailableBackend(SandboxBackend):
 class BubblewrapBackend(SandboxBackend):
     name = "bubblewrap"
 
-    def __init__(self, executable: str | None = None) -> None:
+    def __init__(
+        self,
+        executable: str | None = None,
+        *,
+        weaker_nested_proc: bool = False,
+    ) -> None:
         self.executable = executable or shutil.which("bwrap") or ""
+        self.weaker_nested_proc = weaker_nested_proc
+        # Only a probe that saw the fresh mount fail, with the user opt-in,
+        # may switch commands to the shared /proc.
+        self._mount_fresh_proc = True
 
     def probe(self) -> BackendAvailability:
         if platform.system() != "Linux":
             return BackendAvailability(False, "bubblewrap requires Linux or WSL2")
         if not self.executable:
             return BackendAvailability(False, "bubblewrap executable was not found")
-        try:
-            completed = subprocess.run(
-                (
-                    self.executable,
-                    "--die-with-parent",
-                    "--new-session",
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--dev-bind",
-                    "/dev/null",
-                    "/dev/null",
-                    "--unshare-net",
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    "test -c /dev/null && : >/dev/null",
-                ),
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as e:
-            return BackendAvailability(False, f"bubblewrap self-test failed: {e}")
-        if completed.returncode != 0:
-            detail = completed.stderr.decode(errors="replace").strip()
+        self._mount_fresh_proc = True
+        ok, detail = self._self_test(fresh_proc=True)
+        if ok:
+            return BackendAvailability(True, self.executable)
+        if not _is_proc_mount_failure(detail):
+            return BackendAvailability(False, f"bubblewrap self-test failed: {detail}")
+        if not self.weaker_nested_proc:
             return BackendAvailability(
                 False,
-                f"bubblewrap self-test failed: {detail or completed.returncode}",
+                "bubblewrap self-test failed: cannot mount a fresh /proc, which is "
+                f"common in unprivileged containers ({detail}); "
+                f"{_WEAKER_NESTED_PROC_HINT}",
             )
-        return BackendAvailability(True, self.executable)
+        ok, shared_detail = self._self_test(fresh_proc=False)
+        if not ok:
+            return BackendAvailability(
+                False,
+                "bubblewrap self-test failed: cannot mount a fresh /proc "
+                f"({detail}), and reusing the existing /proc also failed "
+                f"({shared_detail})",
+            )
+        self._mount_fresh_proc = False
+        return BackendAvailability(
+            True, self.executable, warning=_WEAKER_NESTED_PROC_WARNING
+        )
+
+    def _self_test(self, *, fresh_proc: bool) -> tuple[bool, str]:
+        """Start the same namespaces and /proc as real commands, then exit."""
+        argv = (
+            self.executable,
+            *_namespace_args(unshare_net=True),
+            "--ro-bind", "/", "/",
+            *_proc_args(fresh=fresh_proc),
+            "--dev", "/dev",
+            "--",
+            "/bin/sh", "-c", _SELF_TEST_SCRIPT,
+        )
+        try:
+            completed = subprocess.run(argv, capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, str(e)
+        if completed.returncode != 0:
+            detail = completed.stderr.decode(errors="replace").strip()
+            return False, detail or str(completed.returncode)
+        return True, ""
 
     def build_command(
         self,
@@ -179,16 +217,8 @@ class BubblewrapBackend(SandboxBackend):
 
         command: list[str] = [
             self.executable,
-            "--die-with-parent",
-            "--new-session",
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-uts",
-            "--unshare-ipc",
-            "--unshare-cgroup-try",
+            *_namespace_args(unshare_net=not policy.network_access),
         ]
-        if not policy.network_access:
-            command.append("--unshare-net")
 
         additional_writable_paths = _validate_additional_writable_paths(policy)
 
@@ -196,7 +226,7 @@ class BubblewrapBackend(SandboxBackend):
         for path in _runtime_paths():
             value = str(path)
             command.extend(("--ro-bind", value, value))
-        command.extend(("--proc", "/proc"))
+        command.extend(_proc_args(fresh=self._mount_fresh_proc))
         command.extend(("--dev", "/dev"))
         command.extend(("--tmpfs", "/tmp"))
 
@@ -304,6 +334,36 @@ class BubblewrapBackend(SandboxBackend):
         return tuple(command)
 
 
+def _namespace_args(*, unshare_net: bool) -> tuple[str, ...]:
+    """Namespace flags shared by the self-test and every real command."""
+    args = (
+        "--die-with-parent",
+        "--new-session",
+        # Request the user namespace explicitly: bubblewrap skips its automatic
+        # one for uid 0, and root in an unprivileged container lacks the
+        # CAP_SYS_ADMIN needed to create the other namespaces without it.
+        # It also keeps outside processes' /proc/<pid>/root, environ and fd
+        # behind the kernel's cross-namespace ptrace check.
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-ipc",
+        "--unshare-cgroup-try",
+    )
+    return (*args, "--unshare-net") if unshare_net else args
+
+
+def _proc_args(*, fresh: bool) -> tuple[str, ...]:
+    if fresh:
+        return ("--proc", "/proc")
+    # Recursive read-only bind keeps the container runtime's /proc masks.
+    return ("--ro-bind", "/proc", "/proc")
+
+
+def _is_proc_mount_failure(detail: str) -> bool:
+    return "Can't mount proc" in detail
+
+
 def _runtime_paths() -> tuple[Path, ...]:
     """Return host runtime roots that are required to start sandboxed commands."""
     package_root = Path(__file__).resolve().parents[1]
@@ -389,10 +449,10 @@ def _is_same_or_descendant(path: Path, parent: Path) -> bool:
     return path == parent or path.is_relative_to(parent)
 
 
-def select_backend() -> SandboxBackend:
+def select_backend(*, weaker_nested_proc: bool = False) -> SandboxBackend:
     system = platform.system()
     if system == "Linux":
-        return BubblewrapBackend()
+        return BubblewrapBackend(weaker_nested_proc=weaker_nested_proc)
     if system == "Windows":
         return UnavailableBackend(
             "windows",

@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 """Agent Loop 的集成测试 —— 以编程方式逐项验证 checklist。"""
 from __future__ import annotations
 
@@ -530,4 +525,6 @@ def test_environment_context():
     ctx = build_environment_context("/home/user/project")
     assert "/home/user/project" in ctx
     assert "Operating system" in ctx
-    assert "Current time" in ctx
+    # A per-call clock would break provider prompt caching; see
+    # tests/test_prompt_cache_stability.py.
+    assert "Current time" not in ctx

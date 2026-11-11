@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 """MewCode 的配置校验逻辑。"""
 
 from __future__ import annotations
@@ -21,7 +17,7 @@ VALID_PERMISSION_MODES = {
 
 VALID_TEAMMATE_MODES = {"", "in-process"}
 
-DEFAULT_CONTEXT_WINDOW = 200_000
+DEFAULT_CONTEXT_WINDOW = 256 * 1024
 
 # 内置的"模型名子串 -> context window（最大输入 token 数）"映射表，
 # 是 context window 回退链的第 3 层（见 ProviderConfig.get_context_window）。
@@ -176,20 +172,31 @@ def validate_permission_mode(mode: str) -> str:
 
 def validate_sandbox(raw_sandbox: object) -> dict[str, bool]:
     if raw_sandbox is None:
-        return {"enabled": True, "required": False, "network_access": False}
+        return {
+            "enabled": True,
+            "required": True,
+            "network_access": False,
+            "weaker_nested_proc": False,
+        }
     if not isinstance(raw_sandbox, dict):
         raise ConfigError("'sandbox' must be a mapping")
-    unknown = set(raw_sandbox) - {"enabled", "required", "network_access"}
+    unknown = set(raw_sandbox) - {
+        "enabled", "required", "network_access", "weaker_nested_proc",
+    }
     if unknown:
         raise ConfigError(f"sandbox has unknown field '{sorted(unknown)[0]}'")
     values = {
         "enabled": raw_sandbox.get("enabled", True),
         "required": raw_sandbox.get("required", False),
         "network_access": raw_sandbox.get("network_access", False),
+        "weaker_nested_proc": raw_sandbox.get("weaker_nested_proc", False),
     }
     for name, value in values.items():
         if not isinstance(value, bool):
             raise ConfigError(f"sandbox.{name} must be a boolean")
+    # Legacy switches remain readable, but only a runtime user decision can
+    # permit execution without the default OS boundary.
+    values.update(enabled=True, required=True)
     return values
 
 
@@ -692,7 +699,7 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
             if "provider_models" in raw
             else []
         ),
-        "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
+        "permission_mode": "default",
         "max_iterations": validate_positive_int_field(
             raw.get("max_iterations", 50), "max_iterations"
         ),

@@ -22,7 +22,7 @@ class ChildPermissionSettings:
 _EFFECT_WIDTH = {"deny": 0, "ask": 1, "allow": 2}
 
 
-def _widens(parent: PermissionMode, requested: PermissionMode) -> bool:
+def permission_mode_widens(parent: PermissionMode, requested: PermissionMode) -> bool:
     if requested is PermissionMode.BYPASS and parent is not PermissionMode.BYPASS:
         return True
     return any(
@@ -37,6 +37,6 @@ def derive_child_permission_settings(
     parent_checker: ShellDialectCarrier | None,
     requested_mode: PermissionMode,
 ) -> ChildPermissionSettings:
-    mode = parent_mode if _widens(parent_mode, requested_mode) else requested_mode
+    mode = parent_mode if permission_mode_widens(parent_mode, requested_mode) else requested_mode
     dialect = parent_checker.shell_dialect if parent_checker is not None else None
     return ChildPermissionSettings(mode=mode, shell_dialect=dialect)

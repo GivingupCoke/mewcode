@@ -1,14 +1,10 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 """针对四层 context window 解析逻辑的测试。
 
 各层级（优先级从高到低）：
   1. 配置中显式提供的 context_window（> 0）——显式覆盖。
-  2. 从 provider 的 /v1/models 端点自动获取的值（仅 anthropic）。
+  2. 从 provider 的 /v1/models 端点自动获取的值（三种协议）。
   3. 内置的「模型名 -> window」映射表（子串匹配）。
-  4. 保守默认值（claude -> 200000，否则 -> 128000）。
+  4. 未知模型默认值（256K tokens，即 262144）。
 """
 from __future__ import annotations
 
@@ -54,7 +50,7 @@ class TestConfigPriority:
         assert p.get_context_window() == 4096
 
     def test_explicit_config_wins_over_default(self):
-        # "mystery-model" 没有映射表项 → 本会默认到 128000。
+        # "mystery-model" 没有映射表项 → 本会默认到 262144。
         p = _provider(model="mystery-model", context_window=321_000)
         assert p.get_context_window() == 321_000
 
@@ -98,7 +94,7 @@ class TestMappingTable:
 
 
 # ---------------------------------------------------------------------------
-# 第 4 层 —— 保守默认值
+# 第 4 层 —— 未知模型默认值
 # ---------------------------------------------------------------------------
 
 class TestDefaults:
@@ -107,7 +103,7 @@ class TestDefaults:
         assert _provider(model="claude-future-99").get_context_window() == 200_000
 
     def test_unknown_model_default(self):
-        assert _provider(model="some-llm-v2").get_context_window() == 128_000
+        assert _provider(model="some-llm-v2").get_context_window() == 262_144
 
 
 # ---------------------------------------------------------------------------
@@ -148,8 +144,8 @@ class TestAutoFetch:
         fake.fetch_model_context_window = AsyncMock(return_value=None)
         with patch("mewcode.client.create_client", return_value=fake):
             await resolve_context_window(p)
-        # 既没获取到、也没匹配到 → 使用保守默认值。
-        assert p.get_context_window() == 128_000
+        # 既没获取到、也没匹配到 → 使用未知模型默认值。
+        assert p.get_context_window() == 262_144
 
     @pytest.mark.asyncio
     async def test_client_construction_failure_degrades(self):
@@ -163,30 +159,35 @@ class TestAutoFetch:
         assert p.get_context_window() == 200_000
 
     @pytest.mark.asyncio
-    async def test_non_anthropic_provider_is_not_fetched(self):
-        p = _provider(protocol="openai-compat", model="gpt-4o")
-        with patch("mewcode.client.create_client") as mk:
+    @pytest.mark.parametrize("protocol", ["openai", "openai-compat"])
+    async def test_openai_provider_is_fetched(self, protocol):
+        p = _provider(protocol=protocol, model="gpt-4o")
+        fake = AsyncMock()
+        fake.fetch_model_context_window = AsyncMock(return_value=555_000)
+        with patch("mewcode.client.create_client", return_value=fake) as mk:
             await resolve_context_window(p)
-            mk.assert_not_called()
-        # 完全通过映射表解析。
-        assert p.get_context_window() == 128_000
+            mk.assert_called_once()
+        assert p.get_context_window() == 555_000
+        fake.close.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_explicit_config_skips_fetch(self):
-        p = _provider(model="claude-sonnet-4-6", context_window=4096)
+    @pytest.mark.parametrize("protocol", ["anthropic", "openai", "openai-compat"])
+    async def test_explicit_config_skips_fetch(self, protocol):
+        p = _provider(protocol=protocol, model="claude-sonnet-4-6", context_window=4096)
         with patch("mewcode.client.create_client") as mk:
             await resolve_context_window(p)
             mk.assert_not_called()
         assert p.get_context_window() == 4096
 
     @pytest.mark.asyncio
-    async def test_zero_or_negative_fetch_is_ignored(self):
+    @pytest.mark.parametrize("bad", [0, -1, True, "262144", 3.5])
+    async def test_zero_or_negative_fetch_is_ignored(self, bad):
         p = _provider(model="claude-sonnet-4-6")
         fake = AsyncMock()
-        fake.fetch_model_context_window = AsyncMock(return_value=0)
+        fake.fetch_model_context_window = AsyncMock(return_value=bad)
         with patch("mewcode.client.create_client", return_value=fake):
             await resolve_context_window(p)
-        # 0 绝不能被缓存；仍然走映射表。
+        # 无效容量不能被缓存；仍然走映射表。
         assert p._fetched_context_window == 0
         assert p.get_context_window() == 200_000
 

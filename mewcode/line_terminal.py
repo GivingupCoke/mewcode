@@ -8,6 +8,7 @@ written as complete lines so the terminal's normal scrollback is usable.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sys
@@ -23,6 +24,7 @@ from mewcode.commands import CommandContext, CommandRegistry, parse_command
 from mewcode.commands.handlers import register_all_commands
 from mewcode.conversation import ConversationManager
 from mewcode.permissions import PermissionMode
+from mewcode.permissions.modes import permission_mode_label
 from mewcode.runtime.agent_protocol import RuntimeAgent
 from mewcode.runtime.events import (
     AskUserEvent,
@@ -40,6 +42,8 @@ from mewcode.runtime.events import (
     ToolUseEvent,
 )
 from mewcode.tools.base import ToolExecutionContext
+from mewcode.terminal_approval import ApprovalPanel
+from mewcode.terminal_permissions import MODE_OPTIONS, PermissionModePicker
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 log = logging.getLogger(__name__)
@@ -224,6 +228,10 @@ def _create_prompt_application(
     on_picker_result: Callable[[object], None] | None = None,
     on_cancel: Callable[[], None] | None = None,
     cancel_enabled: Callable[[], bool] | None = None,
+    streaming_text: Callable[[], str] | None = None,
+    working_text: Callable[[], str] | None = None,
+    approval_getter: Callable[[], ApprovalPanel | None] | None = None,
+    on_approval: Callable[[PermissionResponse], None] | None = None,
 ) -> tuple[Any, Any, Any]:
     """Construct the line editor with only the custom composer and menu layout."""
     _register_terminal_newline_sequences()
@@ -238,6 +246,7 @@ def _create_prompt_application(
     from prompt_toolkit.layout.containers import ConditionalContainer
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.layout.processors import Processor, Transformation
+    from prompt_toolkit.data_structures import Point
     from prompt_toolkit.styles import Style
 
     menu = _SlashCommandMenu(command_values, command_descriptions)
@@ -267,7 +276,9 @@ def _create_prompt_application(
         def apply_transformation(self, transformation_input: Any):
             if transformation_input.document.text:
                 return Transformation(transformation_input.fragments)
-            return Transformation([("class:composer.placeholder", "Ask MewCode to do anything")])
+            label = prompt() if callable(prompt) else prompt
+            placeholder = "Ask MewCode to do anything" if label.strip() in {"", "❯"} else "输入回答…"
+            return Transformation([("class:composer.placeholder", placeholder)])
 
     buffer_control = BufferControl(buffer=buffer, input_processors=[PlaceholderProcessor()])
     prompt_control = FormattedTextControl(
@@ -302,9 +313,11 @@ def _create_prompt_application(
         picker = picker_getter() if picker_getter is not None else None
         if picker is None:
             return []
-        snapshot = picker.snapshot()
         size = (output or get_app().output).get_size()
         list_limit = max(1, size.rows - 1 - (1 if statusline_visible() else 0))
+        if isinstance(picker, PermissionModePicker):
+            return picker.render(size.columns, list_limit)
+        snapshot = picker.snapshot()
         start = max(0, min(picker.cursor - list_limit // 2, len(snapshot.rows) - list_limit))
         visible_rows = snapshot.rows[start : start + list_limit]
         fragments: list[tuple[str, str]] = []
@@ -324,6 +337,40 @@ def _create_prompt_application(
         and picker_getter() is not None
         and getattr(picker_getter(), "open", False)
     )
+    approval_active = Condition(lambda: approval_getter is not None and approval_getter() is not None)
+
+    def approval_details() -> list[str]:
+        panel = approval_getter() if approval_getter else None
+        return panel.details(get_app().output.get_size().columns) if panel else []
+
+    def approval_height() -> int:
+        panel = approval_getter() if approval_getter else None
+        reserved = (len(panel.choices) if panel else 0) + 4 + (1 if statusline_visible() else 0)
+        return max(1, min(len(approval_details()), get_app().output.get_size().rows - reserved))
+
+    def approval_cursor() -> Point:
+        panel = approval_getter() if approval_getter else None
+        return Point(x=0, y=panel.scroll if panel else 0)
+
+    def approval_options() -> Any:
+        panel = approval_getter() if approval_getter else None
+        return panel.options() if panel else []
+
+    def approval_options_height() -> int:
+        panel = approval_getter() if approval_getter else None
+        return len(panel.choices) + 2 if panel else 0
+
+    approval_control = FormattedTextControl(
+        lambda: [("", "\n".join(approval_details()))], focusable=True,
+        get_cursor_position=approval_cursor,
+    )
+    approval_window = ConditionalContainer(HSplit((
+        Window(FormattedTextControl("需要批准操作"), height=1, style="class:approval.title"),
+        Window(approval_control, height=approval_height, wrap_lines=False),
+        Window(FormattedTextControl(approval_options),
+               height=approval_options_height,
+               wrap_lines=True),
+    )), approval_active)
 
     def picker_height() -> int:
         size = (output or get_app().output).get_size()
@@ -368,9 +415,19 @@ def _create_prompt_application(
     else:
         composer_container = composer
         menu_container = menu_window
+    if approval_getter is not None:
+        composer_container = ConditionalContainer(composer_container, ~approval_active)
+        menu_container = ConditionalContainer(menu_container, ~approval_active)
     layout_children = [composer_container, menu_container]
     if picker_getter is not None:
         layout_children.insert(1, picker_window)
+    if approval_getter is not None:
+        layout_children.append(approval_window)
+    if working_text is not None:
+        layout_children.insert(0, ConditionalContainer(
+            Window(FormattedTextControl(working_text), height=1, wrap_lines=False),
+            Condition(lambda: bool(working_text()) and not approval_active()),
+        ))
     if statusline is not None:
         layout_children.append(
             ConditionalContainer(
@@ -378,10 +435,37 @@ def _create_prompt_application(
                 Condition(statusline_visible),
             )
         )
+    if streaming_text is not None:
+        layout_children.insert(
+            0,
+            ConditionalContainer(
+                Window(
+                    FormattedTextControl(streaming_text),
+                    wrap_lines=True,
+                    dont_extend_height=True,
+                ),
+                Condition(lambda: bool(streaming_text())),
+            ),
+        )
     layout = Layout(HSplit(tuple(layout_children)), focused_element=buffer_control)
 
     menu_active = Condition(lambda: menu.active)
     menu_bindings = KeyBindings()
+    if approval_getter is not None:
+        for approval_key in ("up", "down", "enter", "escape", "y", "s", "a", "n", "Y", "S", "A", "N", "1", "2", "3", "4", "pageup", "pagedown", "c-c", "c-d"):
+            @menu_bindings.add(approval_key, filter=approval_active, eager=True)
+            def _approval_key(event, key=approval_key) -> None:
+                panel = approval_getter()
+                if panel is None:
+                    return
+                if key in {"pageup", "pagedown"}:
+                    delta = approval_height() * (1 if key == "pagedown" else -1)
+                    panel.scroll = max(0, min(panel.scroll + delta, len(approval_details()) - 1))
+                else:
+                    response = panel.answer("escape" if key in {"c-c", "c-d"} else key.lower())
+                    if response is not None and on_approval is not None:
+                        on_approval(response)
+                event.app.invalidate()
 
     def dispatch_picker_key(key: str, event) -> None:
         picker = picker_getter() if picker_getter is not None else None
@@ -406,7 +490,7 @@ def _create_prompt_application(
 
     # Keep c-j/LF as a terminal newline compatibility fallback. Kitty keyboard
     # protocol Shift+Enter is mapped to the same handler when emitted.
-    @menu_bindings.add("c-j", eager=True)
+    @menu_bindings.add("c-j", filter=~approval_active & ~picker_active, eager=True)
     def _insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
 
@@ -414,7 +498,7 @@ def _create_prompt_application(
         "escape",
         filter=Condition(
             lambda: cancel_enabled is not None and cancel_enabled()
-        ),
+        ) & ~approval_active & ~picker_active,
         eager=True,
     )
     def _cancel_active_turn(event) -> None:
@@ -422,28 +506,28 @@ def _create_prompt_application(
             on_cancel()
         event.app.invalidate()
 
-    @menu_bindings.add("enter", filter=~menu_active & ~picker_active, eager=True)
+    @menu_bindings.add("enter", filter=~menu_active & ~picker_active & ~approval_active, eager=True)
     def _submit_composer(event) -> None:
         event.current_buffer.validate_and_handle()
 
-    @menu_bindings.add("up", filter=menu_active, eager=True)
+    @menu_bindings.add("up", filter=menu_active & ~approval_active & ~picker_active, eager=True)
     def _menu_up(event) -> None:
         menu.move(-1)
         event.app.invalidate()
 
-    @menu_bindings.add("down", filter=menu_active, eager=True)
+    @menu_bindings.add("down", filter=menu_active & ~approval_active & ~picker_active, eager=True)
     def _menu_down(event) -> None:
         menu.move(1)
         event.app.invalidate()
 
-    @menu_bindings.add("tab", filter=menu_active, eager=True)
+    @menu_bindings.add("tab", filter=menu_active & ~approval_active & ~picker_active, eager=True)
     def _menu_complete(event) -> None:
         value = menu.complete()
         if value is not None:
             event.current_buffer.text = value
             event.current_buffer.cursor_position = len(value)
 
-    @menu_bindings.add("enter", filter=menu_active & ~picker_active, eager=True)
+    @menu_bindings.add("enter", filter=menu_active & ~picker_active & ~approval_active, eager=True)
     def _menu_accept(event) -> None:
         value = menu.complete()
         if value is not None:
@@ -458,6 +542,8 @@ def _create_prompt_application(
         {
             "composer.surface": "bg:#1f1f1f fg:#f2f2f2",
             "composer.prompt": "fg:#a0a0a0 bold",
+            "approval.title": "fg:ansiyellow bold",
+            "approval.selected": "fg:ansicyan bold",
             "slash-command.name": "bold",
             "slash-command.description": "dim",
             "slash-command.selected-name": "fg:ansicyan bold",
@@ -474,6 +560,7 @@ def _create_prompt_application(
         input=input or app_session.input,
         output=output or app_session.output,
     )
+    setattr(application, "approval_control", approval_control)
     return application, buffer, menu
 
 
@@ -518,6 +605,16 @@ class LineTranscript:
         self.stream.flush()
 
 
+@dataclass
+class _ToolDisplayRecord:
+    tool_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    state: str = "运行中"
+    output: str = ""
+    elapsed: float | None = None
+
+
 class _LineInput:
     def __init__(
         self,
@@ -530,6 +627,7 @@ class _LineInput:
         pre_run: Callable[[], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
         cancel_enabled: Callable[[], bool] | None = None,
+        working_text: Callable[[], str] | None = None,
     ) -> None:
         self.transcript = transcript
         self.input_fn = input_fn
@@ -540,6 +638,7 @@ class _LineInput:
         self.pre_run = pre_run
         self.on_cancel = on_cancel
         self.cancel_enabled = cancel_enabled
+        self.working_text = working_text
         self._readline_configured = False
         self._application: Any = None
         self._application_task: Any = None
@@ -547,7 +646,10 @@ class _LineInput:
         self._picker: Any = None
         self._input_future: Any = None
         self._picker_future: Any = None
+        self._approval: ApprovalPanel | None = None
+        self._approval_future: Any = None
         self._input_enabled = True
+        self._streaming_text = ""
         self._pending_submissions: deque[str] = deque()
         from prompt_toolkit.history import InMemoryHistory
 
@@ -576,14 +678,18 @@ class _LineInput:
 
     async def read(self, label: str) -> str | None:
         prompt = f"{label} "
+        saved_document = None
         try:
             if self.input_fn is input:
                 application, buffer = self._get_application(prompt)
                 self._input_enabled = True
                 self._current_label = label
-                if self._pending_submissions:
+                if label == "❯" and self._pending_submissions:
                     application.invalidate()
                     return self._pending_submissions.popleft()
+                if label != "❯":
+                    saved_document = buffer.document
+                    buffer.text = ""
                 loop = asyncio.get_running_loop()
                 future = loop.create_future()
                 self._input_future = future
@@ -593,6 +699,10 @@ class _LineInput:
                 finally:
                     if self._input_future is future:
                         self._input_future = None
+                    if saved_document is not None:
+                        buffer.document = saved_document
+                        self._current_label = "❯"
+                        application.invalidate()
             self._configure_completion()
             return await asyncio.to_thread(self.input_fn, prompt)
         except (EOFError, KeyboardInterrupt):
@@ -613,6 +723,10 @@ class _LineInput:
                 input_enabled=lambda: self._input_enabled,
                 on_cancel=self.on_cancel,
                 cancel_enabled=self.cancel_enabled,
+                streaming_text=lambda: self._streaming_text,
+                working_text=self.working_text,
+                approval_getter=lambda: self._approval,
+                on_approval=self._resolve_approval,
             )
         self._current_label = prompt.rstrip()
         if self._application_task is None:
@@ -636,6 +750,33 @@ class _LineInput:
         if self._picker_future is not None and not self._picker_future.done():
             self._picker_future.set_result(value)
 
+    def _resolve_approval(self, response: PermissionResponse) -> None:
+        if self._approval_future is not None and not self._approval_future.done():
+            self._approval_future.set_result(response)
+
+    async def approve(self, request: PermissionRequest, directory: str) -> PermissionResponse:
+        panel = ApprovalPanel(request, directory)
+        if self.input_fn is not input:
+            self.transcript.append(None, "需要批准操作\n" + "\n".join(panel.details(80)))
+            shortcuts = "/".join(shortcut for _, shortcut, _ in panel.choices)
+            answer = await self.read(f"允许？[{shortcuts}]")
+            normalized = answer.strip().lower() if answer is not None else "n"
+            normalized = {"yes": "y", "session": "s", "always": "a", "no": "n"}.get(normalized, normalized)
+            return panel.answer(normalized) or PermissionResponse.DENY
+        application, _buffer = self._get_application("❯")
+        self._approval = panel
+        future = asyncio.get_running_loop().create_future()
+        self._approval_future = future
+        application.layout.focus(getattr(application, "approval_control"))
+        application.invalidate()
+        try:
+            return await future
+        finally:
+            self._approval_future = None
+            self._approval = None
+            application.layout.focus(self._buffer)
+            application.invalidate()
+
     async def start(self) -> None:
         if self.input_fn is input:
             self._get_application("❯")
@@ -644,13 +785,27 @@ class _LineInput:
     def application_running(self) -> bool:
         return self._application_task is not None and not self._application_task.done()
 
+    def set_streaming_text(self, text: str) -> None:
+        self._streaming_text = text
+        if self._application is not None:
+            self._application.invalidate()
+
     async def run_picker(self, picker: Any) -> object:
         if self.input_fn is not input:
+            if isinstance(picker, PermissionModePicker):
+                self.transcript.append(None, "选择权限模式\n" + "\n".join(
+                    f"{index}. {label}：{description}" for index, (_, label, description) in enumerate(MODE_OPTIONS, 1)
+                ))
+                answer = await self.read("请选择 [1-6，留空取消]")
+                if answer is not None and answer.strip() in {str(i) for i in range(1, 7)}:
+                    picker.cursor = int(answer.strip()) - 1
+                    return picker.handle_key("enter")
+                return None
             return picker.handle_key("enter")
         application, buffer = self._get_application("statusline")
         self._picker = picker
-        self._input_enabled = True
-        buffer.text = ""
+        saved_document = buffer.document
+        self._input_enabled = False
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         self._picker_future = future
@@ -661,6 +816,10 @@ class _LineInput:
             if self._picker_future is future:
                 self._picker_future = None
             self._picker = None
+            self._input_enabled = True
+            buffer.document = saved_document
+            self._current_label = "❯"
+            application.invalidate()
 
     async def close(self) -> None:
         if self._application is not None and self._application_task is not None:
@@ -684,7 +843,7 @@ def render_welcome(project_path: str, model: str, permission_mode: str) -> str:
     inner = width - 3
     title = "╭─ MewCode " + "─" * (width - len("╭─ MewCode ") - 1) + "╮"
     path_line = f"│ {_compact_path(project_path):<{inner}}│"
-    mode_line = f"│ {model} · {permission_mode} permissions"[: width - 1]
+    mode_line = f"│ {model} · {permission_mode_label(permission_mode)} permissions"[: width - 1]
     mode_line = mode_line + " " * (width - 1 - len(mode_line)) + "│"
     bottom = "╰" + "─" * (width - 2) + "╯"
     return "\n".join((title, path_line, mode_line, bottom))
@@ -729,6 +888,7 @@ class LineTerminalRunner:
             statusline=self._render_statusline,
             picker_preview=self._render_picker_preview,
             pre_run=self._start_output_worker,
+            working_text=self._render_working,
             on_cancel=self._cancel_active_turn,
             cancel_enabled=lambda: (
                 self._turn_task is not None and not self._turn_task.done()
@@ -750,6 +910,7 @@ class LineTerminalRunner:
         self._pending_user_message: str | None = None
         self._turn_active = False
         self._stream_active = False
+        self._live_stream_text = ""
         self._cancel_turn_requested = False
         self._run_state = "Ready"
         self._output_queue: asyncio.Queue[Callable[[], object] | None] = asyncio.Queue()
@@ -760,6 +921,11 @@ class LineTerminalRunner:
         self._active_tool_name = ""
         self._active_tool_started = 0.0
         self._active_tool_activity = 0.0
+        self._working_tick = 0
+        self._turn_started = 0.0
+        self._working_paused_at: float | None = None
+        self._tool_records: list[_ToolDisplayRecord] = []
+        self._pending_tools: dict[str, _ToolDisplayRecord] = {}
         self._turn_lock = asyncio.Lock()
         self._permission_mode_before_plan: str | None = None
         self._statusline_warning_shown = bool(self._statusline_config.warnings)
@@ -780,7 +946,25 @@ class LineTerminalRunner:
         if not self._live_surface_active:
             self.transcript.stream_text(text)
             return
-        self._enqueue_output(lambda: self.transcript.stream_text(text))
+        self._enqueue_output(lambda: self._write_live_stream_chunk(text))
+
+    def _write_live_stream_chunk(self, text: str) -> None:
+        # Only newline-terminated text belongs in scrollback. Keep the partial
+        # line in the editor layout so redraws cannot erase the streamed reply.
+        clean = _ANSI_RE.sub("", str(text)).replace("\r", "")
+        content = getattr(self, "_live_stream_text", "") + clean
+        completed, separator, tail = content.rpartition("\n")
+        if separator:
+            self.transcript.stream_text(completed + "\n")
+        self._live_stream_text = tail
+        self.input.set_streaming_text(tail)
+
+    def _end_live_stream(self) -> None:
+        tail = getattr(self, "_live_stream_text", "")
+        self._live_stream_text = ""
+        self.input.set_streaming_text("")
+        self.transcript.stream_text(tail)
+        self.transcript.end_stream()
 
     def _enqueue_output(self, operation: Callable[[], object]) -> None:
         self._output_queue.put_nowait(operation)
@@ -818,6 +1002,12 @@ class LineTerminalRunner:
         self._output_worker_task = None
 
     def _set_run_state(self, state: str) -> None:
+        if self._turn_active:
+            if self._run_state == "Working" and state in {"Approval required", "Input required"}:
+                self._working_paused_at = time.monotonic()
+            elif state == "Working" and self._working_paused_at is not None:
+                self._turn_started += time.monotonic() - self._working_paused_at
+                self._working_paused_at = None
         self._run_state = state
         if self.input._application is not None:
             self.input._application.invalidate()
@@ -826,29 +1016,43 @@ class LineTerminalRunner:
         task = self._turn_task
         if task is not None and not task.done():
             self._cancel_turn_requested = True
-            tool_name = self._active_tool_name or "当前回合"
             task.cancel()
             self._stop_tool_status()
             self._set_run_state("Ready")
-            self._append_transcript(None, f"{tool_name} · 已停止等待")
 
     def _start_tool_status(self, tool_name: str) -> None:
-        self._stop_tool_status()
         now = time.monotonic()
         self._active_tool_name = tool_name
         self._active_tool_started = now
         self._active_tool_activity = now
 
+    def _start_working(self) -> None:
+        self._stop_tool_status()
+        self._turn_started = time.monotonic()
+        self._working_tick = 0
+        self._working_paused_at = None
+
         async def refresh() -> None:
             while True:
-                elapsed = int(time.monotonic() - self._active_tool_started)
-                idle = int(time.monotonic() - self._active_tool_activity)
-                self._set_run_state(
-                    f"{self._active_tool_name} · 运行 {elapsed}s · 最近活动 {idle}s前 · Esc 取消"
-                )
-                await asyncio.sleep(1)
+                if self._run_state == "Working":
+                    self._working_tick += 1
+                    if self.input._application is not None:
+                        self.input._application.invalidate()
+                await asyncio.sleep(0.12)
 
         self._tool_status_task = asyncio.create_task(refresh())
+
+    def _render_working(self) -> str:
+        if not self._turn_active or self._run_state != "Working":
+            return ""
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        elapsed = int(time.monotonic() - self._turn_started)
+        stage = self._active_tool_name or ("正在回复" if self._stream_active else "等待模型回复")
+        from prompt_toolkit.application import get_app
+
+        width = get_app().output.get_size().columns
+        prefix = f"{frames[self._working_tick % len(frames)]} Working · {elapsed}s · Esc 取消"
+        return _truncate_display(f"{prefix} · {stage}", width)
 
     def _stop_tool_status(self) -> None:
         if self._tool_status_task is not None:
@@ -870,7 +1074,7 @@ class LineTerminalRunner:
         conversation = getattr(self, "_conversation", None)
         config = self._statusline_config
         picker = self.input._picker
-        items = picker.enabled_items() if picker is not None else config.items
+        items = picker.enabled_items() if picker is not None and not isinstance(picker, PermissionModePicker) else config.items
         from prompt_toolkit.application import get_app
         width = get_app().output.get_size().columns
         return StatusLine(
@@ -878,7 +1082,7 @@ class LineTerminalRunner:
             current_dir=getattr(self.agent, "work_dir", self.project_path),
             conversation=conversation,
             context_window=getattr(self.agent, "context_window", 0),
-            permissions="Workspace" if enforced else "No sandbox",
+            permissions="Workspace" if enforced else "",
             approval_mode="Ask for approval",
             run_state=self._run_state,
             items=items,
@@ -938,14 +1142,31 @@ class LineTerminalRunner:
             )
             self._permission_mode_before_plan = None
         if hasattr(self.agent, "set_permission_mode"):
-            self.agent.set_permission_mode(target)
+            try:
+                self.agent.set_permission_mode(target)
+            except ValueError as exc:
+                self.add_system_message(f"权限模式未切换：{exc}")
+                return
         self.permission_mode = target.value
 
     def get_token_count(self) -> tuple[int, int]:
         return self.agent.total_input_tokens, self.agent.total_output_tokens
 
+    def permission_mode_changed(self, previous: PermissionMode, current: PermissionMode) -> None:
+        if current is PermissionMode.PLAN and previous is not PermissionMode.PLAN:
+            self._permission_mode_before_plan = previous.value
+        elif current is not PermissionMode.PLAN:
+            self._permission_mode_before_plan = None
+        self.permission_mode = current.value
+
     def refresh_status(self) -> None:
-        return None
+        if self.input._application is not None:
+            self.input._application.invalidate()
+
+    async def choose_permission_mode(self) -> PermissionMode | None:
+        picker = PermissionModePicker(self.agent.permission_mode)
+        result = await self.input.run_picker(picker)
+        return result if isinstance(result, PermissionMode) else None
 
     async def configure_statusline(self) -> None:
         from mewcode.statusline import StatusLinePicker
@@ -1017,6 +1238,19 @@ class LineTerminalRunner:
 
     def _set_conversation(self, conversation: ConversationManager) -> None:
         self._conversation = conversation
+        self._tool_records.clear()
+        self._pending_tools.clear()
+        for message in conversation.history:
+            for call in message.tool_uses:
+                self._record_tool_use(call.tool_name, call.tool_use_id, call.arguments)
+            for result in message.tool_results:
+                record = self._pending_tools.pop(result.tool_use_id, None)
+                if record is not None:
+                    record.state = "失败" if result.is_error else "成功"
+                    record.output = result.content
+        for record in self._pending_tools.values():
+            record.state = "未完成"
+        self._pending_tools.clear()
 
     async def _resume_interrupted_session(
         self, conversation: ConversationManager
@@ -1029,7 +1263,7 @@ class LineTerminalRunner:
             if not self._live_surface_active:
                 self.transcript.end_stream()
             else:
-                self._enqueue_output(self.transcript.end_stream)
+                self._enqueue_output(self._end_live_stream)
             self._stream_active = False
 
     async def _dispatch_command(self, text: str, conversation: ConversationManager) -> bool:
@@ -1124,6 +1358,7 @@ class LineTerminalRunner:
         from mewcode.conversation import Message
 
         if text:
+            self._append_transcript(None, f"❯ {text}")
             user_message = Message(role="user", content=text)
             conversation.add_user_message(text)
             if self.session is not None:
@@ -1133,6 +1368,7 @@ class LineTerminalRunner:
         self._turn_active = True
         self._turn_task = asyncio.current_task()
         self._set_run_state("Working")
+        self._start_working()
         try:
             self._cancel_turn_requested = False
             async for event in self.agent.run(conversation):
@@ -1141,8 +1377,8 @@ class LineTerminalRunner:
                     self._stream_active = True
                 elif isinstance(event, ToolUseEvent):
                     self._finish_stream()
-                    self._append_transcript("tool", f"{event.tool_name} {event.arguments}")
-                    self._start_tool_status(event.tool_name)
+                    record = self._record_tool_use(event.tool_name, event.tool_id, event.arguments)
+                    self._start_tool_status(self._tool_summary(record))
                 elif isinstance(event, ToolActivityEvent):
                     self._active_tool_activity = time.monotonic()
                 elif isinstance(event, PermissionRequest):
@@ -1156,10 +1392,13 @@ class LineTerminalRunner:
                 elif isinstance(event, PlanApprovalRequest):
                     await self._approve_plan(event)
                 elif isinstance(event, ToolResultEvent):
-                    self._stop_tool_status()
                     self._finish_stream()
-                    status = "error" if event.is_error else "ok"
-                    self._append_transcript("tool", self._format_tool_result(event, status))
+                    self._record_tool_result(event)
+                    if self._pending_tools:
+                        self._active_tool_name = self._tool_summary(next(iter(self._pending_tools.values())))
+                    else:
+                        self._active_tool_name = ""
+                        self._set_run_state("Working")
                 elif isinstance(event, HookEvent):
                     self._finish_stream()
                     status = "ok" if event.success else "error"
@@ -1177,6 +1416,8 @@ class LineTerminalRunner:
                     self._persist_new_messages(conversation, persisted_ids)
         except asyncio.CancelledError:
             self._finish_stream()
+            self._settle_pending_tools("已取消", display=False)
+            self._append_transcript(None, "本回合已取消。")
             take_notifications: Any = getattr(
                 self.agent, "take_cancellation_notifications", None
             )
@@ -1188,6 +1429,7 @@ class LineTerminalRunner:
             self._finish_stream()
             self._append_transcript("error", str(exc))
         finally:
+            self._settle_pending_tools("未完成")
             self._stop_tool_status()
             self._persist_new_messages(conversation, persisted_ids)
             if self.session is not None:
@@ -1237,30 +1479,97 @@ class LineTerminalRunner:
             persisted_ids.add(id(message))
 
     @staticmethod
-    def _format_tool_result(event: ToolResultEvent, status: str) -> str:
-        output = event.output.strip()
-        if len(output) > 1200:
-            output = output[:1200] + "…"
-        indented = "\n".join(f"  {line}" for line in output.splitlines())
-        return f"{event.tool_name} [{status}]\n{indented}" if indented else f"{event.tool_name} [{status}]"
+    def _tool_summary(record: _ToolDisplayRecord) -> str:
+        label, key = {
+            "Bash": ("命令", "command"),
+            "ReadFile": ("读取文件", "file_path"),
+            "WriteFile": ("写入文件", "file_path"),
+            "EditFile": ("修改文件", "file_path"),
+            "Glob": ("查找文件", "pattern"),
+            "Grep": ("搜索内容", "pattern"),
+            "Agent": ("子任务", "description"),
+        }.get(record.tool_name, (record.tool_name, ""))
+        detail = record.arguments.get(key)
+        text = f"{label} · {detail}" if isinstance(detail, str) and detail else label
+        clean = " ".join(_ANSI_RE.sub("", text).split())
+        return _truncate_display(clean, 80)
+
+    def _record_tool_use(
+        self, name: str, tool_id: str, arguments: dict[str, Any],
+    ) -> _ToolDisplayRecord:
+        record = self._pending_tools.get(tool_id)
+        if record is None:
+            record = _ToolDisplayRecord(tool_id, name, dict(arguments))
+            self._tool_records.append(record)
+            self._pending_tools[tool_id] = record
+        return record
+
+    def _record_tool_result(self, event: ToolResultEvent) -> None:
+        record = self._pending_tools.pop(event.tool_id, None)
+        if record is None:
+            record = _ToolDisplayRecord(event.tool_id, event.tool_name, {})
+            self._tool_records.append(record)
+        record.state = "失败" if event.is_error else "成功"
+        record.output = event.output
+        record.elapsed = event.elapsed
+        marker = "×" if event.is_error else "✓"
+        self._append_transcript(None, f"  {marker} {self._tool_summary(record)}")
+        if event.is_error:
+            # Prefer stderr's first useful line, not the STDOUT/STDERR headings.
+            error = event.output.split("STDERR:", 1)[-1]
+            lines = [line.strip() for line in _ANSI_RE.sub("", error).splitlines()]
+            reason = next((line for line in lines if line and line not in {"STDOUT:", "STDERR:"}), "工具执行失败")
+            self._append_transcript(None, "    " + _truncate_display(reason, 100))
+
+    def _settle_pending_tools(self, state: str, *, display: bool = True) -> None:
+        for record in self._pending_tools.values():
+            record.state = state
+            if display:
+                self._append_transcript(None, f"  × {self._tool_summary(record)} · {state}")
+        self._pending_tools.clear()
+
+    def show_tool_details(self, args: str) -> None:
+        selection = args.strip()
+        if not self._tool_records:
+            self.add_system_message("暂无工具执行记录")
+            return
+        if not selection:
+            start = max(0, len(self._tool_records) - 10)
+            lines = ["工具执行记录（/tools <序号> 查看详情）："]
+            lines.extend(
+                f"  {index + 1}. {self._tool_summary(record)} · {record.state}"
+                for index, record in enumerate(self._tool_records[start:], start)
+            )
+            self.add_system_message("\n".join(lines))
+            return
+        if selection == "last":
+            index = len(self._tool_records) - 1
+        elif selection.isascii() and selection.isdigit() and len(selection) <= 10:
+            index = int(selection) - 1
+        else:
+            self.add_system_message("用法：/tools [序号|last]")
+            return
+        if not 0 <= index < len(self._tool_records):
+            self.add_system_message("工具记录不存在，输入 /tools 查看序号")
+            return
+        record = self._tool_records[index]
+        duration = f" · {record.elapsed:.2f}s" if record.elapsed is not None else ""
+        self.add_system_message(
+            f"工具 #{index + 1} · {self._tool_summary(record)}\n"
+            f"状态: {record.state}{duration}\n"
+            f"参数:\n{json.dumps(record.arguments, ensure_ascii=False, indent=2)}\n"
+            f"输出:\n{record.output or '(无输出)'}"
+        )
 
     async def _permission(self, request: PermissionRequest) -> PermissionResponse:
+        self._finish_stream()
+        if self._live_surface_active:
+            await self.drain_output()
         self._set_run_state("Approval required")
-        self._append_transcript("permission", request.description)
-        answer = await self.input.read("Allow? [y]es/[s]ession/[a]lways/[n]o")
-        self._set_run_state("Working")
-        if answer is None:
-            self._append_transcript("permission", "denied (input closed)")
-            self._cancel_turn_requested = True
-            return PermissionResponse.DENY
-        choice = answer.strip().lower()
-        if choice in {"y", "yes"}:
-            return PermissionResponse.ALLOW
-        if choice in {"s", "session"} and request.allow_session:
-            return PermissionResponse.ALLOW_SESSION
-        if choice in {"a", "always"} and request.allow_always:
-            return PermissionResponse.ALLOW_ALWAYS
-        return PermissionResponse.DENY
+        try:
+            return await self.input.approve(request, str(getattr(self.agent, "work_dir", self.project_path)))
+        finally:
+            self._set_run_state("Working")
 
     async def _ask_user(self, event: AskUserEvent) -> None:
         self._set_run_state("Input required")

@@ -74,17 +74,45 @@ providers:
     base_url: https://api.openai.com/v1
     model: gpt-4.1
     api_key: 你的密钥  # 也可以省略，改用 OPENAI_API_KEY
-
 ```
 
-Shell、执行次数和团队等运行设置放在 `~/.mewcode/config.yaml`，例如
+Shell、执行次数和团队等运行设置放在 `~/.mewcode/config.yaml`，例如：
 
 ```yaml
 shell_dialect: bash
 max_iterations: 50  # 主 Agent 每个用户请求最多调用模型的次数
 ```
 
-已有配置需将完整的 `providers` 段移到用户的 `providers.yaml`，其余设置保留在原文件中。运行设置文件可以省略。程序不会自动迁移或继续读取旧位置。
+`config.yaml` 可以省略。每次启动默认 `default` 并尝试启用系统沙箱；旧 `permission_mode`、`sandbox.enabled` 和 `sandbox.required` 字段不再影响启动权限，`sandbox.network_access` 仍可配置。沙箱不可用时，交互启动会询问是否本次无沙箱继续，仍保留普通权限审批；非交互启动必须显式传入 `--allow-no-sandbox`，否则停止。提示只出现在选择时，状态栏不持续显示无沙箱标签。
+
+在 Docker 等非特权容器中，Bubblewrap 通常无法挂载新的 `/proc`，自检会失败并停止。如果外层容器本身已经是你需要的隔离边界，可以在 `~/.mewcode/config.yaml` 中设置：
+
+```yaml
+sandbox:
+  weaker_nested_proc: true
+```
+
+开启后，只有在新 `/proc` 挂载失败时才改为只读复用容器现有的 `/proc`，启动时会打印警告。文件写入范围和断网限制不变，其他进程的 `/proc/<pid>/root`、`environ` 等仍受内核跨命名空间检查保护；但沙箱内命令可以看到容器内的其他进程及其启动参数。该项只能在用户配置中开启，项目配置只能关闭它。
+
+输入 `/permissions` 打开权限模式选择面板，提供 Default、Accept Edits、Plan、Auto、Full Access 和 Custom；打开时选中当前模式，`↑↓` 选择、`Enter` 确认、`Esc` 取消。移动光标不会修改权限，确认时仍检查父 Agent 权限上限、系统沙箱与规则变化；失败时保留原模式并显示原因。Auto 对应 `dontAsk`，自动执行但保留路径、敏感资源和沙箱检查；Full Access 对应 `bypassPermissions`，跳过权限规则与沙箱限制。
+
+也可使用 `/permissions mode <模式>` 直接切换，旧 `/permission` 是兼容别名；`/plan`、`/p` 快速进入 Plan，`/do`、`/d` 恢复进入 Plan 前的模式。`--mode` 仅影响用户明确指定的本次启动。权限规则使用项目 `.mewcode/rules.yaml` 和 `rules.local.yaml`；新文件不存在时读取旧 `permissions.yaml`、`permissions.local.yaml`，首次保存本地规则会保留旧内容并写入新文件。普通模式禁止模型修改权限规则，Full Access 可以修改；返回受限模式前必须查看并确认规则变化，下次启动规则内容变化也需要重新确认。子 Agent 权限不能超过父 Agent。
+
+已有配置需将完整的 `providers` 段移到用户的 `providers.yaml`，其余设置保留在原文件中；程序不会自动迁移或继续读取旧位置。MCP 可以独立放在 `mcp.yaml`。
+
+模型服务中的 `context_window` 以 tokens 为单位，省略或设为 `0` 时按以下顺序解析：服务端模型元数据、内置模型容量表、未知模型默认值 **256K tokens（262,144）**。手动填写正整数时优先使用该值，并跳过查询；已有模型容量表保持不变。
+
+`anthropic` 查询模型的 `max_input_tokens`；`openai` 和 `openai-compat` 先查询模型详情，必要时查询模型列表并精确匹配模型 ID，读取 `context_window`、`context_length` 或 `max_input_tokens`。查询整体限时 3 秒、不自动重试，成功值只在当前服务配置对象中缓存。失败或缺少容量字段时继续启动并回退，不把输出 token 上限当成上下文容量。OpenAI 官方模型接口目前不返回容量字段，部分兼容服务会返回；这个自动查询机制不能保证所有服务都查到，也不会扩大服务端实际支持的窗口。
+
+项目的 `.mewcode/config.yaml` 和 `.mewcode/config.local.yaml` 可以通过 `provider_models` 选择已配置服务的模型，但不能提供服务地址、协议或密钥：
+
+```yaml
+provider_models:
+  - name: openai
+    model: gpt-4.1-mini
+```
+
+项目设置仍需显式信任，且不能降低个人配置的沙箱限制或提高执行次数上限。从主目录启动时，个人 `config.yaml` 和 `mcp.yaml` 只作为用户配置加载一次。
 
 密钥推荐通过环境变量提供，避免在文件中保存明文密钥：
 
@@ -129,6 +157,12 @@ uv run mewcode
 ```
 
 交互界面会把历史输出保留在普通终端滚动区，只更新底部的输入框、Slash 菜单和状态栏。输入 `/` 可打开命令菜单；使用方向键选择，按 `Tab` 补全。`Enter` 提交当前输入，支持 Kitty 键盘协议的终端可用 `Shift+Enter` 插入换行，`Ctrl+J` 是兼容性更好的换行方式。Windows Terminal 1.24 需要为 `Shift+Enter` 配置 `sendInput` 映射，也可以升级到 1.25 或更高版本。
+
+请求运行时，输入框上方显示动态 `Working`、当前步骤、等待秒数与 `Esc` 取消入口；等待审批或用户回答时暂停显示和计时。工具成功后只保留一行执行记录，默认隐藏参数字典和原始输出，失败时显示简短错误原因。取消回合只显示一条提示，各工具的取消状态仍保存在详情中。
+
+审批使用独立选择面板，显示工作目录、操作说明与完整参数：`↑↓` 选择、`Enter` 确认、`Esc` 拒绝，也可直接按数字或 `y/s/a/n`；仅显示此次请求允许的授权选项。长内容可用 `PgUp/PgDn` 翻页。聊天草稿和已排队消息不会成为审批答案，审批结束后恢复草稿。
+
+输入 `/tools` 列出最近 10 条记录，`/tools <序号>` 查看该条记录的参数与工具返回的输出，`/tools last` 查看最后一条。详情查看不会调用模型或重新执行工具；清除或切换会话时更新工具记录，恢复会话后可查看恢复历史中的工具调用。默认状态栏显示模型、目录、上下文使用量和权限模式；`/statusline` 可选择额外的运行状态和沙箱策略，已有自定义配置继续生效。模式名称与 `/permissions` 面板一致，旧 `approval-mode` 字段也显示所选模式；多个字段指向同一模式时只显示一次。
 
 非交互式执行单条任务：
 

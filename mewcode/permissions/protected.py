@@ -24,12 +24,18 @@ _PROJECT_CONTROL_FILES = (
     "config.local.yaml",
     "permissions.yaml",
     "permissions.local.yaml",
+    "rules.yaml",
+    "rules.local.yaml",
     "mcp.yaml",
     "mcp.local.yaml",
 )
 _USER_CONTROL_FILES = (
     "config.yaml",
     "providers.yaml",
+    "rules.yaml",
+    "rules.local.yaml",
+    "permissions.yaml",
+    "permissions.local.yaml",
     "mcp.yaml",
     "mcp-state.yaml",
     "mcp-state.yaml.lock",
@@ -43,6 +49,7 @@ _RULE_MARKER = re.compile(
     r"(?:config(?:\.local)?\.yaml|"
     r"providers\.yaml|"
     r"permissions(?:\.local)?\.yaml|"
+    r"rules(?:\.local)?\.yaml|"
     r"mcp(?:\.local)?\.yaml|"
     r"mcp-state\.yaml|mcp-trust\.yaml|mcp-rules\.yaml|"
     r"hook-state\.yaml(?:\.lock)?)"
@@ -55,6 +62,7 @@ _CONTROL_BASENAME_MARKER = re.compile(
     r"config(?:\.local)?\.yaml|"
     r"providers\.yaml|"
     r"permissions(?:\.local)?\.yaml|"
+    r"rules(?:\.local)?\.yaml|"
     r"mcp(?:\.local)?\.yaml|"
     r"mcp-state\.yaml|mcp-trust\.yaml|mcp-rules\.yaml|"
     r"hook-state\.yaml(?:\.lock)?)"

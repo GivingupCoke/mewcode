@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 from __future__ import annotations
 
 from mewcode.teams.mailbox import consume_messages
@@ -68,7 +63,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=[m.value for m in PermissionMode],
         default=None,
-        help="Permission mode (overrides config.yaml)",
+        help="Permission mode for this launch (default: default)",
+    )
+    parser.add_argument(
+        "--allow-no-sandbox", action="store_true",
+        help="Allow this launch to continue if the OS sandbox is unavailable",
     )
     parser.add_argument(
         "--trust-project",
@@ -306,7 +305,7 @@ def _main(transaction: _LaunchTransaction) -> None:
     mode_str = (
         child_context["permission_mode"]
         if child_context is not None
-        else (args.mode if args.mode else config.permission_mode)
+        else (args.mode if args.mode else PermissionMode.DEFAULT.value)
     )
     permission_mode = PermissionMode(mode_str)
 
@@ -328,7 +327,11 @@ def _main(transaction: _LaunchTransaction) -> None:
         sandbox_manager = SandboxManager(
             Path.cwd(), sandbox_config
         )
-        sandbox_status = sandbox_manager.initialize(permission_mode)
+        sandbox_status = _initialize_sandbox(
+            sandbox_manager, permission_mode,
+            allow_no_sandbox=args.allow_no_sandbox and child_context is None,
+            interactive=child_context is None and args.p is None and sys.stdin.isatty(),
+        )
     except SandboxUnavailableError as e:
         _discard_failed_launch(launch_context)
         print(f"Sandbox error: {e}", file=sys.stderr)
@@ -459,6 +462,24 @@ def _load_internal_team_child_context(environment) -> dict[str, str | bool]:
         raise ValueError("invalid team tool network policy")
     result["tool_network_access"] = network == "1"
     return result
+
+
+def _initialize_sandbox(manager, mode, *, allow_no_sandbox=False, interactive=False):
+    if allow_no_sandbox:
+        manager.allow_unsandboxed()
+    try:
+        return manager.initialize(mode)
+    except SandboxUnavailableError as exc:
+        if not interactive:
+            raise
+        try:
+            answer = input(f"系统沙箱不可用：{exc}\n本次无沙箱继续，保留权限审批？[y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            raise exc from None
+        if answer.strip().lower() not in {"y", "yes"}:
+            raise
+        manager.allow_unsandboxed()
+        return manager.initialize(mode)
 
 
 def _team_child_sandbox_config(context, config: SandboxConfig) -> SandboxConfig:
@@ -734,10 +755,10 @@ async def _run_line_terminal_owned(
     checker = PermissionChecker(
         detector=DangerousCommandDetector(), sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
-            project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
+            project_rules_path=Path(work_dir) / ".mewcode" / "rules.yaml",
             local_rules_path=Path(source_root)
             / ".mewcode"
-            / "permissions.local.yaml",
+            / "rules.local.yaml",
         ), mode=permission_mode, shell_dialect=config.shell_dialect,
         mcp_policy=MCPToolPolicy(config.mcp_policy), sandbox_manager=sandbox_manager,
         control_roots=(source_root, target_control_root),
@@ -1114,10 +1135,11 @@ async def _run_prompt_owned(
         detector=DangerousCommandDetector(),
         sandbox=PathSandbox(work_dir),
         rule_engine=RuleEngine(
-            project_rules_path=Path(work_dir) / ".mewcode" / "permissions.yaml",
-            local_rules_path=Path(project_root) / ".mewcode" / "permissions.local.yaml",
+            project_rules_path=Path(work_dir) / ".mewcode" / "rules.yaml",
+            local_rules_path=Path(project_root) / ".mewcode" / "rules.local.yaml",
         ),
         mode=permission_mode,
+        mode_ceiling=permission_mode if child_context is not None else None,
         shell_dialect=config.shell_dialect,
         mcp_policy=mcp_policy,
         sandbox_manager=sandbox_manager,

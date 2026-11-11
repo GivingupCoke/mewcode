@@ -24,8 +24,10 @@ class SandboxMode(str, Enum):
 @dataclass(frozen=True)
 class SandboxConfig:
     enabled: bool = True
-    required: bool = False
+    required: bool = True
     network_access: bool = False
+    # 仅用户配置可开启：容器内无法挂载新 /proc 时，改为只读复用现有 /proc。
+    weaker_nested_proc: bool = False
 
 
 @dataclass(frozen=True)

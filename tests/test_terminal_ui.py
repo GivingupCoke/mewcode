@@ -74,7 +74,7 @@ def test_welcome_card_has_compact_project_and_model_lines() -> None:
 
     assert rendered.startswith("╭─ MewCode")
     assert "│ ~/projects/mewcode-line-terminal-ui" in rendered
-    assert "deepseek-v4-flash · default permissions" in rendered
+    assert "deepseek-v4-flash · Default permissions" in rendered
     assert rendered.endswith("╯")
 
 
@@ -263,8 +263,8 @@ def test_line_runner_ends_stream_before_tool_and_error_records() -> None:
 
     inputs = iter(["hello", "/exit"])
     rendered = asyncio.run(run())
-    assert "partial\n[tool] Bash" in rendered
-    assert "[tool] Bash [ok]" in rendered
+    assert "partial\n  ✓ 命令 · true" in rendered
+    assert "[tool]" not in rendered
 
 
 def test_slash_menu_is_pure_state_with_full_candidates_and_eight_row_viewport() -> None:
@@ -974,7 +974,7 @@ async def test_submit_keeps_composer_editable_and_queues_input_until_next_read()
             pipe.send_text("queued while running\r")
             await asyncio.sleep(0.05)
 
-            second = asyncio.create_task(line_input.read("Allow?"))
+            second = asyncio.create_task(line_input.read("❯"))
             assert await asyncio.wait_for(second, timeout=1) == "queued while running"
             assert line_input._buffer.read_only() is False
             await line_input.close()
@@ -1069,8 +1069,8 @@ async def test_live_output_bridge_preserves_delayed_chunks_end_and_tool_record_f
     await runner.run()
 
     rendered = output.getvalue()
-    assert rendered.index("first second\n") < rendered.index("[tool] Bash")
-    assert rendered.index("[tool] Bash") < rendered.index("[tool] Bash [ok]")
+    assert rendered.index("first second\n") < rendered.index("✓ 命令 · true")
+    assert rendered.count("✓ 命令 · true") == 1
     assert rendered.count("first") == 1
     await runner.drain_output()
 
@@ -1086,7 +1086,10 @@ async def test_live_output_queue_worker_serializes_delayed_records_in_applicatio
     runner.transcript = LineTranscript(output)
     runner._output_queue = asyncio.Queue()
     runner._output_worker_task = None
-    runner.input = type("LiveInput", (), {"application_running": True})()
+    runner.input = type("LiveInput", (), {
+        "application_running": True,
+        "set_streaming_text": lambda self, text: None,
+    })()
 
     async def delayed_run_in_terminal(operation):
         await asyncio.sleep(0.01)

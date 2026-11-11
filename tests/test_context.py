@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 from __future__ import annotations
 
 import os
@@ -334,7 +329,9 @@ class TestBuildCompactMessages:
         msgs = build_compact_messages("the summary")
         assert len(msgs) == 1
         assert msgs[0].role == "user"
-        assert "进行了压缩" in msgs[0].content
+        assert msgs[0].content.startswith(
+            "以下摘要替代了较早的对话，可能省略细节；缺少关键依据时重新查证。\n\n"
+        )
         assert "the summary" in msgs[0].content
 
 # ---------------------------------------------------------------------------
@@ -544,6 +541,64 @@ class TestAlignKeepStartToToolPair:
         msgs = [_user(10), _assistant(10), _user(10)]
         assert _align_keep_start_to_tool_pair(msgs, 2) == 2
 
+    @pytest.mark.parametrize("result_ids", [("t1", "t2"), ("t2", "t1")])
+    def test_separate_parallel_results_keep_the_whole_call_batch(
+        self, result_ids: tuple[str, str],
+    ) -> None:
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        from mewcode.langgraph_runtime.streaming import langchain_messages_to_conversation
+
+        conversation, _ = langchain_messages_to_conversation([
+            AIMessage(content="", tool_calls=[
+                {"id": "t1", "name": "ReadFile", "args": {}},
+                {"id": "t2", "name": "ReadFile", "args": {}},
+            ]),
+            ToolMessage(content="short", tool_call_id=result_ids[0]),
+            ToolMessage(content="x" * 35_000, tool_call_id=result_ids[1]),
+            AIMessage(content="done"),
+        ])
+
+        assert _compute_keep_start_index(conversation.history) == 0
+
+    def test_later_result_also_aligns_a_non_tool_boundary(self) -> None:
+        msgs = [
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock("t1", "ReadFile", {})]),
+            _user(10),
+            Message(role="user", content="", tool_results=[ToolResultBlock("t1", "data")]),
+        ]
+
+        assert _align_keep_start_to_tool_pair(msgs, 1) == 0
+
+    def test_expanded_boundary_includes_dependencies_of_newly_kept_results(self) -> None:
+        msgs = [
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock("t1", "ReadFile", {})]),
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock("t2", "ReadFile", {})]),
+            Message(role="user", content="", tool_results=[ToolResultBlock("t1", "first")]),
+            Message(role="user", content="", tool_results=[ToolResultBlock("t2", "second")]),
+        ]
+
+        assert _align_keep_start_to_tool_pair(msgs, 3) == 0
+
+    def test_reused_id_matches_the_nearest_preceding_call(self) -> None:
+        msgs = [
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock("t1", "ReadFile", {})]),
+            Message(role="user", content="", tool_results=[ToolResultBlock("t1", "old")]),
+            _assistant(10),
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock("t1", "Grep", {})]),
+            Message(role="user", content="", tool_results=[ToolResultBlock("t1", "new")]),
+        ]
+
+        assert _align_keep_start_to_tool_pair(msgs, 4) == 3
+
+    def test_unmatched_result_does_not_attach_to_an_unrelated_call(self) -> None:
+        msgs = [
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock("t1", "ReadFile", {})]),
+            Message(role="user", content="", tool_results=[ToolResultBlock("missing", "data")]),
+        ]
+
+        assert _align_keep_start_to_tool_pair(msgs, 1) == 1
+
     def test_pairing_preserved_via_compute(self) -> None:
         # 计算出的 keep_start 若会把一对 tool_use/tool_result 拆开，则会被纠正。
         msgs = [_user(4000) for _ in range(6)]
@@ -672,6 +727,71 @@ class TestAutoCompactKeepRecent:
         ) == original_usage
         assert breaker.consecutive_failures == 1
 
+    @pytest.mark.parametrize(
+        "overflow_message",
+        [
+            "API error (400): prompt is too long: 210000 tokens > 200000 maximum",
+            "API error (400): This model's maximum context length is 65536 tokens. "
+            "However, you requested 70000 tokens.",
+            "API error (400): context_length_exceeded",
+            "API error (400): input length and `max_tokens` exceed context limit",
+        ],
+    )
+    async def test_summary_overflow_drops_oldest_turns_and_retries(
+        self, tmp_path: Path, overflow_message: str
+    ) -> None:
+        from mewcode.client import LLMError
+        from mewcode.context.manager import CompactEvent
+
+        class _OverflowOnceClient(_SummaryClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.history_sizes: list[int] = []
+
+            async def stream(self, conversation, system=""):
+                self.history_sizes.append(len(conversation.history))
+                if len(self.history_sizes) == 1:
+                    raise LLMError(overflow_message)
+                async for event in super().stream(conversation, system):
+                    yield event
+
+        conv = _make_long_conversation()
+        conv.record_usage_anchor(input_tokens=200_000)
+        client = _OverflowOnceClient()
+
+        result = await auto_compact(
+            conv, client, context_window=200_000, session_dir=tmp_path,
+        )
+
+        assert isinstance(result, CompactEvent)
+        assert len(client.history_sizes) == 2
+        assert client.history_sizes[1] < client.history_sizes[0]
+
+    async def test_non_overflow_error_does_not_drop_history_for_retry(
+        self, tmp_path: Path
+    ) -> None:
+        from mewcode.client import RateLimitError
+
+        class _RateLimitedClient(_SummaryClient):
+            calls = 0
+
+            async def stream(self, conversation, system=""):
+                type(self).calls += 1
+                raise RateLimitError("Rate limited. Please wait.")
+                yield  # pragma: no cover
+
+        conv = _make_long_conversation()
+        conv.record_usage_anchor(input_tokens=200_000)
+        original_history = list(conv.history)
+
+        result = await auto_compact(
+            conv, _RateLimitedClient(), context_window=200_000, session_dir=tmp_path,
+        )
+
+        assert isinstance(result, str)
+        assert _RateLimitedClient.calls == 1
+        assert conv.history == original_history
+
     async def test_recent_messages_kept_verbatim(self, tmp_path: Path) -> None:
         conv = _make_long_conversation()
         # 快照记录保留窗口选中了哪些尾部消息，让断言跟随算法本身，
@@ -763,6 +883,38 @@ class TestAutoCompactKeepRecent:
         result_ids = {tr.tool_use_id for m in conv.history for tr in m.tool_results}
         use_ids = {tu.tool_use_id for m in conv.history for tu in m.tool_uses}
         assert result_ids <= use_ids
+
+    async def test_separate_parallel_results_survive_compaction_with_their_calls(
+        self, tmp_path: Path,
+    ) -> None:
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        from mewcode.context.manager import CompactEvent
+        from mewcode.langgraph_runtime.streaming import langchain_messages_to_conversation
+
+        tail, _ = langchain_messages_to_conversation([
+            AIMessage(content="", tool_calls=[
+                {"id": "t1", "name": "ReadFile", "args": {}},
+                {"id": "t2", "name": "ReadFile", "args": {}},
+            ]),
+            ToolMessage(content="first result", tool_call_id="t1"),
+            ToolMessage(content="x" * 35_000, tool_call_id="t2"),
+            AIMessage(content="done"),
+        ])
+        conv = _make_long_conversation(n_tail=0)
+        conv.history.extend(tail.history)
+        conv.record_usage_anchor(input_tokens=200_000)
+        client = _SummaryClient()
+
+        result = await auto_compact(
+            conv, client, context_window=200_000, session_dir=tmp_path,
+        )
+
+        assert isinstance(result, CompactEvent)
+        assert conv.history[-len(tail.history):] == tail.history
+        assert result.boundary.keep == tail.history
+        assert client.summarized_history is not None
+        assert not any(message.tool_uses or message.tool_results for message in client.summarized_history)
 
     async def test_anchor_reset_after_compact(self, tmp_path: Path) -> None:
         conv = _make_long_conversation()

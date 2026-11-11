@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from mewcode.permissions.protected import is_exact_project_hook_config_path
+from mewcode.path_security import ensure_secure_directory
 from mewcode.sandbox.backend import SandboxBackend
 from mewcode.sandbox.executor import (
     close_process_status,
@@ -204,7 +205,7 @@ class FileWorkerClient:
         session_id: str,
         storage_root: str | Path,
     ) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", session_id):
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", session_id) or session_id in {".", ".."}:
             raise ValueError("invalid file history session id")
         self._history = _HistoryConfig(
             workspace_root=str(Path(workspace_root).resolve(strict=False)),
@@ -592,7 +593,7 @@ class FileWorkerClient:
 
     async def _start_locked(self, boundary: _Boundary) -> None:
         policy = self._policy_from_boundary(boundary)
-        launch_policy = self._worker_launch_policy(policy)
+        launch_policy = self._worker_launch_policy(policy, boundary.history)
         self._prepare_additional_write_paths(launch_policy)
         argv = (
             sys.executable,
@@ -797,8 +798,30 @@ class FileWorkerClient:
             "TEMP": boundary.session_tmp,
         }
 
-    def _worker_launch_policy(self, policy: SandboxPolicy) -> SandboxPolicy:
-        return policy
+    def _worker_launch_policy(
+        self, policy: SandboxPolicy, history: _HistoryConfig | None = None,
+    ) -> SandboxPolicy:
+        if history is None or policy.mode is SandboxMode.FULL_ACCESS:
+            return policy
+        workspace = Path(history.workspace_root).resolve(strict=False)
+        storage = Path(history.storage_root)
+        stable = workspace / ".mewcode"
+        if workspace not in policy.workspace_roots:
+            raise FileWorkerProtocolError("history workspace is outside worker roots")
+        if storage == stable:
+            anchor = workspace
+        elif storage == policy.session_tmp or storage.is_relative_to(policy.session_tmp):
+            anchor = policy.session_tmp
+        else:
+            raise FileWorkerProtocolError("history storage is not a managed history root")
+        directory = ensure_secure_directory(
+            storage / "file-history" / history.session_id, root=anchor,
+        )
+        # Only the internal worker process receives this bind. Its RPC tool
+        # contexts retain the original policy, as do all model Shell calls.
+        return replace(policy, additional_writable_paths=(
+            *policy.additional_writable_paths, directory,
+        ))
 
     def _materialized_context(self, context: ToolExecutionContext) -> ToolExecutionContext:
         bindings = []

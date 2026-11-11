@@ -1,8 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
-
 from __future__ import annotations
 
 from mewcode.commands.handlers.clear import CLEAR_COMMAND
@@ -19,6 +14,7 @@ from mewcode.commands.handlers.skill import SKILL_COMMAND
 from mewcode.commands.handlers.rewind import REWIND_COMMAND
 from mewcode.commands.handlers.status import STATUS_COMMAND
 from mewcode.commands.handlers.processes import PROCESSES_COMMAND
+from mewcode.commands.handlers.tools import TOOLS_COMMAND
 from mewcode.commands.registry import CommandRegistry
 
 
@@ -36,6 +32,7 @@ ALL_COMMANDS = [
     DIFF_COMMAND,
     STATUS_COMMAND,
     PROCESSES_COMMAND,
+    TOOLS_COMMAND,
     SKILL_COMMAND,
 ]
 

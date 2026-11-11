@@ -19,7 +19,6 @@ class RuntimeAgent(Protocol):
     work_dir: str
     max_iterations: int
     permission_checker: Any
-    permission_mode: PermissionMode
     context_window: int
     hook_engine: Any
     task_supervisor: Any
@@ -38,6 +37,9 @@ class RuntimeAgent(Protocol):
     _owned_file_worker: Any
     total_input_tokens: int
     total_output_tokens: int
+
+    @property
+    def permission_mode(self) -> PermissionMode: ...
 
     def run(
         self, conversation: ConversationManager

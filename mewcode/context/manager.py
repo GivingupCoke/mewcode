@@ -1,7 +1,3 @@
-# 来源：公众号@小林coding
-# 后端八股网站：xiaolincoding.com
-# Agent网站：xiaolinnote.com
-# 简历模版：jianli.xiaolinnote.com
 from __future__ import annotations
 
 import hashlib
@@ -606,7 +602,11 @@ def build_compact_messages(
     has_keep_tail: bool = False,
     transcript_path: str = "",
 ) -> list[Message]:
-    content = "本次会话延续自之前的对话，因上下文空间不足进行了压缩。以下是早期对话的摘要：\n\n" + summary
+    content = (
+        "以下摘要替代了较早的对话，可能省略细节；"
+        "缺少关键依据时重新查证。\n\n"
+        + summary
+    )
     if has_keep_tail:
         content += "\n\n近期消息已原样保留。"
     if transcript_path:
@@ -846,22 +846,49 @@ def _compute_keep_start_index(messages: list[Message]) -> int:
 
 
 def _align_keep_start_to_tool_pair(messages: list[Message], keep_start: int) -> int:
-    """把 keep_start 往前挪，确保我们绝不会保留一个孤立的 tool_result。
+    """按调用 ID 向前补齐保留范围，避免把工具结果与原调用拆开。
 
-    携带 tool_results 的 user 消息，会和它前面那条发起对应 tool_uses 的 assistant
-    消息配成一对。如果 keep_start 正好落在这样一条 user 消息上，就把它往前回退到
-    （至少）配对的那条 assistant 消息，让 tool_use 与 tool_result 的配对关系保持完整。
-    宁可多保留一对，也不要只保留半对（一个模型无法归属到任何调用的悬空 tool_result）。
+    每个结果匹配它之前最近一次使用相同 ID 的调用。向前扩大边界时，也检查新纳入
+    消息的依赖；因此连续多个结果和跨批次复用 ID 都不依赖消息是否紧邻。
+    原历史中没有对应调用的结果保持原状，本函数不负责修复已有的无效历史。
     """
-    while 0 < keep_start < len(messages):
-        msg = messages[keep_start]
-        if msg.role == "user" and msg.tool_results:
-            prev = messages[keep_start - 1]
-            if prev.role == "assistant" and prev.tool_uses:
-                keep_start -= 1
-                continue
-        break
+    if not 0 < keep_start < len(messages):
+        return keep_start
+
+    call_indices: dict[str, int] = {}
+    source_indices: list[int] = []
+    for index, message in enumerate(messages):
+        source = index
+        for result in message.tool_results:
+            source = min(source, call_indices.get(result.tool_use_id, index))
+        source_indices.append(source)
+        for call in message.tool_uses:
+            call_indices[call.tool_use_id] = index
+
+    index = len(messages) - 1
+    while index >= keep_start:
+        keep_start = min(keep_start, source_indices[index])
+        index -= 1
     return keep_start
+
+
+# 各服务对"输入超过上下文窗口"的报错措辞不同，只能按文本识别。
+_PROMPT_TOO_LONG_MARKERS = (
+    "maximum context length",  # OpenAI 及 vLLM、DeepSeek 等兼容服务
+    "context_length_exceeded",  # OpenAI 错误码
+    "context length",
+    "context limit",  # Anthropic：input length and max_tokens exceed context limit
+    "context window",
+    "too many",  # 保留原有识别范围，如 too many tokens
+)
+
+
+def _is_prompt_too_long_error(error: BaseException) -> bool:
+    """判断摘要请求是否因输入超出上下文窗口而失败。"""
+    message = str(error).lower()
+    if "prompt" in message and "long" in message:  # Anthropic：prompt is too long
+        return True
+    return any(marker in message for marker in _PROMPT_TOO_LONG_MARKERS)
 
 
 def _prefix_too_small_to_compact(prefix: list[Message]) -> bool:
@@ -979,8 +1006,7 @@ async def auto_compact(
             break
 
         except Exception as e:
-            err_msg = str(e).lower()
-            if "prompt" in err_msg and "long" in err_msg or "too many" in err_msg:
+            if _is_prompt_too_long_error(e):
                 groups = _group_messages_by_turn(summary_conv.history[1:-1])
                 drop_count = max(1, len(groups) // 5)
                 remaining = groups[drop_count:]

@@ -49,6 +49,7 @@ def test_home_settings_and_mcp_are_not_loaded_as_project_layers(config_dirs):
     )
     assert not project_requires_trust(home)
     config = load_config(project_root=home)
+    assert config.permission_mode == "default"
     assert config.max_iterations == 75
     assert config.sandbox.required and not config.sandbox.network_access
     assert [s.name for s in config.mcp_servers] == ["user_tool"]
