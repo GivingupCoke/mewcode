@@ -8,7 +8,12 @@ import yaml
 
 @pytest.fixture
 def split_config(tmp_path, monkeypatch):
-    """Write existing config fixtures into separate user providers/settings files."""
+    """Write existing config fixtures into separate providers/MCP/settings files.
+
+    ``providers`` moves to the user's providers.yaml and an ``mcp`` mapping
+    moves to the sibling mcp.yaml (mcp.local.yaml for config.local.yaml),
+    matching the supported file layout.
+    """
     default_home = tmp_path / "user-home"
     provider_dir = default_home / ".mewcode"
     provider_dir.mkdir(parents=True, exist_ok=True)
@@ -29,6 +34,12 @@ def split_config(tmp_path, monkeypatch):
             yaml.safe_dump({"providers": providers}, sort_keys=False), encoding=encoding
         )
         monkeypatch.setattr(Path, "home", lambda: home)
+        if isinstance(raw.get("mcp"), dict):
+            mcp_name = "mcp.local.yaml" if path.name == "config.local.yaml" else "mcp.yaml"
+            path.with_name(mcp_name).write_text(
+                yaml.safe_dump({"version": 1, **raw.pop("mcp")}, sort_keys=False),
+                encoding=encoding,
+            )
         return path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding=encoding)
 
     return write

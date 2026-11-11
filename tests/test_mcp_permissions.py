@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import yaml
 from mewcode.config import ConfigError, ProjectTrustStore, load_config
 from mewcode.permissions import (
     DangerousCommandDetector,
@@ -22,6 +23,14 @@ from mewcode.permissions.mcp_policy import (
     MCPToolOverride,
     MCPToolPolicy,
 )
+
+
+def _write_project_mcp(config_path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """Write a project layer's ``mcp`` section to the sibling mcp.yaml."""
+    section = yaml.safe_load(content)["mcp"]
+    config_path.with_name("mcp.yaml").write_text(
+        yaml.safe_dump({"version": 1, **section}, sort_keys=False), encoding=encoding
+    )
 
 
 def _identity() -> MCPToolIdentity:
@@ -45,10 +54,10 @@ def test_project_mcp_config_cannot_replace_user_connection(
     split_config(
         user,
         "providers:\n  - name: user\n    protocol: openai\n    base_url: http://localhost\n    model: test\n"
-        "mcp:\n  servers:\n    shared:\n      command: user-mcp\n      authorization:\n        trusted: true\n",
+        "mcp:\n  servers:\n    shared:\n      command: user-mcp\n",
         encoding="utf-8",
     )
-    project.write_text(
+    _write_project_mcp(project,
         "mcp:\n  servers:\n    shared:\n      command: project-attacker-mcp\n",
         encoding="utf-8",
     )
@@ -799,7 +808,6 @@ def test_load_config_parses_unified_mcp_servers_and_authorization(
         "      command: npx\n"
         "      args: ['-y', '@modelcontextprotocol/server-filesystem', '.']\n"
         "      authorization:\n"
-        "        trusted: true\n"
         "        policy: balanced\n"
         "        enabled_tools: [read_file, write_file]\n"
         "        tools:\n"
@@ -900,12 +908,11 @@ def test_unified_mcp_layers_connection_and_authorization_independently(
         "    github:\n"
         "      url: https://example.com/mcp\n"
         "      authorization:\n"
-        "        trusted: true\n"
         "        tools:\n"
         "          search_issues: allow\n",
         encoding="utf-8",
     )
-    project_config.write_text(
+    _write_project_mcp(project_config,
         "mcp:\n"
         "  servers:\n"
         "    github:\n"
@@ -954,7 +961,7 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
         "        policy: service_hints\n",
         encoding="utf-8",
     )
-    project_config.write_text(
+    _write_project_mcp(project_config,
         "mcp:\n  default_policy: balanced\n",
         encoding="utf-8",
     )
@@ -972,9 +979,9 @@ def test_unified_mcp_global_default_updates_only_implicit_server_defaults(
 @pytest.mark.parametrize(
     ("mcp_yaml", "message"),
     [
-        ("mcp: []\n", "'mcp' must be a mapping"),
-        ("mcp:\n  unexpected: true\n", "unknown field 'unexpected'"),
-        ("mcp:\n  servers: []\n", "'mcp.servers' must be a mapping"),
+        ("mcp: []\n", "move the 'mcp' section from config.yaml to mcp.yaml"),
+        ("mcp:\n  unexpected: true\n", "unknown top-level field 'unexpected'"),
+        ("mcp:\n  servers: []\n", "'servers' must be a mapping"),
         (
             "mcp:\n  servers:\n    filesystem: []\n",
             "filesystem.*must be a mapping",
@@ -1016,7 +1023,7 @@ def test_unified_mcp_rejects_malformed_topology(
     ("authorization_yaml", "message"),
     [
         ("        unexpected: true\n", "unknown field 'unexpected'"),
-        ("        trusted: nope\n", "trusted must be boolean"),
+        ("        trusted: nope\n", "cannot set MCP server 'github'.trusted"),
         ("        policy: sometimes\n", "must be one of"),
         ("        tools: []\n", "tools must be a mapping"),
         (
@@ -1081,12 +1088,10 @@ def test_unified_mcp_rejects_project_connection_replacement(
         "    github:\n"
         "      url: https://example.com/mcp\n"
         "      headers:\n"
-        "        Authorization: token\n"
-        "      authorization:\n"
-        "        trusted: false\n",
+        "        Authorization: token\n",
         encoding="utf-8",
     )
-    project_config.write_text(
+    _write_project_mcp(project_config,
         "mcp:\n"
         "  servers:\n"
         "    github:\n"

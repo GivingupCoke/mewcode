@@ -98,7 +98,7 @@ sandbox:
 
 也可使用 `/permissions mode <模式>` 直接切换，旧 `/permission` 是兼容别名；`/plan`、`/p` 快速进入 Plan，`/do`、`/d` 恢复进入 Plan 前的模式。`--mode` 仅影响用户明确指定的本次启动。权限规则使用项目 `.mewcode/rules.yaml` 和 `rules.local.yaml`；新文件不存在时读取旧 `permissions.yaml`、`permissions.local.yaml`，首次保存本地规则会保留旧内容并写入新文件。普通模式禁止模型修改权限规则，Full Access 可以修改；返回受限模式前必须查看并确认规则变化，下次启动规则内容变化也需要重新确认。子 Agent 权限不能超过父 Agent。
 
-已有配置需将完整的 `providers` 段移到用户的 `providers.yaml`，其余设置保留在原文件中；程序不会自动迁移或继续读取旧位置。MCP 可以独立放在 `mcp.yaml`。
+已有配置需将完整的 `providers` 段移到用户的 `providers.yaml`，其余设置保留在原文件中；程序不会自动迁移或继续读取旧位置。MCP 配置只能放在 `mcp.yaml`（个人 `~/.mewcode/mcp.yaml`，项目 `.mewcode/mcp.yaml` 和 `.mewcode/mcp.local.yaml`），格式为顶层 `version`、`default_policy`、`servers`；`config.yaml` 中出现 `mcp` 段会报错，需要手动移到同目录的 `mcp.yaml`。
 
 模型服务中的 `context_window` 以 tokens 为单位，省略或设为 `0` 时按以下顺序解析：服务端模型元数据、内置模型容量表、未知模型默认值 **256K tokens（262,144）**。手动填写正整数时优先使用该值，并跳过查询；已有模型容量表保持不变。
 
@@ -112,7 +112,7 @@ provider_models:
     model: gpt-4.1-mini
 ```
 
-项目设置仍需显式信任，且不能降低个人配置的沙箱限制或提高执行次数上限。从主目录启动时，个人 `config.yaml` 和 `mcp.yaml` 只作为用户配置加载一次。
+项目设置仍需显式信任，且不能降低个人配置的沙箱限制或提高执行次数上限。项目的 `mcp.yaml`、`mcp.local.yaml` 可以放宽 MCP 工具授权，因此与权限规则文件一样，内容变化后下次启动需要重新信任；`config.yaml` 中其他设置的修改不会撤销信任。从主目录启动时，个人 `config.yaml` 和 `mcp.yaml` 只作为用户配置加载一次。
 
 密钥推荐通过环境变量提供，避免在文件中保存明文密钥：
 

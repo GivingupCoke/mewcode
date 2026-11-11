@@ -18,8 +18,7 @@ def _write_user_config(home: Path, *, mcp: str = "", split_config) -> Path:
         "  - name: test\n"
         "    protocol: openai\n"
         "    base_url: https://api.example.invalid\n"
-        "    model: test\n"
-        + mcp,
+        "    model: test\n" + mcp,
         encoding="utf-8",
     )
     return path
@@ -95,10 +94,7 @@ def test_mcp_layers_load_user_then_project_shared_then_local(
     _write_user_config(home, split_config=split_config)
     _write_mcp(
         home / ".mewcode" / "mcp.yaml",
-        "version: 1\n"
-        "servers:\n"
-        "  user_server:\n"
-        "    command: user-mcp\n",
+        "version: 1\nservers:\n  user_server:\n    command: user-mcp\n",
     )
     _write_mcp(
         project / ".mewcode" / "mcp.yaml",
@@ -185,44 +181,28 @@ def test_project_local_mcp_yaml_overrides_project_shared_connection(
     assert config.mcp_servers[0].command == "local-mcp"
 
 
-def test_new_mcp_file_takes_precedence_over_legacy_mcp_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
+@pytest.mark.parametrize("with_mcp_file", [False, True], ids=["alone", "with-mcp-yaml"])
+def test_legacy_mcp_block_in_config_yaml_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config, with_mcp_file: bool
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_config(
-        home,
-        mcp=("mcp:\n  servers:\n    filesystem:\n      command: legacy-mcp\n"),
-        split_config=split_config,
+    _write_user_config(home, split_config=split_config)
+    # Written directly: split_config would move the section to mcp.yaml.
+    (home / ".mewcode" / "config.yaml").write_text(
+        "mcp:\n  servers:\n    filesystem:\n      command: legacy-mcp\n",
+        encoding="utf-8",
     )
-    _write_mcp(
-        home / ".mewcode" / "mcp.yaml",
-        "version: 1\nservers:\n  filesystem:\n    command: new-mcp\n",
-    )
+    if with_mcp_file:
+        _write_mcp(
+            home / ".mewcode" / "mcp.yaml",
+            "version: 1\nservers:\n  filesystem:\n    command: new-mcp\n",
+        )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
 
-    config = load_config(project_root=project)
-
-    assert [server.command for server in config.mcp_servers] == ["new-mcp"]
-
-
-def test_legacy_mcp_block_remains_compatible_without_new_mcp_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
-) -> None:
-    home = tmp_path / "home"
-    project = tmp_path / "project"
-    project.mkdir()
-    _write_user_config(
-        home,
-        mcp=("mcp:\n  servers:\n    filesystem:\n      command: legacy-mcp\n"),
-        split_config=split_config,
-    )
-    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
-
-    config = load_config(project_root=project)
-
-    assert [server.command for server in config.mcp_servers] == ["legacy-mcp"]
+    with pytest.raises(ConfigError, match="move the 'mcp' section from config.yaml to mcp.yaml"):
+        load_config(project_root=project)
 
 
 @pytest.mark.parametrize(

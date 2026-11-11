@@ -259,20 +259,20 @@ _MCP_APPROVALS = {"allow", "ask", "deny", "auto", "prompt"}
 _MCP_APPROVAL_ALIASES = {"auto": "allow", "prompt": "ask"}
 _MCP_POLICIES = {"cautious", "balanced", "service_hints"}
 _MCP_MIGRATION_EXAMPLE = (
-    "\nMigration example:\n"
-    "mcp:\n"
-    "  default_policy: cautious\n"
-    "  servers:\n"
-    "    filesystem:\n"
-    "      command: npx\n"
-    "      args: [-y, '@modelcontextprotocol/server-filesystem@2026.7.10', .]\n"
-    "      authorization:\n"
-    "        policy: balanced\n"
-    "        disabled_tools: [delete_file]\n"
-    "        tools:\n"
-    "          read_file: allow\n"
-    "          write_file: ask\n"
-    "          delete_file: deny"
+    "\nMigration example (.mewcode/mcp.yaml or ~/.mewcode/mcp.yaml):\n"
+    "version: 1\n"
+    "default_policy: cautious\n"
+    "servers:\n"
+    "  filesystem:\n"
+    "    command: npx\n"
+    "    args: [-y, '@modelcontextprotocol/server-filesystem@2026.7.10', .]\n"
+    "    authorization:\n"
+    "      policy: balanced\n"
+    "      disabled_tools: [delete_file]\n"
+    "      tools:\n"
+    "        read_file: allow\n"
+    "        write_file: ask\n"
+    "        delete_file: deny"
 )
 
 
@@ -407,75 +407,6 @@ def validate_mcp_policy(raw_policy: object, *, project_layer: bool = False) -> d
     }
 
 
-def validate_unified_mcp(raw_mcp: object, *, project_layer: bool = False) -> dict:
-    """Split the unified user-facing MCP block into runtime connection and policy data."""
-    if not isinstance(raw_mcp, dict):
-        raise ConfigError("'mcp' must be a mapping")
-    unknown_mcp_fields = set(raw_mcp) - {"default_policy", "servers"}
-    if unknown_mcp_fields:
-        name = sorted(unknown_mcp_fields)[0]
-        if name == "default_approval":
-            raise ConfigError(
-                "MCP 'default_approval' was removed; use 'default_policy: cautious'"
-                + _MCP_MIGRATION_EXAMPLE
-            )
-        raise ConfigError(f"MCP config has unknown field '{name}'")
-
-    raw_servers = raw_mcp.get("servers", {})
-    if not isinstance(raw_servers, dict):
-        raise ConfigError("'mcp.servers' must be a mapping")
-
-    connection_fields = {"command", "args", "url", "headers", "env"}
-    allowed_server_fields = connection_fields | {"authorization"}
-    connections: list[dict] = []
-    policy_servers: dict[str, object] = {}
-    declared_servers: list[str] = []
-
-    for server_name, raw_server in raw_servers.items():
-        if not isinstance(server_name, str) or not server_name:
-            raise ConfigError("MCP server names must be non-empty strings")
-        if not isinstance(raw_server, dict):
-            raise ConfigError(f"MCP server '{server_name}' must be a mapping")
-        unknown_server_fields = set(raw_server) - allowed_server_fields
-        if unknown_server_fields:
-            name = sorted(unknown_server_fields)[0]
-            raise ConfigError(
-                f"MCP server '{server_name}' has unknown field '{name}'"
-            )
-
-        declared_servers.append(server_name)
-        connection = {
-            name: value
-            for name, value in raw_server.items()
-            if name in connection_fields
-        }
-        if connection:
-            connections.extend(validate_mcp_servers({server_name: connection}))
-
-        if "authorization" in raw_server:
-            authorization = raw_server["authorization"]
-            if not isinstance(authorization, dict):
-                raise ConfigError(
-                    f"MCP server '{server_name}'.authorization must be a mapping"
-                )
-            policy_servers[server_name] = authorization
-        elif not connection:
-            raise ConfigError(
-                f"MCP server '{server_name}' must define a connection or authorization"
-            )
-
-    raw_policy: dict[str, object] = {"servers": policy_servers}
-    if "default_policy" in raw_mcp:
-        raw_policy["default_policy"] = raw_mcp["default_policy"]
-    policy = validate_mcp_policy(raw_policy, project_layer=project_layer)
-    return {
-        "servers": connections,
-        "policy": policy,
-        "policy_explicit": "default_policy" in raw_mcp or bool(policy_servers),
-        "declared_servers": declared_servers,
-    }
-
-
 _MCP_FILE_FIELDS = {"version", "default_policy", "servers"}
 _MCP_FILE_SERVER_FIELDS = {"command", "args", "url", "headers", "env", "authorization"}
 
@@ -499,6 +430,11 @@ def validate_mcp_file_structure(raw: object, *, project_layer: bool = False) -> 
             raise ConfigError(
                 "Standalone mcp.yaml must use top-level version/default_policy/servers; "
                 "do not nest the configuration under 'mcp'"
+            )
+        if name == "default_approval":
+            raise ConfigError(
+                "MCP 'default_approval' was removed; use 'default_policy: cautious'"
+                + _MCP_MIGRATION_EXAMPLE
             )
         raise ConfigError(
             f"MCP config has unknown top-level field '{name}'; "
@@ -682,16 +618,17 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
         )
 
     if "mcp" in raw:
-        unified_mcp = validate_unified_mcp(raw["mcp"], project_layer=project_layer)
-        mcp_servers = unified_mcp["servers"]
-        mcp_policy = unified_mcp["policy"]
-        mcp_policy_explicit = unified_mcp["policy_explicit"]
-        mcp_declared_servers = unified_mcp["declared_servers"]
-    else:
-        mcp_servers = []
-        mcp_policy = validate_mcp_policy(None)
-        mcp_policy_explicit = False
-        mcp_declared_servers = []
+        # MCP connections and authorization live only in mcp.yaml, so every
+        # change to them is covered by the project trust check for that file.
+        raise ConfigError(
+            "move the 'mcp' section from config.yaml to mcp.yaml next to it "
+            "(top-level version/default_policy/servers); config.yaml no longer "
+            "reads MCP settings" + _MCP_MIGRATION_EXAMPLE
+        )
+    mcp_servers: list[dict] = []
+    mcp_policy = validate_mcp_policy(None)
+    mcp_policy_explicit = False
+    mcp_declared_servers: list[str] = []
 
     return {
         "provider_models": (

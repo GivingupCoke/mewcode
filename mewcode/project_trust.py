@@ -47,9 +47,16 @@ _TRUST_GLOBS = (
 
 
 def _is_permission_rule_surface(name: str) -> bool:
+    """Surfaces whose content grants permissions; any change revokes trust.
+
+    MCP files can auto-allow tools or relax a server's approval policy, which
+    is as powerful as a permission rule.  config.yaml no longer carries MCP
+    settings, so its other changes keep the existing trust decision.
+    """
     return name in {
         ".mewcode/rules.yaml", ".mewcode/rules.local.yaml",
         ".mewcode/permissions.yaml", ".mewcode/permissions.local.yaml",
+        ".mewcode/mcp.yaml", ".mewcode/mcp.local.yaml",
     } or (name.startswith(".mewcode/rules/") and name.endswith(".rules"))
 
 
@@ -167,8 +174,9 @@ class ProjectTrustStore:
             name: value for name, value in record.files.items()
             if _is_permission_rule_surface(name)
         }
-        # Config identity trust is retained. Permission rules require approval
-        # for their actual contents, including after a full-access session.
+        # Config identity trust is retained. Permission rules and MCP files
+        # require approval for their actual contents, including after a
+        # full-access session.
         return current_rules == previous_rules
 
     def changes(self, project_root: str | Path) -> list[str]:

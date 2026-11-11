@@ -89,7 +89,6 @@ def test_load_config_parses_service_level_authorization(
         "      command: npx\n"
         "      args: ['-y', '@modelcontextprotocol/server-filesystem@2026.7.10', '.']\n"
         "      authorization:\n"
-        "        trusted: true\n"
         "        policy: balanced\n"
         "        enabled_tools: [read_file, list_directory, write_file]\n"
         "        disabled_tools: [delete_file]\n"
@@ -234,11 +233,11 @@ def test_layered_config_replaces_enabled_tools_and_merges_tool_overrides(
         "        tools:\n          read_file: auto\n          write_file: prompt\n",
         encoding="utf-8",
     )
-    project_config.write_text(
-        "mcp:\n  servers:\n    filesystem:\n      authorization:\n"
-        "        enabled_tools: [read_file]\n"
-        "        disabled_tools: [move_file]\n"
-        "        tools:\n          write_file: deny\n",
+    project_config.with_name("mcp.yaml").write_text(
+        "version: 1\nservers:\n  filesystem:\n    authorization:\n"
+        "      enabled_tools: [read_file]\n"
+        "      disabled_tools: [move_file]\n"
+        "      tools:\n        write_file: deny\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("mewcode.config.Path.home", lambda: home)

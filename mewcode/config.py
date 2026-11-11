@@ -218,7 +218,6 @@ def _load_single_file(
     *,
     security_root: Path | None = None,
     project_layer: bool = False,
-    include_mcp: bool = True,
     mcp_connection_source: str = _MCP_CONNECTION_SOURCE_USER,
 ) -> AppConfig:
     try:
@@ -229,14 +228,7 @@ def _load_single_file(
     except yaml.YAMLError as e:
         raise ConfigError(f"Failed to parse config {path}: {e}") from e
 
-    validation_raw = raw
-    if not include_mcp and isinstance(raw, dict):
-        # A sibling standalone mcp.yaml is authoritative for this config
-        # layer.  Keep validating all other fields (including removed legacy
-        # mcp_servers/mcp_policy sections) instead of silently accepting an
-        # unrelated old schema.
-        validation_raw = {key: value for key, value in raw.items() if key != "mcp"}
-    validated = validate_config_structure(validation_raw, project_layer=project_layer)
+    validated = validate_config_structure(raw, project_layer=project_layer)
 
     mcp_servers = [
         MCPServerConfig(
@@ -671,7 +663,6 @@ def load_config(
         config = _load_single_file(
             path,
             security_root=security_root,
-            include_mcp=not has_standalone_mcp,
             mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
         )
         if has_standalone_mcp:
@@ -764,7 +755,6 @@ def load_config(
                 config_path,
                 security_root=security_root,
                 project_layer=project_layer,
-                include_mcp=not has_standalone_mcp,
                 mcp_connection_source=mcp_connection_source,
             )
             if has_config
