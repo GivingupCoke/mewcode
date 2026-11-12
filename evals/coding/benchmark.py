@@ -22,6 +22,7 @@ DATASET = "SWE-bench/SWE-bench_Verified"
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 HEX_COMMIT = re.compile(r"[0-9a-f]{40}")
 INSTANCE_ID = re.compile(r"[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+-\d+")
+RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 
 
 def write_json(path: Path, value) -> None:
@@ -630,6 +631,19 @@ def _build_parser() -> argparse.ArgumentParser:
     grading.add_argument(
         "--python", default=sys.executable, help="Python with swebench installed"
     )
+    reporting = commands.add_parser(
+        "report", help="merge official grading into results, Bad Cases and cost"
+    )
+    reporting.add_argument(
+        "--run-dir", type=Path, required=True, help="output directory of `run`"
+    )
+    reporting.add_argument(
+        "--run-id", required=True, help="the run ID passed to `grade`"
+    )
+    for name in ("input", "cache-hit", "cache-write", "output"):
+        reporting.add_argument(
+            f"--price-{name}", type=float, help="USD per million tokens"
+        )
     for command in (running, grading):
         command.add_argument("--prepared", type=Path, required=True)
         command.add_argument("--split", choices=("debug", "test"), default="debug")
@@ -637,6 +651,37 @@ def _build_parser() -> argparse.ArgumentParser:
             "--execute", action="store_true", help="actually execute this stage"
         )
     return parser
+
+
+def _report_command(args) -> int:
+    from evals.coding import report
+
+    if not RUN_ID.fullmatch(args.run_id):
+        raise ValueError("run ID may only contain letters, digits, '.', '_' and '-'")
+    core = (args.price_input, args.price_cache_hit, args.price_output)
+    if any(value is not None for value in core) and None in core:
+        raise ValueError(
+            "--price-input, --price-cache-hit and --price-output must be given together"
+        )
+    if None in core and args.price_cache_write is not None:
+        raise ValueError("--price-cache-write needs the other three prices")
+    if any(
+        value is not None and value < 0 for value in (*core, args.price_cache_write)
+    ):
+        raise ValueError("prices must not be negative")
+    prices = (
+        None
+        if None in core
+        else report.Prices(
+            input=args.price_input,
+            cache_hit=args.price_cache_hit,
+            output=args.price_output,
+            cache_write=args.price_cache_write,
+        )
+    )
+    result = report.write_report(args.run_dir.resolve(), args.run_id, prices=prices)
+    print(json.dumps(result["summary"], ensure_ascii=False, indent=2))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -659,6 +704,8 @@ def main(argv=None) -> int:
                 )
             )
             return 0
+        if args.command == "report":
+            return _report_command(args)
         prepared = args.prepared.resolve()
         manifest = load_manifest(prepared)
         tasks = list(selected(manifest, args.split))
@@ -702,6 +749,14 @@ def main(argv=None) -> int:
                 or summary["statuses"].get("event_log_error", 0) > 0
                 or summary.get("cleanup_errors", 0) > 0
             )
+        if not RUN_ID.fullmatch(args.run_id):
+            raise ValueError(
+                "run ID may only contain letters, digits, '.', '_' and '-'"
+            )
+        predictions = args.predictions.resolve()
+        # The grader writes logs/run_evaluation/... relative to its working
+        # directory; pin it to the run directory so `report` can find them.
+        run_dir = predictions.parent
         command = [
             args.python,
             "-m",
@@ -709,17 +764,23 @@ def main(argv=None) -> int:
             "--dataset_name",
             str(prepared / "evaluation.jsonl"),
             "--predictions_path",
-            str(args.predictions.resolve()),
+            str(predictions),
             "--run_id",
             args.run_id,
             "--max_workers",
             "1",
+            "--report_dir",
+            str(run_dir),
             "--instance_ids",
             *(task["instance_id"] for task in tasks),
         ]
         if args.execute:
-            return subprocess.run(command, check=False).returncode
-        print(json.dumps({"execute": False, "command": command}, indent=2))
+            return subprocess.run(command, check=False, cwd=run_dir).returncode
+        print(
+            json.dumps(
+                {"execute": False, "cwd": str(run_dir), "command": command}, indent=2
+            )
+        )
         return 0
     except (
         OSError,

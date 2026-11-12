@@ -114,22 +114,59 @@ with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
   --run-id mewcode-debug-01
 ```
 
-后续执行评分时追加 `--execute`。换补丁或重跑时使用新的 `run-id`，避免复用官方评分缓存。应保留官方 `report.json`、`test_output.txt` 与执行日志，单独检查环境错误。报告固定 30 题结果时分母保持为 30，同时列出环境失败和其他失败数量。
+后续执行评分时追加 `--execute`。评分程序固定在 `predictions.jsonl` 所在的运行目录中执行，官方的每题结果写到该目录的 `logs/run_evaluation/<run-id>/<模型名>/<题号>/report.json`，汇总报告也写在该目录。换补丁或重跑时使用新的 `run-id`，避免复用官方评分缓存。应保留官方 `report.json`、`test_output.txt` 与执行日志，单独检查环境错误。
+
+## 5. 汇总成功率、Bad Case 与费用
+
+官方评分完成后，用同一个 `run-id` 合并结果：
+
+```bash
+.venv/bin/python -m evals.coding.benchmark report \
+  --run-dir /root/mewcode-evals/coding/debug-run-01 \
+  --run-id mewcode-debug-01 \
+  --price-input 1.0 --price-cache-hit 0.1 --price-output 4.0
+```
+
+价格单位为美元/百万 Token，按运行时服务的实际价目表填写，示例数字仅作格式说明。三个价格需同时提供；`--price-cache-write` 可选，未提供时按输入价格计算。没有价格时费用为 `null`。
+
+输出 `results.<run-id>.json`（完整数据）和 `report.<run-id>.md`（可读报告）。
+
+- **成功率**：成功题数 ÷ 计划题数。成功只以官方 `resolved` 为准；未执行、环境错误、缺少评分的题都留在分母中，并单独统计“非 Agent 原因失败”。
+- **结果分类**：每道计划题只归入一类，按以下顺序判定：
+
+| 分类 | 含义 |
+| --- | --- |
+| `resolved` | 官方判定解决，即使 Agent 进程以错误结束 |
+| `not_attempted` | 没有执行记录 |
+| `environment_error` / `event_log_error` / `cancelled` | 执行环境、事件日志或人工取消导致 |
+| `timeout` | 超过任务时间上限 |
+| `model_call_limit` | 达到模型调用次数上限 |
+| `agent_error` | 模型服务或运行时报错 |
+| `empty_patch` | 正常结束但没有代码改动 |
+| `grading_missing` / `grading_error` / `grading_infra_failure` | 缺少官方结果、结果无效或评分环境故障 |
+| `patch_apply_failed` | 补丁无法应用到原始代码 |
+| `regression` | 目标测试通过，但原有测试被改坏 |
+| `tests_failed` | 目标测试未通过 |
+
+- **诊断信号**（从主 Agent 事件日志计算）：工具调用数与报错率、同一工具同样参数的最多调用次数与最长连续次数、上下文压缩次数、重试次数、派生子 Agent 次数和错误信息。事件日志里的工具参数有长度截断，重复次数可能把只在截断部分不同的调用算成相同。
+- **耗时**：Agent 执行耗时的中位数、平均值和最大值，不含镜像构建。
 
 ## 指标范围
 
-- 当前事件日志的模型用量范围为主 Agent。题目提示要求主 Agent 执行，若实际派生子 Agent，其模型用量仍需额外汇总。
+- 当前事件日志的模型用量范围为主 Agent，子 Agent 的模型调用不写入该日志。题目提示要求主 Agent 执行；派生过子 Agent（`Agent`、`TeamCreate`）或日志不完整的题标记为 `usage_complete: false`，汇总报告其题数，这些题的 Token 与费用偏低。
 - 缺失日志的用量为 `null`。汇总同时报告 `tasks_with_usage`，部分日志的数字只能作为已记录用量。
-- 费用字段保留为 `null`，费用应结合运行时服务价目表与缓存用量另行计算。
+- `run` 产生的 `summary.json` 不含费用与成功率；两者由 `report` 根据官方结果和显式价格生成。
 - SWE-bench 主要验证缺陷修复。功能开发、上下文压缩和中断恢复需要相应任务及单项对照，后续分别建立。
 - 首轮 5 题用于调通，30 题在配置冻结后用于最终报告。输出应标明“Verified 固定 30 题子集”。
 
 ## 离线验证
 
 ```bash
-.venv/bin/python -m pytest tests/test_coding_eval.py tests/test_events_jsonl.py -q
+.venv/bin/python -m pytest tests/test_coding_eval.py tests/test_coding_eval_report.py tests/test_events_jsonl.py -q
 .venv/bin/python -m ruff check evals/coding
 ```
+
+`test_coding_eval_report.py` 使用按 `swebench` 5.0.2 格式合成的官方每题报告，检查结果合并、计划题分母、缺失和无效评分、全部结果分类、价格参数、子 Agent 用量标记、重复调用统计以及评分程序的工作目录。
 
 测试使用合成任务、本地 Git 仓库和模拟 Docker 返回值，检查命令入口、数据隔离、漂移校验、完整补丁、超时清理、失败题保留和统计口径。补丁测试覆盖被忽略的已跟踪文件，以及带空格、换行、方括号和前导连字符的文件名；异常测试覆盖截断的 UTF-8 日志、清理失败和命令退出码。
 
