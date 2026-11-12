@@ -498,7 +498,7 @@ class TestSkillExecutorForkLifecycle:
             async def close(self, status="completed"):
                 self.close_status = status
 
-        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        executor = SkillExecutor(parent, "anthropic")
         with patch(
             "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
         ):
@@ -548,7 +548,7 @@ class TestSkillExecutorForkLifecycle:
             async def close(self, status="completed"):
                 self.close_status = status
 
-        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        executor = SkillExecutor(parent, "anthropic")
         with patch(
             "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
         ):
@@ -572,7 +572,7 @@ class TestSkillExecutorForkLifecycle:
             async def close(self, status="completed"):
                 self.close_status = status
 
-        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        executor = SkillExecutor(parent, "anthropic")
         with patch(
             "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
         ), pytest.raises(asyncio.CancelledError):
@@ -596,7 +596,7 @@ class TestSkillExecutorForkLifecycle:
             async def close(self, status="completed"):
                 self.close_status = status
 
-        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        executor = SkillExecutor(parent, "anthropic")
         with patch(
             "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
         ), pytest.raises(RuntimeError, match="fork failed"):
@@ -619,7 +619,7 @@ class TestSkillExecutorForkLifecycle:
             async def close(self, status="completed"):
                 self.close_status = status
 
-        executor = SkillExecutor(parent, MagicMock(), "anthropic")
+        executor = SkillExecutor(parent, "anthropic")
         with patch(
             "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent
         ):

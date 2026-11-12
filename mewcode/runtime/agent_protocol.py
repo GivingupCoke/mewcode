@@ -12,7 +12,6 @@ from mewcode.runtime.events import RuntimeEvent
 
 class RuntimeAgent(Protocol):
     model: Any
-    client: Any
     registry: Any
     protocol: str
     session_id: str

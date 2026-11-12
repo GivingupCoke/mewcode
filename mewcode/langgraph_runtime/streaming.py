@@ -423,6 +423,9 @@ def _stop_reason_from_metadata(metadata: Mapping[str, Any]) -> str | None:
         details = metadata.get("incomplete_details")
         if isinstance(details, Mapping):
             raw_stop = details.get("reason")
+    if raw_stop is None and metadata.get("status") == "completed":
+        # The Responses API reports a finished response only through status.
+        raw_stop = "completed"
     if raw_stop is None:
         return None
     return _normalize_stop_reason(raw_stop)

@@ -27,7 +27,6 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
-from mewcode.client import LLMClient
 from mewcode.validator import DEFAULT_CONTEXT_WINDOW
 from mewcode.context import (
     CompactCircuitBreaker,
@@ -149,7 +148,6 @@ class LangChainRuntimeAgent:
         model: Any = None,
         registry: ToolRegistry,
         protocol: str,
-        client: LLMClient | None = None,
         work_dir: str = ".",
         max_iterations: int = 50,
         permission_checker: PermissionChecker | None = None,
@@ -164,7 +162,6 @@ class LangChainRuntimeAgent:
         session_id: str | None = None,
     ) -> None:
         self.model = model
-        self.client = client
         self.registry = registry
         self.protocol = protocol
         self.work_dir = str(Path(work_dir).expanduser().resolve(strict=False))
@@ -1063,11 +1060,11 @@ class LangChainRuntimeAgent:
     async def manual_compact(
         self, conversation: ConversationManager, focus: str = ""
     ) -> CompactNotification | ErrorEvent:
-        if self.client is None:
-            return ErrorEvent("压缩失败：当前运行时没有摘要模型客户端")
+        if self.model is None:
+            return ErrorEvent("压缩失败：当前运行时没有模型")
         result = await auto_compact(
             conversation,
-            self.client,
+            self.model,
             self.context_window,
             self.session_dir,
             protocol=self.protocol,
@@ -1093,7 +1090,7 @@ class LangChainRuntimeAgent:
     async def _compact_before_model(
         self, messages: Sequence[BaseMessage]
     ) -> ModelCompaction | None:
-        if self.client is None:
+        if self.model is None:
             return None
         conversation, _ = langchain_messages_to_conversation(messages)
         for index in range(len(messages) - 1, -1, -1):
@@ -1114,7 +1111,7 @@ class LangChainRuntimeAgent:
             break
         result = await auto_compact(
             conversation,
-            self.client,
+            self.model,
             self.context_window,
             self.session_dir,
             protocol=self.protocol,
@@ -1498,15 +1495,15 @@ class LangChainRuntimeAgent:
     def schedule_memory_extraction(
         self, conversation: ConversationManager
     ) -> Any | None:
-        if self.memory_manager is None or self.client is None:
+        if self.memory_manager is None or self.model is None:
             return None
         memory_manager = self.memory_manager
-        client = self.client
+        model = self.model
         snapshot = copy.deepcopy(conversation)
         session_id = self.session_id
         return self.task_supervisor.start(
             lambda: memory_manager.extract(
-                client,
+                model,
                 snapshot,
                 self.protocol,
                 session_id=session_id,
@@ -1518,10 +1515,10 @@ class LangChainRuntimeAgent:
         )
 
     async def _extract_memories(self, conversation: ConversationManager) -> None:
-        if self.memory_manager is None or self.client is None:
+        if self.memory_manager is None or self.model is None:
             return
         await self.memory_manager.extract(
-            self.client,
+            self.model,
             conversation,
             self.protocol,
             session_id=self.session_id,

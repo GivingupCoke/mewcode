@@ -10,7 +10,7 @@ import anthropic._base_client as anthropic_base
 from openai import AsyncOpenAI
 import pytest
 
-from mewcode.client import resolve_context_window
+from mewcode.model_metadata import resolve_context_window
 from mewcode.config import ProviderConfig
 
 
@@ -61,7 +61,7 @@ async def _resolve(monkeypatch, provider, handler):
     sdk = sdk_class(
         api_key=provider.api_key, base_url=provider.base_url, http_client=http
     )
-    monkeypatch.setattr(f"mewcode.client.{sdk_class.__name__}", lambda **kwargs: sdk)
+    monkeypatch.setattr(f"mewcode.model_metadata.{sdk_class.__name__}", lambda **kwargs: sdk)
     try:
         await resolve_context_window(provider)
         assert http.is_closed
@@ -182,7 +182,7 @@ async def test_malformed_listing_falls_back(monkeypatch, openai_provider, payloa
 
 @pytest.mark.asyncio
 async def test_total_discovery_timeout_and_cleanup(monkeypatch, openai_provider):
-    monkeypatch.setattr("mewcode.client.MODEL_FETCH_TIMEOUT", 0.03)
+    monkeypatch.setattr("mewcode.model_metadata.MODEL_FETCH_TIMEOUT", 0.03)
 
     async def handler(request):
         if request.url.path != "/v1/models":
@@ -209,8 +209,11 @@ async def test_cancellation_propagates_and_closes_client(monkeypatch, openai_pro
     from unittest.mock import AsyncMock
 
     client = AsyncMock()
-    client.fetch_model_context_window.side_effect = asyncio.CancelledError
-    monkeypatch.setattr("mewcode.client.create_client", lambda config: client)
+    monkeypatch.setattr("mewcode.model_metadata.AsyncOpenAI", lambda **kwargs: client)
+    monkeypatch.setattr(
+        "mewcode.model_metadata._fetch_openai_context_window",
+        AsyncMock(side_effect=asyncio.CancelledError),
+    )
     with pytest.raises(asyncio.CancelledError):
         await resolve_context_window(openai_provider)
     client.close.assert_awaited_once()

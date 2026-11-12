@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from mewcode.agents.parser import AgentDef
     from mewcode.agents.task_manager import TaskManager
     from mewcode.agents.trace import TraceManager
-    from mewcode.client import LLMClient
     from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
@@ -307,7 +306,6 @@ class AgentTool(Tool[AgentToolParams]):
 
         # 选择 LLM 客户端
         selected_provider = self._resolve_provider(p, definition)
-        client = self._select_llm(p, definition)
 
         # 判断是否后台运行：调用参数显式指定时覆盖角色默认值。
         is_background = (
@@ -389,7 +387,6 @@ class AgentTool(Tool[AgentToolParams]):
         # 创建子 agent
         sub_agent = LangChainRuntimeAgent(
             model=self._select_langchain_model(p, definition),
-            client=client,
             registry=filtered_registry,
             protocol=getattr(selected_provider, "protocol", self._parent_agent.protocol),
             work_dir=self._parent_agent.work_dir,
@@ -697,7 +694,6 @@ class AgentTool(Tool[AgentToolParams]):
 
         # 3. 选择 LLM
         selected_provider = self._resolve_provider(p, definition)
-        client = self._select_llm(p, definition)
 
         # 5. 构建队友的工具集
         trace_node = self._trace_manager.create(
@@ -841,7 +837,6 @@ class AgentTool(Tool[AgentToolParams]):
 
         sub_agent = LangChainRuntimeAgent(
             model=self._select_langchain_model(p, definition),
-            client=client,
             registry=teammate_registry,
             protocol=getattr(selected_provider, "protocol", self._parent_agent.protocol),
             work_dir=wt.path,
@@ -876,15 +871,12 @@ class AgentTool(Tool[AgentToolParams]):
             name=teammate_name,
             agent_id=agent_id,
             agent_type=definition.agent_type,
-            model=getattr(
-                client,
-                "model",
-                p.model
-                or (
-                    definition.model
-                    if definition.model != "inherit"
-                    else getattr(self._provider_config, "model", "")
-                ),
+            model=self._effective_model(p, definition, selected_provider)
+            or p.model
+            or (
+                definition.model
+                if definition.model != "inherit"
+                else getattr(self._provider_config, "model", "")
             ),
             worktree_path=wt.path,
             backend_type=backend.value,
@@ -1299,24 +1291,6 @@ class AgentTool(Tool[AgentToolParams]):
             working_directory=str(Path(work_dir).expanduser().resolve(strict=False)),
         )
 
-    def _select_llm(
-        self,
-        params: AgentToolParams,
-        definition: AgentDef,
-    ) -> LLMClient:
-        provider = self._resolve_provider(params, definition)
-        model = self._effective_model(params, definition, provider)
-        if (
-            provider is not None
-            and provider is self._provider_config
-            and model == provider.model
-        ):
-            return self._parent_agent.client
-        client = self._create_client_for_provider(provider, model)
-        if client is not None:
-            return client
-        return self._parent_agent.client
-
     async def _execute_with_worktree(
         self,
         p: AgentToolParams,
@@ -1412,7 +1386,6 @@ class AgentTool(Tool[AgentToolParams]):
         notice = build_worktree_notice(self._parent_agent.work_dir, wt.path)
         task = notice + "\n\n" + p.prompt
         selected_provider = self._resolve_provider(p, definition)
-        client = self._select_llm(p, definition)
         base_registry = (
             getattr(self._parent_agent, "_full_registry", None)
             or self._parent_agent.registry
@@ -1496,7 +1469,6 @@ class AgentTool(Tool[AgentToolParams]):
         )
         sub_agent = LangChainRuntimeAgent(
             model=self._select_langchain_model(p, definition),
-            client=client,
             registry=filtered_registry,
             protocol=getattr(selected_provider, "protocol", self._parent_agent.protocol),
             work_dir=wt.path,
@@ -1617,22 +1589,6 @@ class AgentTool(Tool[AgentToolParams]):
         if requested not in _INHERITED_MODEL_ALIASES:
             return requested
         return getattr(provider, "model", "") if provider is not None else ""
-
-    def _create_client_for_provider(self, provider: Any, model: str) -> LLMClient | None:
-        if provider is None:
-            return None
-
-        from mewcode.client import create_client
-        config = replace(
-            provider,
-            name=f"sub-{provider.name}-{model}",
-            model=model,
-            _fetched_context_window=0,
-        )
-        try:
-            return create_client(config)
-        except Exception:
-            return None
 
     def _select_langchain_model(self, params: AgentToolParams, definition: Any) -> Any:
         provider = self._resolve_provider(params, definition)

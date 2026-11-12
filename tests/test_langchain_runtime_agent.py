@@ -42,7 +42,7 @@ from mewcode.runtime.events import (
     UsageEvent,
 )
 from mewcode.tools import ToolRegistry
-from mewcode.tools.base import StreamEnd, TextDelta, Tool, ToolResult
+from mewcode.tools.base import Tool, ToolResult
 
 
 class _Params(BaseModel):
@@ -840,7 +840,6 @@ async def test_successful_fifth_loop_schedules_memory_extraction() -> None:
 
     runtime = LangChainRuntimeAgent(
         model=_AnswerModel(),
-        client=object(),  # type: ignore[arg-type]
         registry=ToolRegistry(),
         protocol="anthropic",
         checkpointer=InMemorySaver(),
@@ -1591,7 +1590,6 @@ async def test_run_auto_compacts_and_persists_compacted_history(monkeypatch) -> 
     monkeypatch.setattr("mewcode.langgraph_runtime.agent.auto_compact", compact)
     runtime = LangChainRuntimeAgent(
         model=_AnswerModel(),
-        client=object(),  # type: ignore[arg-type]
         registry=ToolRegistry(),
         protocol="anthropic",
         checkpointer=InMemorySaver(),
@@ -1620,9 +1618,17 @@ async def test_run_auto_compacts_before_later_model_call_in_same_graph_run(
         def __init__(self) -> None:
             super().__init__()
             self.requests: list[list[str]] = []
+            self.summary_calls = 0
 
         async def ainvoke(self, messages, **kwargs):
             del kwargs
+            if any("生成结构化摘要" in str(message.content) for message in messages):
+                # Compaction uses the same model as the agent loop.
+                self.summary_calls += 1
+                return AIMessage(
+                    content="<summary>MID-RUN SUMMARY</summary>",
+                    response_metadata={"stop_reason": "end_turn"},
+                )
             self.invocations += 1
             self.requests.append([str(message.content) for message in messages])
             if self.invocations == 1:
@@ -1638,28 +1644,12 @@ async def test_run_auto_compacts_before_later_model_call_in_same_graph_run(
                 usage_metadata=_usage(input_tokens=2_000, output_tokens=50),
             )
 
-    class _SummaryClient:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def stream(self, conversation, system=""):
-            del conversation, system
-            self.calls += 1
-            yield TextDelta(text="<summary>MID-RUN SUMMARY</summary>")
-            yield StreamEnd(
-                stop_reason="end_turn",
-                input_tokens=100,
-                output_tokens=20,
-            )
-
     calls: list[int] = []
     registry = ToolRegistry()
     registry.register(_Tool(calls))
     model = _LoopModel()
-    summary_client = _SummaryClient()
     runtime = LangChainRuntimeAgent(
         model=model,
-        client=summary_client,  # type: ignore[arg-type]
         registry=registry,
         protocol="anthropic",
         context_window=40_000,
@@ -1686,7 +1676,7 @@ async def test_run_auto_compacts_before_later_model_call_in_same_graph_run(
 
     assert calls == [3]
     assert model.invocations == 2
-    assert summary_client.calls == 1
+    assert model.summary_calls == 1
     assert any(isinstance(event, CompactNotification) for event in events)
     assert any("MID-RUN SUMMARY" in item for item in model.requests[1])
     assert not any("OLD_USER_0" in item for item in model.requests[1])

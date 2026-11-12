@@ -265,36 +265,22 @@ def test_anthropic_clients_keep_per_phase_stream_timeouts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_direct_anthropic_client_streams_a_real_request(
+async def test_side_task_text_call_reads_anthropic_stop_reason(
     local_anthropic_server,
 ) -> None:
-    """The compaction and memory client shares the Anthropic HTTP stack."""
-    from mewcode.client import AnthropicClient
-    from mewcode.conversation import ConversationManager
-    from mewcode.tools.base import StreamEnd, TextDelta
+    """Compaction and memory calls use the same Anthropic chat model."""
+    from mewcode.conversation import Message
+    from mewcode.langgraph_runtime.text_call import complete_text
 
     base_url, requests = local_anthropic_server
-    client = AnthropicClient(
+    chat_model = create_langchain_chat_model(
         _provider("anthropic", model="claude-sonnet-4-6", base_url=base_url)
     )
-    conversation = ConversationManager()
-    conversation.add_user_message("hi")
 
-    try:
-        events = [event async for event in client.stream(conversation)]
-    finally:
-        await client._client.close()
-
-    assert "".join(e.text for e in events if isinstance(e, TextDelta)) == "hello from local"
-    assert any(isinstance(e, StreamEnd) for e in events)
-    assert requests == ["/v1/messages"]
-    import anthropic
-
-    timeout = client._client.timeout
-    assert isinstance(timeout, anthropic.Timeout)
-    assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (
-        10.0,
-        None,
-        30.0,
-        30.0,
+    result = await complete_text(
+        chat_model, [Message(role="user", content="hi")], system="总结"
     )
+
+    assert result.text == "hello from local"
+    assert result.complete is True
+    assert requests == ["/v1/messages"]

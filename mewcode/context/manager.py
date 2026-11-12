@@ -925,7 +925,7 @@ class CompactCircuitBreaker:
 
 async def auto_compact(
     conversation: ConversationManager,
-    client: Any,
+    model: Any,
     context_window: int,
     session_dir: Path,
     protocol: str = "anthropic",
@@ -971,68 +971,47 @@ async def auto_compact(
             + normalized_focus
         )
 
-    summary_conv = ConversationManager()
-    summary_conv.history = [
-        Message(role="user", content=summary_prompt),
-    ]
+    from mewcode.langgraph_runtime.text_call import TextCompletion, complete_text
+
+    summary_history = [Message(role="user", content=summary_prompt)]
     # 只摘要前缀；保留的尾部在下面重建时原样拼回。
-    for msg in to_summarize:
-        summary_conv.history.append(msg)
-    summary_conv.history.append(
+    summary_history.extend(to_summarize)
+    summary_history.append(
         Message(role="user", content="请根据以上对话生成结构化摘要。记住：不要调用任何工具。")
     )
 
     max_retries = 3
-    llm_output: str | None = None
-    llm_stop_reason: str | None = None
-    llm_stream_finished = False
+    completion: TextCompletion | None = None
 
     for attempt in range(max_retries):
         try:
-            from mewcode.tools.base import StreamEnd, TextDelta
-
-            collected_text = ""
-            stop_reason: str | None = None
-            stream_finished = False
-            async for event in client.stream(summary_conv, system=summary_prompt):
-                if isinstance(event, TextDelta):
-                    collected_text += event.text
-                elif isinstance(event, StreamEnd):
-                    stop_reason = event.stop_reason
-                    stream_finished = True
-            llm_output = collected_text
-            llm_stop_reason = stop_reason
-            llm_stream_finished = stream_finished
+            completion = await complete_text(
+                model, summary_history, system=summary_prompt
+            )
             break
 
         except Exception as e:
             if _is_prompt_too_long_error(e):
-                groups = _group_messages_by_turn(summary_conv.history[1:-1])
+                groups = _group_messages_by_turn(summary_history[1:-1])
                 drop_count = max(1, len(groups) // 5)
                 remaining = groups[drop_count:]
-                summary_conv.history = (
-                    [summary_conv.history[0]]
+                summary_history = (
+                    [summary_history[0]]
                     + [m for g in remaining for m in g]
-                    + [summary_conv.history[-1]]
+                    + [summary_history[-1]]
                 )
                 continue
             if breaker is not None:
                 breaker.record_failure()
             return f"摘要生成失败: {e}"
 
-    if llm_output is None:
+    if completion is None:
         if breaker is not None:
             breaker.record_failure()
         return "摘要生成失败：多次重试后仍超出上下文限制"
 
-    summary = extract_summary(llm_output).strip()
-    truncated_reasons = {"max_tokens", "max_output_tokens", "length"}
-    complete_reasons = {"end_turn", "stop", "completed"}
-    if not llm_stream_finished:
-        if breaker is not None:
-            breaker.record_failure()
-        return "摘要生成失败：响应未正常结束，原历史已保留"
-    if llm_stop_reason in truncated_reasons:
+    summary = extract_summary(completion.text).strip()
+    if completion.truncated:
         if breaker is not None:
             breaker.record_failure()
         return "摘要生成失败：输出被截断，原历史已保留"
@@ -1040,7 +1019,7 @@ async def auto_compact(
         if breaker is not None:
             breaker.record_failure()
         return "摘要生成失败：摘要为空，原历史已保留"
-    if llm_stop_reason not in complete_reasons:
+    if not completion.complete:
         if breaker is not None:
             breaker.record_failure()
         return "摘要生成失败：响应未完整结束，原历史已保留"

@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from runtime_support import ScriptedChatModel
 
 from mewcode.context.manager import (
     AGGREGATE_CHAR_LIMIT,
@@ -636,7 +637,7 @@ class _SummaryClient:
         self.summary_body = summary_body
         self.summarized_history: list[Message] | None = None
 
-    async def stream(self, conversation, system=""):
+    async def stream(self, conversation, system="", tools=None):
         from mewcode.tools.base import StreamEnd, TextDelta
 
         # 快照记录交给摘要器的内容（不含编排器额外添加的开头 prompt
@@ -651,7 +652,7 @@ class _IncompleteSummaryClient:
         self.text = text
         self.stop_reason = stop_reason
 
-    async def stream(self, conversation, system=""):
+    async def stream(self, conversation, system="", tools=None):
         from mewcode.tools.base import StreamEnd, TextDelta
 
         del conversation, system
@@ -688,8 +689,8 @@ class TestAutoCompactKeepRecent:
                 "输出被截断",
             ),
             (
-                _IncompleteSummaryClient("<summary>NO STREAM END</summary>", None),
-                "响应未正常结束",
+                _IncompleteSummaryClient("<summary>NO STOP REASON</summary>", None),
+                "响应未完整结束",
             ),
         ],
     )
@@ -711,7 +712,7 @@ class TestAutoCompactKeepRecent:
 
         result = await auto_compact(
             conv,
-            client,
+            ScriptedChatModel(client),
             context_window=200_000,
             session_dir=tmp_path,
             breaker=breaker,
@@ -740,7 +741,6 @@ class TestAutoCompactKeepRecent:
     async def test_summary_overflow_drops_oldest_turns_and_retries(
         self, tmp_path: Path, overflow_message: str
     ) -> None:
-        from mewcode.client import LLMError
         from mewcode.context.manager import CompactEvent
 
         class _OverflowOnceClient(_SummaryClient):
@@ -748,10 +748,10 @@ class TestAutoCompactKeepRecent:
                 super().__init__()
                 self.history_sizes: list[int] = []
 
-            async def stream(self, conversation, system=""):
+            async def stream(self, conversation, system="", tools=None):
                 self.history_sizes.append(len(conversation.history))
                 if len(self.history_sizes) == 1:
-                    raise LLMError(overflow_message)
+                    raise RuntimeError(overflow_message)
                 async for event in super().stream(conversation, system):
                     yield event
 
@@ -760,7 +760,7 @@ class TestAutoCompactKeepRecent:
         client = _OverflowOnceClient()
 
         result = await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         assert isinstance(result, CompactEvent)
@@ -770,14 +770,12 @@ class TestAutoCompactKeepRecent:
     async def test_non_overflow_error_does_not_drop_history_for_retry(
         self, tmp_path: Path
     ) -> None:
-        from mewcode.client import RateLimitError
-
         class _RateLimitedClient(_SummaryClient):
             calls = 0
 
-            async def stream(self, conversation, system=""):
+            async def stream(self, conversation, system="", tools=None):
                 type(self).calls += 1
-                raise RateLimitError("Rate limited. Please wait.")
+                raise RuntimeError("Error code: 429 - Rate limited. Please wait.")
                 yield  # pragma: no cover
 
         conv = _make_long_conversation()
@@ -785,7 +783,7 @@ class TestAutoCompactKeepRecent:
         original_history = list(conv.history)
 
         result = await auto_compact(
-            conv, _RateLimitedClient(), context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(_RateLimitedClient()), context_window=200_000, session_dir=tmp_path,
         )
 
         assert isinstance(result, str)
@@ -805,7 +803,7 @@ class TestAutoCompactKeepRecent:
         conv.record_usage_anchor(input_tokens=200_000)
 
         result = await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         # 已完成压缩。
@@ -828,7 +826,7 @@ class TestAutoCompactKeepRecent:
         conv.record_usage_anchor(input_tokens=200_000)
 
         await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         # 喂给摘要器的历史绝不能包含任何被保留的尾部消息
@@ -845,7 +843,7 @@ class TestAutoCompactKeepRecent:
 
         result = await auto_compact(
             conv,
-            client,
+            ScriptedChatModel(client),
             context_window=200_000,
             session_dir=tmp_path,
             manual=True,
@@ -876,7 +874,7 @@ class TestAutoCompactKeepRecent:
         client = _SummaryClient()
 
         await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         # 如果 tool_result 被保留下来，它对应的 tool_use 也必须一起保留。
@@ -907,7 +905,7 @@ class TestAutoCompactKeepRecent:
         client = _SummaryClient()
 
         result = await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         assert isinstance(result, CompactEvent)
@@ -923,7 +921,7 @@ class TestAutoCompactKeepRecent:
         client = _SummaryClient()
 
         await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         # replace_history 必须已经把过期的锚点清零。
@@ -943,7 +941,7 @@ class TestAutoCompactKeepRecent:
         client = _SummaryClient()
 
         result = await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
             manual=True,
         )
 
@@ -964,7 +962,7 @@ class TestAutoCompactKeepRecent:
         conv.record_usage_anchor(input_tokens=200_000)
 
         result = await auto_compact(
-            conv, client, context_window=200_000, session_dir=tmp_path,
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
         )
 
         from mewcode.context.manager import CompactEvent

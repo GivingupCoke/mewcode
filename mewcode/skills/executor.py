@@ -19,7 +19,6 @@ from mewcode.skills.parser import SkillDef, substitute_arguments
 from mewcode.tools import ToolRegistry
 
 if TYPE_CHECKING:
-    from mewcode.client import LLMClient
     from mewcode.runtime.agent_protocol import RuntimeAgent
 
 log = logging.getLogger(__name__)
@@ -61,11 +60,9 @@ class SkillExecutor:
     def __init__(
         self,
         agent: RuntimeAgent,
-        client: LLMClient,
         protocol: str,
     ) -> None:
         self.agent = agent
-        self.client = client
         self.protocol = protocol
 
 
@@ -121,7 +118,6 @@ class SkillExecutor:
             fork_checker.parent_checker = self.agent.permission_checker
         fork_agent = LangChainRuntimeAgent(
             model=self.agent.model,
-            client=self.client,
             registry=filtered_registry,
             protocol=self.protocol,
             work_dir=self.agent.work_dir,

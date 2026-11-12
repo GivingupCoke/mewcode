@@ -1209,7 +1209,7 @@ async def test_agent_records_scoped_mcp_approval(
 ) -> None:
     from mcp import types as mcp_types
 
-    from mewcode.client import LLMClient
+    from runtime_support import ScriptedClient
     from mewcode.conversation import ConversationManager
     from mewcode.mcp.tool_wrapper import MCPToolWrapper
     from mewcode.runtime.events import PermissionRequest, PermissionResponse
@@ -1217,7 +1217,7 @@ async def test_agent_records_scoped_mcp_approval(
     from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
     from runtime_support import Agent
 
-    class FakeClient(LLMClient):
+    class FakeClient(ScriptedClient):
         def __init__(self) -> None:
             self.calls = 0
 
@@ -1325,7 +1325,7 @@ async def test_skill_fork_inherits_parent_permission_checker() -> None:
         prompt_body="inspect",
         mode="fork",
     )
-    executor = SkillExecutor(parent, MagicMock(), "anthropic")
+    executor = SkillExecutor(parent, "anthropic")
     with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
         await executor.execute_fork(skill, "")
 

@@ -110,8 +110,6 @@ def test_tui_select_provider_binds_main_history_to_agent_scope(
     app.run_worker = lambda awaitable, **kwargs: awaitable.close()
     app.query_one = lambda *args, **kwargs: _Widget()
     app.query = lambda *args, **kwargs: []
-    app.client = MagicMock()
-    monkeypatch.setattr("mewcode.app.create_client", lambda _provider: MagicMock())
     monkeypatch.setattr(
         "mewcode.langgraph_runtime.models.create_langchain_chat_model",
         lambda _provider: MagicMock(),

@@ -688,7 +688,6 @@ async def _run_line_terminal_owned(
     from mewcode.agents.loader import AgentLoader
     from mewcode.agents.task_manager import TaskManager
     from mewcode.agents.trace import TraceManager
-    from mewcode.client import create_client, resolve_context_window
     from mewcode.commands import CommandRegistry
     from mewcode.commands.handlers import register_all_commands
     from mewcode.commands.handlers.skill_register import register_skill_commands
@@ -701,6 +700,7 @@ async def _run_line_terminal_owned(
     )
     from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
     from mewcode.langgraph_runtime.models import create_langchain_chat_model
+    from mewcode.model_metadata import resolve_context_window
     from mewcode.mcp import MCPManager
     from mewcode.memory import SessionManager, cleanup_expired_sessions
     from mewcode.memory.auto_memory import MemoryManager
@@ -731,7 +731,6 @@ async def _run_line_terminal_owned(
     if hook_engine is not None:
         hook_engine.set_task_supervisor(task_supervisor)
 
-    client = create_client(provider)
     await resolve_context_window(provider)
     work_dir = os.getcwd()
     source_root = (
@@ -820,7 +819,7 @@ async def _run_line_terminal_owned(
             cast(Any, tool).file_history = file_history
     agent = LangChainRuntimeAgent(
         model=create_langchain_chat_model(provider),
-        client=client, registry=registry, protocol=provider.protocol, work_dir=work_dir,
+        registry=registry, protocol=provider.protocol, work_dir=work_dir,
         permission_checker=checker, context_window=provider.get_context_window(),
         instructions_content=load_instructions(
             work_dir, fallback_root=source_workspace
@@ -854,9 +853,7 @@ async def _run_line_terminal_owned(
     load_skill_tools.set_agent(agent)
     exit_plan._is_plan_mode = lambda: agent.plan_mode
     exit_plan._plan_exists = lambda: agent._get_plan_path().exists()
-    skill_executor = SkillExecutor(
-        agent=agent, client=client, protocol=provider.protocol
-    )
+    skill_executor = SkillExecutor(agent=agent, protocol=provider.protocol)
     catalog = skill_loader.get_catalog()
     if catalog:
         agent.set_skill_catalog(
@@ -1074,7 +1071,6 @@ async def _run_prompt_owned(
     from mewcode.agents.loader import AgentLoader
     from mewcode.agents.task_manager import TaskManager
     from mewcode.agents.trace import TraceManager
-    from mewcode.client import create_client, resolve_context_window
     from mewcode.conversation import ConversationManager
     from mewcode.file_worker.history import RemoteFileHistory
     from mewcode.filehistory import (
@@ -1083,6 +1079,7 @@ async def _run_prompt_owned(
     )
     from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
     from mewcode.langgraph_runtime.models import create_langchain_chat_model
+    from mewcode.model_metadata import resolve_context_window
     from mewcode.memory import SessionManager, cleanup_expired_sessions
     from mewcode.memory.instructions import load_instructions
     from mewcode.permissions import (
@@ -1103,7 +1100,6 @@ async def _run_prompt_owned(
     from mewcode.worktree import WorktreeManager
 
     provider = config.providers[0]
-    client = create_client(provider)
     # 第 2 层：尽力从 provider 自动拉取模型的 context window（缓存在 provider 上）。
     # 不会抛异常或阻塞启动；失败则退化到映射表。
     await resolve_context_window(provider)
@@ -1253,7 +1249,6 @@ async def _run_prompt_owned(
 
     agent = LangChainRuntimeAgent(
         model=create_langchain_chat_model(provider),
-        client=client,
         registry=registry,
         protocol=provider.protocol,
         work_dir=work_dir,

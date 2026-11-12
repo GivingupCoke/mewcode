@@ -258,7 +258,7 @@ async def test_skill_fork_keeps_the_live_parent_permission_ceiling(tmp_path, mon
 
     monkeypatch.setattr("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", Child)
     skill = SkillDef(name="fork", description="test", prompt_body="test", mode="fork", context="none")
-    assert await SkillExecutor(parent, None, "openai").execute_fork(skill, "") == "done"
+    assert await SkillExecutor(parent, "openai").execute_fork(skill, "") == "done"
 
 
 @pytest.mark.asyncio

@@ -423,7 +423,7 @@ def verify_agent_fields():
     from unittest.mock import MagicMock
 
     agent = LangChainRuntimeAgent(
-        client=MagicMock(),
+        model=MagicMock(),
         registry=ToolRegistry(),
         protocol="anthropic",
     )

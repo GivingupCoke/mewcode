@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from runtime_support import ScriptedChatModel
 
 
 def _run_together(target, arguments: list[tuple]) -> None:
@@ -240,8 +241,8 @@ async def test_memory_extraction_retries_after_lock_timeout(tmp_path: Path) -> N
 
         manager._merge_memory_items = timed_out_once
         with pytest.raises(TimeoutError):
-            await manager.extract(_Client(), conversation, "openai", session_id="retry")
-        await manager.extract(_Client(), conversation, "openai", session_id="retry")
+            await manager.extract(ScriptedChatModel(_Client()), conversation, "openai", session_id="retry")
+        await manager.extract(ScriptedChatModel(_Client()), conversation, "openai", session_id="retry")
 
         assert attempts == 2
         assert "使用空格缩进" in manager.user_path.read_text(encoding="utf-8")

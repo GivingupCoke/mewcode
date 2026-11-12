@@ -1,7 +1,13 @@
-"""Test helpers for exercising the LangChain runtime with scripted clients."""
+"""Test helpers for exercising the LangChain runtime with scripted clients.
+
+A scripted client yields MewCode stream events from ``stream()``; it is test
+scaffolding only. ``ScriptedChatModel`` turns it into the LangChain chat model
+the runtime actually uses, for both the agent loop and side tasks.
+"""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any
 
 from langchain_core.messages import AIMessage
@@ -9,11 +15,37 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 from mewcode.langgraph_runtime.streaming import langchain_messages_to_conversation
-from mewcode.tools.base import StreamEnd, TextDelta, ThinkingDelta, ToolCallComplete
+from mewcode.tools.base import (
+    StreamEnd,
+    StreamEvent,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallComplete,
+)
+
+
+class ScriptedClient:
+    """Base for test doubles that script model responses as stream events."""
+
+    async def stream(
+        self,
+        conversation: Any,
+        system: str = "",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        del conversation, system, tools
+        raise NotImplementedError
+        yield  # pragma: no cover - marks this as an async generator
+
+    def set_max_output_tokens(self, tokens: int) -> None:
+        del tokens
+
+    async def close(self) -> None:
+        return None
 
 
 class ScriptedChatModel:
-    """Expose an existing scripted ``LLMClient`` as a LangChain chat model."""
+    """Expose a scripted client as a LangChain chat model."""
 
     def __init__(self, client: Any) -> None:
         self.client = client
@@ -35,12 +67,12 @@ class ScriptedChatModel:
         tool_calls: list[dict[str, Any]] = []
         input_tokens = 0
         output_tokens = 0
-        stop_reason = "end_turn"
-        async for event in self.client.stream(
-            conversation,
-            system=system,
-            tools=self.tools or None,
-        ):
+        # No StreamEnd means the scripted provider reported no stop reason.
+        stop_reason: str | None = None
+        options: dict[str, Any] = {"system": system}
+        if self.tools:
+            options["tools"] = self.tools
+        async for event in self.client.stream(conversation, **options):
             if isinstance(event, (TextDelta, ThinkingDelta)):
                 text.append(event.text)
             elif isinstance(event, ToolCallComplete):
@@ -58,7 +90,7 @@ class ScriptedChatModel:
         return AIMessage(
             content="".join(text),
             tool_calls=tool_calls,
-            response_metadata={"stop_reason": stop_reason},
+            response_metadata={} if stop_reason is None else {"stop_reason": stop_reason},
             usage_metadata={
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
@@ -89,13 +121,12 @@ def Agent(
     protocol: str = "anthropic",
     **kwargs: Any,
 ) -> LangChainRuntimeAgent:
-    """Construct the production runtime around a scripted legacy client."""
+    """Construct the production runtime around a scripted client."""
 
     model = kwargs.pop("model", None) or ScriptedChatModel(client)
     checkpointer = kwargs.pop("checkpointer", None) or InMemorySaver()
     return LangChainRuntimeAgent(
         model=model,
-        client=client,
         registry=registry,
         protocol=protocol,
         checkpointer=checkpointer,
@@ -103,4 +134,4 @@ def Agent(
     )
 
 
-__all__ = ["Agent", "ScriptedChatModel"]
+__all__ = ["Agent", "ScriptedChatModel", "ScriptedClient"]

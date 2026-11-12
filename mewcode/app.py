@@ -27,13 +27,6 @@ from mewcode.agents.notification import inject_task_notifications
 from mewcode.agents.task_manager import TaskManager
 from mewcode.agents.trace import TraceManager
 from mewcode.cache import FileCache
-from mewcode.client import (
-    AuthenticationError,
-    LLMClient,
-    LLMError,
-    create_client,
-    resolve_context_window,
-)
 from mewcode.commands import (
     CommandContext,
     CommandRegistry,
@@ -46,6 +39,7 @@ from mewcode.commands.handlers.skill_register import register_skill_commands
 from mewcode.commands.handlers.tasks import create_tasks_command
 from mewcode.config import MCPServerConfig, ProviderConfig
 from mewcode.conversation import ConversationManager, Message
+from mewcode.model_metadata import resolve_context_window
 from mewcode.file_worker import FileWorkerClient, RemoteFileHistory
 from mewcode.filehistory import rebind_session_file_runtime
 from mewcode.hooks import HookEngine
@@ -662,7 +656,6 @@ class MewCodeApp(App):
         self._enable_coordinator_mode = enable_coordinator_mode
         self._max_iterations = max_iterations
         self.file_cache = FileCache()
-        self.client: LLMClient | None = None
         self.conversation = ConversationManager()
         process_executor = (
             self._sandbox_manager.executor
@@ -784,9 +777,14 @@ class MewCodeApp(App):
 
     def _select_provider(self, provider: ProviderConfig) -> None:
         self._selected_provider = provider
+        from mewcode.langgraph_runtime.models import (
+            ModelConfigurationError,
+            create_langchain_chat_model,
+        )
+
         try:
-            self.client = create_client(provider)
-        except AuthenticationError as e:
+            model = create_langchain_chat_model(provider)
+        except ModelConfigurationError as e:
             self._show_error(str(e))
             return
 
@@ -856,11 +854,8 @@ class MewCodeApp(App):
         self._exit_plan_tool = ExitPlanModeTool()
         self.registry.register(self._exit_plan_tool)
 
-        from mewcode.langgraph_runtime.models import create_langchain_chat_model
-
         agent = LangChainRuntimeAgent(
-            model=create_langchain_chat_model(provider),
-            client=self.client,
+            model=model,
             registry=self.registry,
             protocol=provider.protocol,
             work_dir=work_dir,
@@ -919,7 +914,6 @@ class MewCodeApp(App):
 
         self.skill_executor = SkillExecutor(
             agent=self.agent,
-            client=self.client,
             protocol=provider.protocol,
         )
 
@@ -1423,30 +1417,30 @@ class MewCodeApp(App):
     async def _prefetch_relevant_memories(self, query: str) -> str:
         """Run the recall selector as a side-query with an 8s timeout.
 
-        Creates a fresh LLM client so the selector's system prompt is
-        independent of the main conversation's system prompt. Returns the
-        rendered system-reminder body, or "" on any failure / timeout.
+        Uses the agent's chat model with its own system prompt, independent of
+        the main conversation's system prompt. Returns the rendered
+        system-reminder body, or "" on any failure / timeout.
         """
-        if self.memory_manager is None or self._selected_provider is None:
+        if (
+            self.memory_manager is None
+            or self.agent is None
+            or self.agent.model is None
+        ):
             return ""
 
-        provider = self._selected_provider
+        model = self.agent.model
         user_dir = self.memory_manager.user_mem_dir
         project_dir = self.memory_manager.project_mem_dir
 
         async def selector(system_prompt: str, user_message: str) -> str:
-            from mewcode.tools.base import StreamEnd, TextDelta
+            from mewcode.langgraph_runtime.text_call import complete_text
 
-            side_client = create_client(provider)
-            mini_conv = ConversationManager()
-            mini_conv.history = [Message(role="user", content=user_message)]
-            collected = ""
-            async for event in side_client.stream(mini_conv, system=system_prompt):
-                if isinstance(event, TextDelta):
-                    collected += event.text
-                elif isinstance(event, StreamEnd):
-                    pass
-            return collected
+            completion = await complete_text(
+                model,
+                [Message(role="user", content=user_message)],
+                system=system_prompt,
+            )
+            return completion.text
 
         try:
             results = await asyncio.wait_for(
@@ -1731,8 +1725,6 @@ class MewCodeApp(App):
                 for tool_name, outcome in self.agent.take_cancellation_notifications():
                     self._show_system_message(outcome.user_text(tool_name))
             self._clear_pending_interaction_ui()
-        except LLMError as e:
-            self._show_error(str(e))
         finally:
             self._finish_streaming()
             input_widget.focus()
@@ -1973,11 +1965,11 @@ class MewCodeApp(App):
     # -----------------------------------------------------------------
 
     async def _update_session_summary(self) -> None:
-        if not self.session or not self.client or not self.agent:
+        if not self.session or not self.agent or self.agent.model is None:
             return
         try:
             summary = await generate_session_summary(
-                self.client, self.conversation, self.agent.protocol
+                self.agent.model, self.conversation, self.agent.protocol
             )
             if summary:
                 self.session.meta.summary = summary

@@ -22,7 +22,7 @@ from mewcode.runtime.events import (
     TurnComplete,
     UsageEvent,
 )
-from mewcode.client import LLMClient
+from runtime_support import ScriptedClient
 from mewcode.conversation import ConversationManager
 from mewcode.permissions import (
     Decision,
@@ -955,7 +955,7 @@ class TestPermissionChecker:
 # 集成测试：Agent + 权限系统（端到端）
 # ===========================================================================
 
-class MockLLMClient(LLMClient):
+class MockLLMClient(ScriptedClient):
     def __init__(self, responses: list[list[StreamEvent]]) -> None:
         self._responses = list(responses)
         self._call_index = 0

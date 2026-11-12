@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from runtime_support import ScriptedChatModel
 
 from mewcode.conversation import (
     ConversationManager,
@@ -850,7 +851,7 @@ class TestMemoryExtraction:
         )
 
         await manager.extract(
-            _Client(), conversation, "openai", session_id="session-a"
+            ScriptedChatModel(_Client()), conversation, "openai", session_id="session-a"
         )
 
         assert calls == []
@@ -876,13 +877,13 @@ class TestMemoryExtraction:
                 yield StreamEnd("end_turn", 0, 0)
 
         await manager.extract(
-            _Client(),
+            ScriptedChatModel(_Client()),
             ConversationManager(history=[Message(role="user", content="first")]),
             "openai",
             session_id="session-a",
         )
         await manager.extract(
-            _Client(),
+            ScriptedChatModel(_Client()),
             ConversationManager(history=[Message(role="user", content="second")]),
             "openai",
             session_id="session-b",
@@ -916,13 +917,13 @@ class TestMemoryExtraction:
         retained = conversation.history[-1]
 
         await manager.extract(
-            _Client(), conversation, "openai", session_id="shrunk-session"
+            ScriptedChatModel(_Client()), conversation, "openai", session_id="shrunk-session"
         )
 
         conversation.replace_history([retained])
         conversation.add_user_message("新的偏好：回答时先说结论")
         await manager.extract(
-            _Client(), conversation, "openai", session_id="shrunk-session"
+            ScriptedChatModel(_Client()), conversation, "openai", session_id="shrunk-session"
         )
 
         assert len(prompts) == 2
@@ -954,7 +955,7 @@ class TestMemoryExtraction:
                 yield StreamEnd("end_turn", 0, 0)
 
         await manager.extract(
-            _Client(),
+            ScriptedChatModel(_Client()),
             ConversationManager(
                 history=[Message(role="user", content="我偏好使用空格缩进")]
             ),

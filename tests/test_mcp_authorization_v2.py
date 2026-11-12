@@ -735,7 +735,7 @@ def test_first_connection_widget_shows_stdio_sandbox_boundary() -> None:
 async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
     tmp_path: Path,
 ) -> None:
-    from mewcode.client import LLMClient
+    from runtime_support import ScriptedClient
     from mewcode.conversation import ConversationManager
     from mewcode.permissions import (
         DangerousCommandDetector,
@@ -747,7 +747,7 @@ async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
     from mewcode.tools.base import StreamEnd, TextDelta, ToolCallComplete
     from runtime_support import Agent
 
-    class FakeLLMClient(LLMClient):
+    class FakeLLMClient(ScriptedClient):
         def __init__(self) -> None:
             self.calls = 0
 

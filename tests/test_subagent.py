@@ -1036,7 +1036,6 @@ class TestAgentToolParams:
             model=model_alias,
         )
 
-        assert tool._select_llm(params, definition) is parent.client
         assert tool._select_langchain_model(params, definition) is parent.model
 
     def test_child_can_select_a_different_configured_provider(self):
@@ -1108,49 +1107,6 @@ class TestAgentToolParams:
 
         with pytest.raises(ValueError, match="Unknown provider"):
             tool._resolve_provider(params, definition)
-
-    def test_child_client_uses_selected_provider_protocol_and_model(self):
-        from mewcode.config import ProviderConfig
-        from mewcode.tools.agent_tool import AgentTool, AgentToolParams
-
-        openai = ProviderConfig(
-            name="openai-main",
-            protocol="openai",
-            base_url="https://api.openai.com/v1",
-            model="gpt-5",
-            api_key="openai-key",
-        )
-        anthropic = ProviderConfig(
-            name="anthropic-main",
-            protocol="anthropic",
-            base_url="https://api.anthropic.com",
-            model="claude-sonnet-4-6",
-            api_key="anthropic-key",
-        )
-        parent = MagicMock(client=MagicMock(), model=MagicMock())
-        tool = AgentTool(
-            agent_loader=MagicMock(),
-            task_manager=MagicMock(),
-            trace_manager=MagicMock(),
-            parent_agent=parent,
-            provider_config=openai,
-            provider_configs=[openai, anthropic],
-        )
-        params = AgentToolParams(
-            prompt="inspect",
-            description="inspect",
-            provider="anthropic-main",
-            model="claude-opus-4-6",
-        )
-        definition = AgentDef(agent_type="Explore", when_to_use="explore")
-
-        with patch("mewcode.client.create_client", return_value="anthropic-client") as create:
-            assert tool._select_llm(params, definition) == "anthropic-client"
-
-        selected = create.call_args.args[0]
-        assert selected.protocol == "anthropic"
-        assert selected.model == "claude-opus-4-6"
-        assert selected.api_key == "anthropic-key"
 
     def test_child_langchain_model_uses_selected_provider(self):
         from mewcode.config import ProviderConfig
@@ -1291,7 +1247,6 @@ class TestAgentToolParams:
             parent_agent=parent,
             enable_fork=True,
         )
-        tool._select_llm = MagicMock(return_value=MagicMock())
 
         with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
@@ -1400,7 +1355,6 @@ class TestAgentToolParams:
             parent_agent=parent,
             enable_fork=True,
         )
-        tool._select_llm = MagicMock(return_value=MagicMock())
 
         with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
@@ -1534,7 +1488,6 @@ class TestAgentToolParams:
             worktree_manager=worktree_manager,
             team_manager=team_manager,
         )
-        tool._select_llm = MagicMock(return_value=MagicMock(model="test-model"))
 
         with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
@@ -1676,7 +1629,6 @@ class TestAgentToolParams:
             trace_manager=TraceManager(),
             parent_agent=parent,
         )
-        tool._select_llm = MagicMock(return_value=MagicMock())
 
         with patch("mewcode.langgraph_runtime.agent.LangChainRuntimeAgent", FakeAgent):
             result = await tool.execute(
@@ -1702,9 +1654,8 @@ class TestAgentExtensions:
     def test_agent_has_id(self):
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
 
-        client = MagicMock()
         registry = ToolRegistry()
-        agent = Agent(client=client, registry=registry, protocol="anthropic")
+        agent = Agent(model=MagicMock(), registry=registry, protocol="anthropic")
         assert agent.agent_id is not None
         assert len(agent.agent_id) > 0
         assert agent.parent_id is None
@@ -1713,9 +1664,8 @@ class TestAgentExtensions:
     def test_agent_catalog(self):
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
 
-        client = MagicMock()
         registry = ToolRegistry()
-        agent = Agent(client=client, registry=registry, protocol="anthropic")
+        agent = Agent(model=MagicMock(), registry=registry, protocol="anthropic")
         agent.set_agent_catalog("## Agents\n- Explore")
         assert agent._agent_catalog == "## Agents\n- Explore"
 
@@ -1796,7 +1746,6 @@ async def test_agent_tool_runtime_isolation_fresh_file_tools(tmp_path: Path):
         trace_manager=trace_manager,
         parent_agent=parent,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock())
     captured: dict[str, object] = {}
 
     async def capture_run(child_agent, prompt: str, conversation=None) -> str:
@@ -1900,7 +1849,6 @@ async def test_agent_tool_runtime_isolation_fork_file_tools(tmp_path: Path):
         parent_agent=parent,
         enable_fork=True,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock())
 
     result = await tool.execute(
         AgentToolParams(
@@ -2009,7 +1957,6 @@ async def test_agent_tool_runtime_isolation_child_hook_engine(tmp_path: Path):
         trace_manager=trace_manager,
         parent_agent=parent,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock())
     captured: dict[str, object] = {}
 
     async def capture_run(child_agent, prompt: str, conversation=None) -> str:
@@ -2114,7 +2061,6 @@ def _make_scope_agent_tool(
         parent_agent=parent,
         enable_fork=enable_fork,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock())
     return tool, parent, task_manager
 
 
@@ -2339,7 +2285,6 @@ async def test_agent_file_tools_receive_agent_execution_scope(tmp_path: Path):
         ),
     )
     agent = Agent(
-        client=MagicMock(),
         registry=registry,
         protocol="anthropic",
         work_dir=str(tmp_path),
@@ -2400,7 +2345,6 @@ async def test_agent_tool_child_history_view_is_scoped_and_isolated(
     parent_registry.register(WriteFile(file_history=parent_history))
     parent_registry.register(EditFile(file_history=parent_history))
     parent = Agent(
-        client=MagicMock(),
         registry=parent_registry,
         protocol="anthropic",
         work_dir=str(tmp_path),
@@ -2428,7 +2372,6 @@ async def test_agent_tool_child_history_view_is_scoped_and_isolated(
         parent_agent=parent,
         enable_fork=True,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock())
     captured: dict[str, object] = {}
 
     async def capture_run(child, prompt: str, conversation=None) -> str:
@@ -2601,15 +2544,6 @@ class _RemoteSnapshotWorker:
         return None
 
 
-class _FinalTextClient:
-    async def stream(self, conversation, *, system="", tools=None):
-        del conversation, system, tools
-        from mewcode.tools.base import StreamEnd, TextDelta
-
-        yield TextDelta("done")
-        yield StreamEnd("end_turn", input_tokens=1, output_tokens=1)
-
-
 class _FinalTextModel:
     def bind(self, **kwargs):
         del kwargs
@@ -2647,7 +2581,6 @@ def _make_remote_snapshot_agent(tmp_path: Path, *, fail_create: bool = False):
     registry.register(ReadFile(file_worker=worker))
     agent = Agent(
         model=_FinalTextModel(),
-        client=_FinalTextClient(),
         registry=registry,
         protocol="anthropic",
         work_dir=str(tmp_path),
@@ -2812,7 +2745,6 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
         EditFile(file_state_cache=parent_state, file_history=parent_history)
     )
     parent = Agent(
-        client=MagicMock(),
         registry=parent_registry,
         protocol="anthropic",
         work_dir=str(parent_root),
@@ -2880,7 +2812,6 @@ async def test_worktree_child_rebinds_file_tools_and_history_without_parent_stat
         parent_agent=parent,
         worktree_manager=worktree_manager,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock())
     with patch(
         "mewcode.langgraph_runtime.agent.LangChainRuntimeAgent.run_to_completion",
         new=run_child,
@@ -3119,7 +3050,6 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
         EditFile(file_state_cache=parent_state, file_history=parent_history)
     )
     parent = Agent(
-        client=MagicMock(),
         registry=parent_registry,
         protocol="anthropic",
         work_dir=str(parent_root),
@@ -3172,7 +3102,6 @@ async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
         worktree_manager=worktree_manager,
         team_manager=team_manager,
     )
-    tool._select_llm = MagicMock(return_value=MagicMock(model="test-model"))
 
     result = await tool.execute(
         AgentToolParams(

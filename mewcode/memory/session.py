@@ -604,33 +604,26 @@ class ResumeResult:
 
 
 async def generate_session_summary(
-    client: Any, conversation: ConversationManager, protocol: str
+    model: Any, conversation: ConversationManager, protocol: str
 ) -> str:
-    from mewcode.tools.base import StreamEnd, TextDelta
+    del protocol
+    from mewcode.langgraph_runtime.text_call import complete_text
 
     recent = conversation.history[-10:]
     if not recent:
         return ""
 
-    summary_conv = ConversationManager()
-    summary_conv.history = [Message(role="user", content=SESSION_SUMMARY_PROMPT)]
-    for msg in recent:
-        summary_conv.history.append(msg)
-    summary_conv.history.append(
+    history = [Message(role="user", content=SESSION_SUMMARY_PROMPT), *recent]
+    history.append(
         Message(role="user", content="请用一句话总结上面的对话内容。不要调用工具。")
     )
 
-    collected = ""
     try:
-        async for event in client.stream(summary_conv, system=SESSION_SUMMARY_PROMPT):
-            if isinstance(event, TextDelta):
-                collected += event.text
-            elif isinstance(event, StreamEnd):
-                pass
+        completion = await complete_text(model, history, system=SESSION_SUMMARY_PROMPT)
     except Exception:
         return ""
 
-    return collected.strip()
+    return completion.text.strip()
 
 
 # ---------------------------------------------------------------------------

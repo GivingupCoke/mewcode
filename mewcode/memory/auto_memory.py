@@ -129,14 +129,14 @@ class MemoryManager:
 
     async def extract(
         self,
-        client: Any,
+        model: Any,
         conversation: ConversationManager,
         protocol: str,
         *,
         session_id: str = "default",
     ) -> None:
         del protocol
-        from mewcode.tools.base import StreamEnd, TextDelta
+        from mewcode.langgraph_runtime.text_call import complete_text
 
         current_memories = self.load()
         extracted_ids = self._extracted_message_ids.setdefault(session_id, set())
@@ -175,22 +175,16 @@ class MemoryManager:
             f"请只输出符合格式并有逐字引用依据的 JSON。"
         )
 
-        extract_conv = ConversationManager()
-        extract_conv.history = [Message(role="user", content=prompt)]
-
-        collected = ""
         try:
-            async for event in client.stream(
-                extract_conv, system="你是一个记忆提取助手。"
-            ):
-                if isinstance(event, TextDelta):
-                    collected += event.text
-                elif isinstance(event, StreamEnd):
-                    pass
+            completion = await complete_text(
+                model,
+                [Message(role="user", content=prompt)],
+                system="你是一个记忆提取助手。",
+            )
         except Exception:
             return
 
-        collected = collected.strip()
+        collected = completion.text.strip()
         if collected:
             items = self._parse_extracted_items(collected, source_messages)
             if items:

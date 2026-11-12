@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mewcode.client import resolve_context_window
+from mewcode.model_metadata import resolve_context_window
 from mewcode.config import ProviderConfig
 from mewcode.validator import (
     ConfigError,
@@ -111,27 +111,23 @@ class TestDefaults:
 # ---------------------------------------------------------------------------
 
 class TestAutoFetch:
+    FETCH = "mewcode.model_metadata.fetch_context_window"
+
     @pytest.mark.asyncio
     async def test_fetch_success_is_cached_and_used(self):
         p = _provider(model="claude-sonnet-4-6")
-        fake = AsyncMock()
-        fake.fetch_model_context_window = AsyncMock(return_value=555_000)
-        with patch("mewcode.client.create_client", return_value=fake) as mk:
+        with patch(self.FETCH, AsyncMock(return_value=555_000)) as fetch:
             await resolve_context_window(p)
             # 此时第 2 层的值优先级高于映射表（200000）。
             assert p.get_context_window() == 555_000
             # 第二次解析绝不能再次发起网络请求（已缓存）。
             await resolve_context_window(p)
-            mk.assert_called_once()
+            fetch.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_fetch_raises_degrades_to_mapping_table(self):
         p = _provider(model="claude-sonnet-4-6")
-        fake = AsyncMock()
-        fake.fetch_model_context_window = AsyncMock(
-            side_effect=RuntimeError("boom")
-        )
-        with patch("mewcode.client.create_client", return_value=fake):
+        with patch(self.FETCH, AsyncMock(side_effect=RuntimeError("boom"))):
             # 不应抛出异常。
             await resolve_context_window(p)
         # 对 claude 回退到映射表。
@@ -140,52 +136,44 @@ class TestAutoFetch:
     @pytest.mark.asyncio
     async def test_fetch_returns_none_degrades_to_default(self):
         p = _provider(model="totally-unknown-model")
-        fake = AsyncMock()
-        fake.fetch_model_context_window = AsyncMock(return_value=None)
-        with patch("mewcode.client.create_client", return_value=fake):
+        with patch(self.FETCH, AsyncMock(return_value=None)):
             await resolve_context_window(p)
         # 既没获取到、也没匹配到 → 使用未知模型默认值。
         assert p.get_context_window() == 262_144
 
     @pytest.mark.asyncio
-    async def test_client_construction_failure_degrades(self):
-        # 例如缺少 API key 会在 create_client 内部抛错 —— 必须被吞掉。
+    async def test_missing_api_key_degrades_without_request(self, monkeypatch):
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         p = _provider(model="claude-sonnet-4-6")
-        with patch(
-            "mewcode.client.create_client",
-            side_effect=Exception("no api key"),
-        ):
+        p.api_key = ""
+        with patch("mewcode.model_metadata.AsyncAnthropic") as sdk:
             await resolve_context_window(p)
+            sdk.assert_not_called()
         assert p.get_context_window() == 200_000
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("protocol", ["openai", "openai-compat"])
     async def test_openai_provider_is_fetched(self, protocol):
         p = _provider(protocol=protocol, model="gpt-4o")
-        fake = AsyncMock()
-        fake.fetch_model_context_window = AsyncMock(return_value=555_000)
-        with patch("mewcode.client.create_client", return_value=fake) as mk:
+        with patch(self.FETCH, AsyncMock(return_value=555_000)) as fetch:
             await resolve_context_window(p)
-            mk.assert_called_once()
+            fetch.assert_awaited_once()
         assert p.get_context_window() == 555_000
-        fake.close.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("protocol", ["anthropic", "openai", "openai-compat"])
     async def test_explicit_config_skips_fetch(self, protocol):
         p = _provider(protocol=protocol, model="claude-sonnet-4-6", context_window=4096)
-        with patch("mewcode.client.create_client") as mk:
+        with patch(self.FETCH, AsyncMock()) as fetch:
             await resolve_context_window(p)
-            mk.assert_not_called()
+            fetch.assert_not_called()
         assert p.get_context_window() == 4096
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad", [0, -1, True, "262144", 3.5])
     async def test_zero_or_negative_fetch_is_ignored(self, bad):
         p = _provider(model="claude-sonnet-4-6")
-        fake = AsyncMock()
-        fake.fetch_model_context_window = AsyncMock(return_value=bad)
-        with patch("mewcode.client.create_client", return_value=fake):
+        with patch(self.FETCH, AsyncMock(return_value=bad)):
             await resolve_context_window(p)
         # 无效容量不能被缓存；仍然走映射表。
         assert p._fetched_context_window == 0

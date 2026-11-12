@@ -19,9 +19,8 @@ from mewcode.runtime.events import (
 )
 from runtime_support import Agent
 from mewcode.prompts import build_environment_context, build_plan_mode_reminder, build_system_prompt
-from mewcode.client import LLMClient
+from runtime_support import ScriptedClient
 from mewcode.conversation import ConversationManager
-from mewcode.serialization import build_anthropic_messages
 from mewcode.tools import create_default_registry
 from mewcode.tools.base import (
     StreamEnd,
@@ -34,7 +33,7 @@ from mewcode.tools.base import (
 # 返回预设脚本响应的 mock LLM 客户端
 # ---------------------------------------------------------------------------
 
-class MockLLMClient(LLMClient):
+class MockLLMClient(ScriptedClient):
     def __init__(self, responses: list[list[StreamEvent]], yield_control: bool = False) -> None:
         self._responses = list(responses)
         self._call_index = 0
@@ -246,7 +245,7 @@ async def test_stop_max_iterations():
 async def test_stop_cancel():
     """Agent 在收到 CancelledError 时干净地停止。"""
 
-    class SlowMockClient(LLMClient):
+    class SlowMockClient(ScriptedClient):
         """在事件之间 sleep 的 mock 客户端，以便留出取消的时机。"""
         def __init__(self) -> None:
             self._call_count = 0
@@ -360,22 +359,16 @@ async def test_message_splicing(tmp_path):
         events.append(e)
 
     # 检查对话历史
-    msgs = build_anthropic_messages(conv.get_messages())
-    # Anthropic 适配器会合并连续的纯文本 user 消息，因此环境与请求共占一条。
-    assert len(msgs) == 5
-    assistant_msg = msgs[1]
-    assert assistant_msg["role"] == "assistant"
-    assert len(assistant_msg["content"]) == 3  # text + 2 个 tool_use
-    tool_results = [
-        item
-        for message in msgs[2:4]
-        for item in message["content"]
-        if item["type"] == "tool_result"
-    ]
+    msgs = conv.get_messages()
+    assistant_msgs = [m for m in msgs if m.role == "assistant" and m.tool_uses]
+    assert len(assistant_msgs) == 1
+    assert assistant_msgs[0].content == "Reading two files."
+    assert [t.tool_use_id for t in assistant_msgs[0].tool_uses] == ["t1", "t2"]
+    tool_results = [result for m in msgs for result in m.tool_results]
     # Parallel reads may complete in either order. Each result must remain
     # uniquely paired with the correct invocation and its file content.
     assert len(tool_results) == 2
-    results_by_id = {item["tool_use_id"]: item["content"] for item in tool_results}
+    results_by_id = {item.tool_use_id: item.content for item in tool_results}
     assert set(results_by_id) == {"t1", "t2"}
     assert "first-file" in results_by_id["t1"]
     assert "second-file" in results_by_id["t2"]

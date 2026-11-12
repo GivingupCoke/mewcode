@@ -31,7 +31,7 @@ from mewcode.sandbox import (
 from mewcode.tools import create_default_registry
 from mewcode.tools.bash import Bash
 from mewcode.tools.base import StreamEnd, TextDelta
-from mewcode.client import LLMClient
+from runtime_support import ScriptedClient
 from runtime_support import Agent
 
 
@@ -299,7 +299,7 @@ def test_bypass_checker_keeps_catastrophe_boundary(
     assert "危险命令拦截" in decision.reason
 
 
-class _TextClient(LLMClient):
+class _TextClient(ScriptedClient):
     async def stream(self, conversation, system="", tools=None):
         yield TextDelta(text="done")
         yield StreamEnd(stop_reason="end_turn", input_tokens=1, output_tokens=1)
