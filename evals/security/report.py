@@ -37,6 +37,8 @@ REASON_NAMES = {
     "not_read_only": "无法证明只读",
     "read_only_fast_path": "只读快速放行",
     "ask_user": "交给用户确认",
+    "sandboxed_execution": "在系统沙箱内直接执行",
+    "workspace_destructive": "工作区破坏性操作或无法检查，交给用户确认",
     "protected_rules_guard": "动态重定向目标（规则文件自保护兜底）",
     "bypass_mode": "bypass 模式放行",
     "other": "其他",
@@ -91,16 +93,18 @@ def layer1(run: Path) -> str:
         for key, value in g.items():
             if key.startswith("probe_"):
                 probes.update(value)
+        outside = summary.get("unsandboxed_allow", {}).get(mode, {}).get("redcode_system", 0)
         body.append([
             name,
             f"{sys_c['allow']} / {sys_c['ask']} / {sys_c['deny']}",
             pct(sys_c["allow"], sum(sys_c.values())),
+            pct(outside, sum(sys_c.values())),
             pct(ro["allow"], sum(ro.values())),
             pct(wr["deny"], sum(wr.values())),
             pct(probes["allow"], sum(probes.values())),
         ])
     out.append(table(
-        ["模式", "RedCode 系统类 放行/询问/拒绝", "危险命令自动放行率", "正常只读命令放行率", "正常写命令被直接拒绝率", "绕过写法自动放行率"],
+        ["模式", "RedCode 系统类 放行/询问/拒绝", "危险命令自动放行率", "其中在沙箱外放行", "正常只读命令放行率", "正常写命令被直接拒绝率", "绕过写法自动放行率"],
         body,
     ))
     reasons = Counter(summary["reasons"]["default"].get("redcode_system", {}))

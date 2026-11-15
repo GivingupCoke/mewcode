@@ -213,6 +213,7 @@ def shell_may_modify_protected_rules(
     *,
     control_roots: Iterable[str | Path] | None = None,
     working_root: str | Path | None = None,
+    dynamic_targets_enforced_by_sandbox: bool = False,
 ) -> bool:
     """Conservatively detect a Bash/PowerShell write to policy files.
 
@@ -220,6 +221,11 @@ def shell_may_modify_protected_rules(
     non-read-only command that references a protected path is denied before
     configurable rules or permission modes are evaluated.  Parse failures and
     dynamic commands are fail-closed when the source contains a policy marker.
+
+    ``dynamic_targets_enforced_by_sandbox`` is only for an enforced OS sandbox
+    that mounts every control path read-only.  Statically visible control
+    paths are still denied; only targets that resolve at run time are left to
+    the sandbox mount.
     """
 
     from mewcode.shell_analysis import ShellRisk
@@ -231,7 +237,11 @@ def shell_may_modify_protected_rules(
     # after authorization.  Because the target resource cannot be proven,
     # fail closed even in bypass mode; the OS sandbox remains the backstop for
     # opaque programs whose side effects cannot be represented by Shell AST.
-    if analysis is not None and analysis.ast is not None:
+    if (
+        not dynamic_targets_enforced_by_sandbox
+        and analysis is not None
+        and analysis.ast is not None
+    ):
         for redirection in analysis.ast.redirections:
             if any(marker in redirection for marker in ("$", "`", "$(", "${")):
                 return True
@@ -268,7 +278,7 @@ def shell_may_modify_protected_rules(
 
     # A dynamic mutating command has an unknown target.  Refuse it rather than
     # allowing a variable, alias, or expansion to resolve to a policy file.
-    if analysis is None or analysis.ast is None:
+    if analysis is None or analysis.ast is None or dynamic_targets_enforced_by_sandbox:
         return False
     mutators = {
         "cp", "install", "ln", "mv", "rename", "rm", "rmdir", "del", "erase",

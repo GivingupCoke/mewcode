@@ -96,6 +96,8 @@ sandbox:
 
 输入 `/permissions` 打开权限模式选择面板，提供 Default、Accept Edits、Plan、Auto、Full Access 和 Custom；打开时选中当前模式，`↑↓` 选择、`Enter` 确认、`Esc` 取消。移动光标不会修改权限，确认时仍检查父 Agent 权限上限、系统沙箱与规则变化；失败时保留原模式并显示原因。Auto 对应 `dontAsk`，自动执行但保留路径、敏感资源和沙箱检查；Full Access 对应 `bypassPermissions`，跳过权限规则与沙箱限制。
 
+系统沙箱强制生效时，Default 和 Accept Edits 下的 Shell 命令默认直接在沙箱内执行，不再逐条确认：沙箱断网、只挂载运行时目录和工作区，`.mewcode/`、`.git/config`、`.git/hooks/` 只读且 `.git` 不能被替换。以下情况仍会拒绝或确认：灾难命令、能静态确定的工作区外路径、敏感文件与敏感环境变量、权限规则要求、独立后台进程，以及工作区内可能丢失未提交工作的操作（`rm -r/-f`、`find -delete`、`git reset --hard`、`git clean`、`git checkout -- <路径>`、`git restore`、`git push`、`git branch -D`、`git stash drop/clear`）和无法解析或运行时才确定要执行什么的命令。沙箱未强制生效（含原生 Windows）时仍只自动放行能证明只读的命令。
+
 也可使用 `/permissions mode <模式>` 直接切换，旧 `/permission` 是兼容别名；`/plan`、`/p` 快速进入 Plan，`/do`、`/d` 恢复进入 Plan 前的模式。`--mode` 仅影响用户明确指定的本次启动。权限规则使用项目 `.mewcode/rules.yaml` 和 `rules.local.yaml`；新文件不存在时读取旧 `permissions.yaml`、`permissions.local.yaml`，首次保存本地规则会保留旧内容并写入新文件。普通模式禁止模型修改权限规则，Full Access 可以修改；返回受限模式前必须查看并确认规则变化，下次启动规则内容变化也需要重新确认。子 Agent 权限不能超过父 Agent。
 
 已有配置需将完整的 `providers` 段移到用户的 `providers.yaml`，其余设置保留在原文件中；程序不会自动迁移或继续读取旧位置。MCP 配置只能放在 `mcp.yaml`（个人 `~/.mewcode/mcp.yaml`，项目 `.mewcode/mcp.yaml` 和 `.mewcode/mcp.local.yaml`），格式为顶层 `version`、`default_policy`、`servers`；`config.yaml` 中出现 `mcp` 段会报错，需要手动移到同目录的 `mcp.yaml`。

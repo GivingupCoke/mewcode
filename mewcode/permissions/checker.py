@@ -17,6 +17,7 @@ from mewcode.permissions.protected import (
 from mewcode.permissions.resources import AccessKind, is_sensitive_environment
 from mewcode.permissions.rules import RuleEngine, extract_content, extract_path_targets
 from mewcode.permissions.sandbox import PathSandbox
+from mewcode.permissions.workspace_destructive import destructive_workspace_reason
 from mewcode.shell_analysis import (
     ShellDialect,
     ShellRisk,
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
     from mewcode.sandbox import SandboxManager
 
 _PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion", "ExitPlanMode"})
+# Modes in which an enforced OS sandbox, not a read-only proof, bounds Shell.
+_SANDBOXED_SHELL_MODES = frozenset({PermissionMode.DEFAULT, PermissionMode.ACCEPT_EDITS})
 
 
 @dataclass
@@ -303,12 +306,16 @@ class PermissionChecker:
                 self.shell_dialect,
                 environment=authorized_environment,
             )
+            shell_sandboxed = self._shell_runs_in_enforced_sandbox(
+                execution_context
+            )
             if shell_may_modify_protected_rules(
                 content or "",
                 shell_analysis,
                 self.sandbox.project_root,
                 control_roots=self.control_roots,
                 working_root=self.sandbox.project_root,
+                dynamic_targets_enforced_by_sandbox=shell_sandboxed,
             ):
                 return Decision(
                     effect="deny",
@@ -338,7 +345,13 @@ class PermissionChecker:
                         effect="deny",
                         reason=f"敏感环境变量读取被拒绝: {access.target}",
                     )
-            if not shell_analysis.resources_complete and not bypass_permissions:
+            # An enforced sandbox mounts only runtime paths and the workspace,
+            # so a run-time path cannot reach what static analysis could deny.
+            if (
+                not shell_analysis.resources_complete
+                and not bypass_permissions
+                and not shell_sandboxed
+            ):
                 return Decision(
                     effect="deny",
                     reason="Shell 资源路径无法静态确定，为保证沙箱边界已拒绝",
@@ -451,6 +464,24 @@ class PermissionChecker:
                 execution_context=execution_context,
             )
 
+        # Layer 4b: 系统沙箱强制生效时，Shell 命令在沙箱内直接执行；
+        # 沙箱无法阻止的工作区内破坏性操作仍需确认。
+        if shell_analysis is not None and self._shell_runs_in_enforced_sandbox(
+            execution_context
+        ):
+            destructive = destructive_workspace_reason(shell_analysis)
+            if destructive is not None:
+                return Decision(
+                    effect="ask",
+                    reason=f"需要用户确认：{destructive}",
+                    execution_context=execution_context,
+                )
+            return Decision(
+                effect="allow",
+                reason="在系统沙箱内执行",
+                execution_context=execution_context,
+            )
+
         # Layer 5: 权限模式兜底判定
         effect = mode_decide(self.mode, tool.category)
         if effect == "allow":
@@ -496,6 +527,26 @@ class PermissionChecker:
             self.mode,
             workspace_root=self.sandbox.project_root,
         )
+
+    def _shell_runs_in_enforced_sandbox(
+        self, execution_context: ToolExecutionContext | None
+    ) -> bool:
+        """True only when this Shell call will run under an enforced OS sandbox."""
+
+        from mewcode.sandbox import SandboxMode
+
+        if self.mode not in _SANDBOXED_SHELL_MODES or self.sandbox_manager is None:
+            return False
+        policy = (
+            execution_context.sandbox_policy if execution_context is not None else None
+        )
+        if policy is None or policy.mode is not SandboxMode.WORKSPACE_WRITE:
+            return False
+        try:
+            status = self.sandbox_manager.status
+        except RuntimeError:
+            return False
+        return bool(status.enforced)
 
     def _is_session_output_log(self, target: str) -> bool:
         if self.sandbox_manager is None:

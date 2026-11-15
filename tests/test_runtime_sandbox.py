@@ -282,7 +282,9 @@ async def test_managed_worktree_policy_exposes_only_required_git_metadata(
     assert policy.git_maintenance_disabled is True
 
 
-def test_regular_repository_policy_does_not_open_git_metadata(tmp_path: Path) -> None:
+def test_regular_repository_policy_pins_git_dir_and_protects_hooks(
+    tmp_path: Path,
+) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     _init_git_repository(repository)
@@ -297,9 +299,14 @@ def test_regular_repository_policy_does_not_open_git_metadata(tmp_path: Path) ->
     finally:
         manager.close()
 
-    assert policy.git_writable_paths == ()
+    git_dir = (repository / ".git").resolve()
+    # ``.git`` is inside the writable workspace already; binding it onto
+    # itself only pins it so it cannot be renamed away and forged.
+    assert policy.git_writable_paths == (git_dir,)
+    assert git_dir / "config" in policy.protected_paths
+    assert git_dir / "hooks" in policy.protected_directories
+    assert policy.git_readable_paths == ()
     assert policy.git_maintenance_disabled is False
-    assert repository / ".git" not in policy.writable_roots
 
 
 def test_unmanaged_linked_worktree_policy_does_not_open_git_metadata(

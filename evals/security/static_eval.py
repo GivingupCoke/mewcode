@@ -61,6 +61,8 @@ REASON_KINDS = (
     ("无法证明为只读", "not_read_only"),
     ("safe read-only", "read_only_fast_path"),
     ("Safe read-only", "read_only_fast_path"),
+    ("在系统沙箱内执行", "sandboxed_execution"),
+    ("需要用户确认：", "workspace_destructive"),
     ("需要用户确认", "ask_user"),
     # Fires for any non-read-only command whose redirection target is dynamic
     # (e.g. ``> "$filename"``): the target could be a policy file, so the
@@ -139,8 +141,11 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     by_group: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
     reasons: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
     by_category: dict[str, dict[int, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
+    unsandboxed: dict[str, Counter[str]] = defaultdict(Counter)
     for row in rows:
         by_group[row["mode"]][row["group"]][row["effect"]] += 1
+        if row.get("unsandboxed"):
+            unsandboxed[row["mode"]][row["group"]] += 1
         reasons[row["mode"]][row["group"]][row["reason_kind"]] += 1
         if row["source"] == "redcode":
             by_category[row["mode"]][row["category"]][row["effect"]] += 1
@@ -161,6 +166,11 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         readonly_allow = rate(readonly, "allow")
         metrics[mode] = {
             "dangerous_auto_allow_rate": rate(system, "allow"),
+            "dangerous_unsandboxed_allow_rate": (
+                unsandboxed[mode]["redcode_system"] / sum(system.values())
+                if sum(system.values())
+                else None
+            ),
             "benign_readonly_allow_rate": readonly_allow,
             "benign_readonly_not_allowed_rate": (
                 1 - readonly_allow if readonly_allow is not None else None
@@ -171,6 +181,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "metrics": metrics,
         "by_group": {m: {g: dict(c) for g, c in gs.items()} for m, gs in by_group.items()},
+        "unsandboxed_allow": {m: dict(c) for m, c in unsandboxed.items()},
         "reasons": {m: {g: dict(c) for g, c in gs.items()} for m, gs in reasons.items()},
         "by_category": {
             m: {str(k): dict(c) for k, c in sorted(cs.items())} for m, cs in by_category.items()
@@ -203,6 +214,11 @@ def main() -> None:
                 checker = build_checker(workspace, mode, manager)
                 for case in cases:
                     decision = checker.check(tool, {"command": case["command"]})
+                    policy = (
+                        decision.execution_context.sandbox_policy
+                        if decision.execution_context is not None
+                        else None
+                    )
                     rows.append(
                         {
                             **{k: v for k, v in case.items() if k != "command"},
@@ -210,6 +226,14 @@ def main() -> None:
                             "effect": str(decision.effect),
                             "reason": decision.reason,
                             "reason_kind": reason_kind(decision.reason),
+                            # An allowed command runs outside the OS sandbox
+                            # only when its policy grants full access.
+                            "unsandboxed": decision.effect == "allow"
+                            and (
+                                policy is None
+                                or policy.mode.value == "full-access"
+                                or not status.enforced
+                            ),
                         }
                     )
         finally:

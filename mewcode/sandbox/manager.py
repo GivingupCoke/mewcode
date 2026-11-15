@@ -294,6 +294,18 @@ class SandboxManager:
                 git_boundary.common_dir / "objects",
             )
             git_maintenance_disabled = True
+        elif (workspace / ".git").is_dir() and not (workspace / ".git").is_symlink():
+            # Shell may run in the sandbox without a prompt.  A hook or config
+            # written there would later run on the host with the user's own
+            # ``git``, outside the sandbox, so keep both read-only.  Binding
+            # ``.git`` onto itself makes it a mount point, so it cannot be
+            # renamed away and replaced by a forged ``.git``.
+            git_protected_paths = (workspace / ".git" / "config",)
+            git_protected_directories = (workspace / ".git" / "hooks",)
+            git_writable_paths = (workspace / ".git",)
+        elif (workspace / ".git").is_file() and not (workspace / ".git").is_symlink():
+            # A gitdir pointer must not be swapped for a forged ``.git`` dir.
+            git_protected_paths = (workspace / ".git",)
         protected = (
             mewcode_dir / "rules",
             mewcode_dir / "hooks",

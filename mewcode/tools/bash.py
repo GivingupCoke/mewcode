@@ -54,7 +54,13 @@ class Params(BaseModel):
 
 class Bash(Tool[Params]):
     name = "Bash"
-    description = "Execute a shell command and return stdout and stderr."
+    description = (
+        "Execute a shell command and return stdout and stderr. When the OS "
+        "sandbox is active, commands run inside it without network access and "
+        "cannot write outside the workspace or change .mewcode, .git/config "
+        "or .git/hooks; if the sandbox blocks an operation, report it instead "
+        "of retrying another way."
+    )
     params_model = Params
     category = "command"
 
