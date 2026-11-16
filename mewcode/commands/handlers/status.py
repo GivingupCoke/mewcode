@@ -36,11 +36,14 @@ async def handle_status(ctx: CommandContext) -> None:
 
 
     if ctx.memory_manager:
-        content = ctx.memory_manager.load()
-        mem_lines = [
-            line for line in content.split("\n") if line.strip().startswith("- ")
+        from mewcode.memory.store import SCOPES, SUMMARY_FILE
+
+        loaded = [
+            scope
+            for scope in SCOPES
+            if ctx.memory_manager.read_file(scope, SUMMARY_FILE).strip()
         ]
-        lines.append(f"记忆: {len(mem_lines)} 条")
+        lines.append(f"长期记忆: {'已加载 ' + '、'.join(loaded) if loaded else '暂无'}")
 
     work_dir = ctx.agent.work_dir if ctx.agent else os.getcwd()
     lines.append(f"工作目录: {work_dir}")

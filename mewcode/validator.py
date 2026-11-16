@@ -564,6 +564,45 @@ def validate_worktree(raw_wt: dict | None) -> dict:
     }
 
 
+def validate_session(raw_session: object) -> dict:
+    """校验 session 配置段。默认永久保留会话，只有显式设置天数才清理。"""
+    if raw_session is None:
+        return {"retention_days": None}
+    if not isinstance(raw_session, dict):
+        raise ConfigError("'session' must be a mapping")
+    unknown = set(raw_session) - {"retention_days"}
+    if unknown:
+        raise ConfigError(f"Unknown 'session' field: {sorted(unknown)[0]}")
+    days = raw_session.get("retention_days")
+    if days is not None and (
+        isinstance(days, bool) or not isinstance(days, int) or days <= 0
+    ):
+        raise ConfigError("'session.retention_days' must be a positive integer")
+    return {"retention_days": days}
+
+
+def validate_memory(raw_memory: object) -> dict:
+    """校验 memory 配置段：是否启用长期记忆、会话闲置多久后才提取、长期未用多久后淘汰。"""
+    defaults = {"enabled": True, "idle_minutes": 60, "max_unused_active_days": 30}
+    if raw_memory is None:
+        return defaults
+    if not isinstance(raw_memory, dict):
+        raise ConfigError("'memory' must be a mapping")
+    unknown = set(raw_memory) - set(defaults)
+    if unknown:
+        raise ConfigError(f"Unknown 'memory' field: {sorted(unknown)[0]}")
+    enabled = raw_memory.get("enabled", defaults["enabled"])
+    if not isinstance(enabled, bool):
+        raise ConfigError("'memory.enabled' must be a boolean")
+    idle = raw_memory.get("idle_minutes", defaults["idle_minutes"])
+    if isinstance(idle, bool) or not isinstance(idle, int) or idle <= 0:
+        raise ConfigError("'memory.idle_minutes' must be a positive integer")
+    unused = raw_memory.get("max_unused_active_days", defaults["max_unused_active_days"])
+    if unused is not None and (isinstance(unused, bool) or not isinstance(unused, int) or unused <= 0):
+        raise ConfigError("'memory.max_unused_active_days' must be a positive integer or null")
+    return {"enabled": enabled, "idle_minutes": idle, "max_unused_active_days": unused}
+
+
 def validate_teammate_mode(mode: object) -> str:
     """校验 teammate_mode 取值。"""
     if not isinstance(mode, str) or mode not in VALID_TEAMMATE_MODES:
@@ -601,6 +640,14 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
         raise ConfigError(
             "'provider_models' is only allowed in project configuration"
         )
+    for section in ("session", "memory"):
+        if project_layer and section in raw:
+            # Session history and long-term memory belong to the user; a
+            # repository must not be able to delete or redirect them.
+            raise ConfigError(
+                f"'{section}' can only be configured in user configuration "
+                "(~/.mewcode/config.yaml)"
+            )
     if project_layer:
         private_fields = {"api_key", "base_url", "model", "protocol"} & set(raw)
         if private_fields:
@@ -653,6 +700,8 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
             raw.get("enable_verification_agent", False), "enable_verification_agent"
         ),
         "worktree": validate_worktree(raw.get("worktree")),
+        "session": validate_session(raw.get("session")),
+        "memory": validate_memory(raw.get("memory")),
         "teammate_mode": validate_teammate_mode(raw.get("teammate_mode", "")),
         "enable_coordinator_mode": validate_bool_field(
             raw.get("enable_coordinator_mode", False), "enable_coordinator_mode"

@@ -24,15 +24,18 @@ class AskUserParams(BaseModel):
 class AskUserTool(Tool[AskUserParams]):
     name = "AskUserQuestion"
     description = (
-        "Ask the user one or more questions when you need information "
-        "that cannot be determined from code or context alone. Supports "
-        "text input, radio (single select), select, and checkbox (multi select) "
-        "question types."
+        "Ask the user one or more questions when you need a decision or "
+        "information that cannot be determined from code or context. Prefer "
+        "radio (single select) or checkbox (multi select) questions with 2-4 "
+        "mutually exclusive options, the recommended one first and marked "
+        "\"(Recommended)\"; the user can still type their own answer. Use text "
+        "only when no reasonable options exist."
     )
     params_model = AskUserParams
     category: ToolCategory = "read"
     is_system_tool = True
-    should_defer = True
+    # Always listed: plan mode relies on asking without a ToolSearch round trip.
+    should_defer = False
 
 
     async def execute(self, params: AskUserParams) -> ToolResult:

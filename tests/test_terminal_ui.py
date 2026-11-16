@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -673,7 +672,7 @@ def test_line_entrypoint_is_reachable_and_prompt_toolkit_is_declared() -> None:
 
 
 def test_agent_notifications_are_owned_by_the_lead_agent() -> None:
-    from mewcode.__main__ import _configure_agent_notifications
+    from mewcode.runtime.assembly import configure_agent_notifications
 
     completed = SimpleNamespace(id="task-1", status="completed", result="done")
     task_manager = MagicMock()
@@ -682,7 +681,7 @@ def test_agent_notifications_are_owned_by_the_lead_agent() -> None:
     team_manager.drain_lead_mailbox.return_value = ["team update"]
     lead = SimpleNamespace(notification_fn=None)
 
-    _configure_agent_notifications(
+    configure_agent_notifications(
         lead,
         task_manager,
         team_manager,
@@ -699,14 +698,14 @@ def test_agent_notifications_are_owned_by_the_lead_agent() -> None:
 
 
 def test_independent_teammate_does_not_consume_lead_mailbox() -> None:
-    from mewcode.__main__ import _configure_agent_notifications
+    from mewcode.runtime.assembly import configure_agent_notifications
 
     task_manager = MagicMock()
     task_manager.poll_completed.return_value = []
     team_manager = MagicMock()
     child = SimpleNamespace(notification_fn=None)
 
-    _configure_agent_notifications(
+    configure_agent_notifications(
         child,
         task_manager,
         team_manager,
@@ -715,18 +714,6 @@ def test_independent_teammate_does_not_consume_lead_mailbox() -> None:
 
     assert child.notification_fn() == []
     team_manager.drain_lead_mailbox.assert_not_called()
-
-
-def test_line_terminal_entrypoint_wires_one_background_task_supervisor() -> None:
-    import mewcode.__main__ as entrypoint
-
-    source = inspect.getsource(entrypoint._run_line_terminal_owned)
-
-    assert "task_manager = TaskManager(task_supervisor)" in source
-    assert "task_supervisor=task_supervisor" in source
-    assert '"task_supervisor": task_supervisor' in source
-    assert "task_manager.task_supervisor.shutdown" not in source
-    assert "agent.task_supervisor.shutdown" not in source
 
 
 def test_terminal_newline_compatibility_registers_kitty_sequence_without_overwriting_existing_sequence() -> None:
@@ -1006,46 +993,6 @@ async def test_escape_cancels_active_turn_while_composer_remains_editable() -> N
             pipe.send_text("next\r")
             assert await asyncio.wait_for(pending, timeout=1) == "next"
             await line_input.close()
-
-
-def test_textual_escape_detaches_active_turn_without_waiting() -> None:
-    from collections import deque
-    from types import SimpleNamespace
-
-    from mewcode.app import MewCodeApp
-
-    class RunningTask:
-        cancelled = False
-        callback = None
-
-        def done(self) -> bool:
-            return False
-
-        def cancel(self) -> None:
-            self.cancelled = True
-
-        def add_done_callback(self, callback) -> None:
-            self.callback = callback
-
-    task = RunningTask()
-    messages: list[str] = []
-    app = SimpleNamespace(
-        _agent_task=task,
-        _active_tool_name="build_full_index",
-        _cancelling_agent_tasks=set(),
-        _pending_chat_messages=deque(),
-        _cancel_cleanup_finished=lambda _task: None,
-        _finish_streaming=lambda: None,
-        _clear_pending_interaction_ui=lambda: None,
-        _show_system_message=messages.append,
-    )
-
-    MewCodeApp.action_cancel(app)
-
-    assert task.cancelled is True
-    assert app._agent_task is None
-    assert task in app._cancelling_agent_tasks
-    assert messages == ["build_full_index · 已停止等待"]
 
 
 @pytest.mark.asyncio

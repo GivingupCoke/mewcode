@@ -120,6 +120,17 @@ def _truncate_display(text: str, width: int) -> str:
     return result + "…"
 
 
+
+def _choice_answer(answer: str, options: list[str], multiple: bool) -> str:
+    """Map "2" or "1, 3" to option text; anything else is the user's own answer."""
+    text = answer.strip()
+    if not options:
+        return text
+    parts = [part.strip() for part in text.replace("，", ",").split(",")] if multiple else [text]
+    if parts and all(part.isdigit() and 1 <= int(part) <= len(options) for part in parts):
+        return ", ".join(options[int(part) - 1] for part in parts)
+    return text
+
 class _SlashCommandMenu:
     """Pure state and rendering for the inline slash-command menu."""
 
@@ -1394,6 +1405,8 @@ class LineTerminalRunner:
                 elif isinstance(event, ToolResultEvent):
                     self._finish_stream()
                     self._record_tool_result(event)
+                    if event.tool_name == "TodoWrite" and not event.is_error:
+                        self._append_transcript(None, event.output)
                     if self._pending_tools:
                         self._active_tool_name = self._tool_summary(next(iter(self._pending_tools.values())))
                     else:
@@ -1575,12 +1588,25 @@ class LineTerminalRunner:
         self._set_run_state("Input required")
         answers: dict[str, str] = {}
         for question in event.questions:
-            answer = await self.input.read(question.get("message", question.get("name", "Answer:")))
+            message = str(question.get("message") or question.get("name") or "")
+            options = [str(option) for option in question.get("options") or []]
+            multiple = question.get("type") == "checkbox"
+            if options:
+                lines = [message, *(f"  {number}. {option}" for number, option in enumerate(options, 1))]
+                lines.append(
+                    "输入编号（多选用逗号分隔），或直接输入你的回答"
+                    if multiple
+                    else "输入编号，或直接输入你的回答"
+                )
+                self.add_system_message("\n".join(lines))
+                answer = await self.input.read("回答:")
+            else:
+                answer = await self.input.read(message or "Answer:")
             if answer is None:
                 self.agent.submit_interrupt_response(event.request_id, answers)
                 self._set_run_state("Working")
                 return
-            answers[question.get("name", "answer")] = answer
+            answers[question.get("name", "answer")] = _choice_answer(answer, options, multiple)
         self.agent.submit_interrupt_response(event.request_id, answers)
         self._set_run_state("Working")
 
@@ -1591,7 +1617,7 @@ class LineTerminalRunner:
         answer = await self.input.read(
             "Execute plan with [1] dontAsk (safety checks still apply) / "
             "[2] bypassPermissions (full access; bypasses permission rules "
-            "and sandbox restrictions) / [c]ancel"
+            "and sandbox restrictions) / [3] keep planning (stay in plan mode)"
         )
         normalized = answer.strip().lower() if answer is not None else "cancel"
         permission_mode = {
@@ -1600,5 +1626,8 @@ class LineTerminalRunner:
             "2": PermissionMode.BYPASS,
             "bypasspermissions": PermissionMode.BYPASS,
         }.get(normalized)
-        self.agent.submit_plan_approval(event.request_id, permission_mode)
+        feedback = ""
+        if permission_mode is None and normalized in {"3", "keep", "keep planning"}:
+            feedback = await self.input.read("Feedback for the plan (Enter to skip):") or ""
+        self.agent.submit_plan_approval(event.request_id, permission_mode, feedback=feedback)
         self._set_run_state("Working")

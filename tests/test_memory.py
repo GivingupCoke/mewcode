@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from runtime_support import ScriptedChatModel
 
 from mewcode.conversation import (
     ConversationManager,
@@ -14,7 +14,6 @@ from mewcode.conversation import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from mewcode.memory.auto_memory import MemoryManager
 from mewcode.memory.instructions import (
     MAX_INCLUDE_DEPTH,
     load_instructions,
@@ -671,96 +670,6 @@ class TestSessionMeta:
         assert SessionMeta.load(path) is None
 
 # =========================================================================
-# G. 记忆管理器 MemoryManager
-# =========================================================================
-
-class TestMemoryManager:
-    def test_load_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        mgr = MemoryManager(str(tmp_path / "project"))
-        assert mgr.load() == ""
-
-    def test_load_merges_user_and_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-        user_mem = fake_home / ".mewcode" / "memories.md"
-        user_mem.parent.mkdir(parents=True)
-        user_mem.write_text("### 用户偏好\n- prefer spaces", encoding="utf-8")
-
-        project_mem = tmp_path / "project" / ".mewcode" / "memories.md"
-        project_mem.parent.mkdir(parents=True)
-        project_mem.write_text("### 项目知识\n- uses PostgreSQL", encoding="utf-8")
-
-        mgr = MemoryManager(str(tmp_path / "project"))
-        result = mgr.load()
-        assert "prefer spaces" in result
-        assert "uses PostgreSQL" in result
-
-    def test_clear(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-        user_mem = fake_home / ".mewcode" / "memories.md"
-        user_mem.parent.mkdir(parents=True)
-        user_mem.write_text("### 用户偏好\n- something", encoding="utf-8")
-
-        project_mem = tmp_path / "project" / ".mewcode" / "memories.md"
-        project_mem.parent.mkdir(parents=True)
-        project_mem.write_text("### 项目知识\n- something", encoding="utf-8")
-
-        mgr = MemoryManager(str(tmp_path / "project"))
-        mgr.clear()
-        assert mgr.load() == ""
-
-    def test_get_display_text_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        mgr = MemoryManager(str(tmp_path / "project"))
-        assert "没有任何自动记忆" in mgr.get_display_text()
-
-    def test_write_memories_splits_correctly(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-        mgr = MemoryManager(str(tmp_path / "project"))
-        mgr._write_memories(
-            "### 用户偏好\n- use spaces\n\n"
-            "### 纠正反馈\n- use mutex not channel\n\n"
-            "### 项目知识\n- uses PostgreSQL\n\n"
-            "### 参考资料\n- docs at example.com\n"
-        )
-
-        user_content = mgr._user_path.read_text(encoding="utf-8")
-        assert "use spaces" in user_content
-        assert "use mutex" in user_content
-        assert "PostgreSQL" not in user_content
-
-        project_content = mgr._project_path.read_text(encoding="utf-8")
-        assert "uses PostgreSQL" in project_content
-        assert "docs at example.com" in project_content
-        assert "use spaces" not in project_content
-
-    @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
-    def test_memory_files_are_private(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        manager = MemoryManager(str(tmp_path / "project"))
-
-        manager._write_memories("### 用户偏好\n- use spaces\n")
-
-        assert stat.S_IMODE(manager.user_path.stat().st_mode) == 0o600
-
-# =========================================================================
 # H. 会话注入长期记忆 inject_long_term_memory
 # =========================================================================
 
@@ -815,187 +724,72 @@ class TestConversationInjection:
         conv.replace_history([])
         assert conv.ltm_injected is False
 
-# =========================================================================
-# I. 记忆抽取 prompt 的构造
-# =========================================================================
-
-class TestMemoryExtraction:
-    def test_extraction_prompt_contains_categories(self, tmp_path: Path) -> None:
-        from mewcode.memory.auto_memory import MEMORY_EXTRACTION_PROMPT
-
-        assert "用户偏好" in MEMORY_EXTRACTION_PROMPT
-        assert "纠正反馈" in MEMORY_EXTRACTION_PROMPT
-        assert "项目知识" in MEMORY_EXTRACTION_PROMPT
-        assert "参考资料" in MEMORY_EXTRACTION_PROMPT
-        assert "不要重复添加" in MEMORY_EXTRACTION_PROMPT
-
+class TestSessionRetention:
     @pytest.mark.asyncio
-    async def test_assistant_only_claims_are_not_memory_sources(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_sessions_older_than_thirty_days_are_kept_without_retention(
+        self, tmp_path: Path
     ) -> None:
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        manager = MemoryManager(str(tmp_path / "project"))
-        calls: list[str] = []
+        from mewcode.memory.session import cleanup_expired_sessions
 
-        class _Client:
-            async def stream(self, conversation, *, system):
-                del system
-                calls.append(conversation.history[0].content)
-                if False:
-                    yield None
+        manager = SessionManager(str(tmp_path))
+        session = manager.create()
+        session.meta.last_active = datetime.now(timezone.utc) - timedelta(days=400)
+        session.meta.save(manager._sessions_dir / f"{session.session_id}.meta")
+        session.close()
+        deleted_threads: list[str] = []
 
-        conversation = ConversationManager(
-            history=[Message(role="assistant", content="项目使用 PostgreSQL")]
-        )
+        class _Runtime:
+            async def delete_session(self, session_id: str) -> bool:
+                deleted_threads.append(session_id)
+                return True
 
-        await manager.extract(
-            ScriptedChatModel(_Client()), conversation, "openai", session_id="session-a"
-        )
+        removed = await cleanup_expired_sessions(manager, _Runtime(), max_age_days=None)
 
-        assert calls == []
-        assert manager.load() == ""
+        assert removed == 0
+        assert deleted_threads == []
+        resumed = manager.resume(session.session_id)
+        assert resumed is not None
+        resumed.session.close()
 
-    @pytest.mark.asyncio
-    async def test_extraction_cursor_is_scoped_by_session(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_catalog_cleanup_without_retention_removes_nothing(
+        self, tmp_path: Path
     ) -> None:
-        from mewcode.tools.base import StreamEnd, TextDelta
+        manager = SessionManager(str(tmp_path))
+        session = manager.create()
+        session.meta.last_active = datetime.now(timezone.utc) - timedelta(days=400)
+        session.meta.save(manager._sessions_dir / f"{session.session_id}.meta")
+        session.close()
 
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        manager = MemoryManager(str(tmp_path / "project"))
-        prompts: list[str] = []
+        assert manager.cleanup(max_age_days=None) == 0
+        assert [meta.id for meta in manager.list()] == [session.session_id]
 
-        class _Client:
-            async def stream(self, conversation, *, system):
-                del system
-                prompts.append(conversation.history[0].content)
-                yield TextDelta('{"items": []}')
-                yield StreamEnd("end_turn", 0, 0)
+    def test_close_records_clean_end(self, tmp_path: Path) -> None:
+        manager = SessionManager(str(tmp_path))
+        session = manager.create()
+        session_id = session.session_id
+        assert session.meta.ended_at is None
 
-        await manager.extract(
-            ScriptedChatModel(_Client()),
-            ConversationManager(history=[Message(role="user", content="first")]),
-            "openai",
-            session_id="session-a",
-        )
-        await manager.extract(
-            ScriptedChatModel(_Client()),
-            ConversationManager(history=[Message(role="user", content="second")]),
-            "openai",
-            session_id="session-b",
-        )
+        session.close()
 
-        assert len(prompts) == 2
-        assert "second" in prompts[1]
+        meta = SessionMeta.load(manager._sessions_dir / f"{session_id}.meta")
+        assert meta is not None
+        assert meta.ended_at is not None
+        assert meta.ended_at >= meta.last_active
 
-    @pytest.mark.asyncio
-    async def test_extraction_tracks_new_messages_after_history_shrinks(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from mewcode.tools.base import StreamEnd, TextDelta
-
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        manager = MemoryManager(str(tmp_path / "project"))
-        prompts: list[str] = []
-
-        class _Client:
-            async def stream(self, conversation, *, system):
-                del system
-                prompts.append(conversation.history[0].content)
-                yield TextDelta('{"items": []}')
-                yield StreamEnd("end_turn", 0, 0)
-
-        conversation = ConversationManager()
-        for index in range(20):
-            conversation.add_user_message(f"old message {index}")
-        retained = conversation.history[-1]
-
-        await manager.extract(
-            ScriptedChatModel(_Client()), conversation, "openai", session_id="shrunk-session"
-        )
-
-        conversation.replace_history([retained])
-        conversation.add_user_message("新的偏好：回答时先说结论")
-        await manager.extract(
-            ScriptedChatModel(_Client()), conversation, "openai", session_id="shrunk-session"
-        )
-
-        assert len(prompts) == 2
-        assert "新的偏好：回答时先说结论" in prompts[1]
-        assert "old message 19" not in prompts[1]
-
-    @pytest.mark.asyncio
-    async def test_extraction_requires_an_exact_user_source_quote(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from mewcode.tools.base import StreamEnd, TextDelta
-
-        fake_home = tmp_path / "home"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        manager = MemoryManager(str(tmp_path / "project"))
-
-        class _Client:
-            async def stream(self, conversation, *, system):
-                del conversation, system
-                yield TextDelta(
-                    '{"items": ['
-                    '{"category":"用户偏好","content":"使用空格缩进",'
-                    '"source_index":0,"source_quote":"我偏好使用空格缩进"},'
-                    '{"category":"项目知识","content":"项目使用 PostgreSQL",'
-                    '"source_index":0,"source_quote":"项目使用 PostgreSQL"}'
-                    "]}"
-                )
-                yield StreamEnd("end_turn", 0, 0)
-
-        await manager.extract(
-            ScriptedChatModel(_Client()),
-            ConversationManager(
-                history=[Message(role="user", content="我偏好使用空格缩进")]
+    def test_metadata_without_end_time_loads_as_not_ended(self, tmp_path: Path) -> None:
+        path = tmp_path / "old.meta"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "old",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "last_active": "2026-01-01T00:00:00+00:00",
+                }
             ),
-            "openai",
-            session_id="session-a",
+            encoding="utf-8",
         )
 
-        assert "使用空格缩进" in manager.user_path.read_text(encoding="utf-8")
-        assert not manager.project_path.exists()
+        meta = SessionMeta.load(path)
 
-
-class TestMemoryInHomeDirectory:
-    """Launching from the home directory makes both memory levels one file."""
-
-    @pytest.fixture
-    def manager(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MemoryManager:
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-        manager = MemoryManager(str(tmp_path))
-        assert manager.user_path == manager.project_path
-        return manager
-
-    def test_project_memory_does_not_erase_user_preferences(self, manager: MemoryManager) -> None:
-        manager._merge_memory_items([("用户偏好", "回答用中文")])
-        manager._merge_memory_items([("项目知识", "项目用 Python 3.12")])
-        manager._merge_memory_items([("纠正反馈", "不要跳过测试")])
-
-        content = manager.user_path.read_text(encoding="utf-8")
-        assert "- 回答用中文" in content
-        assert "- 项目用 Python 3.12" in content
-        assert "- 不要跳过测试" in content
-
-    def test_one_extraction_with_both_levels_keeps_everything(self, manager: MemoryManager) -> None:
-        manager._merge_memory_items([("用户偏好", "回答用中文"), ("参考资料", "https://example.com")])
-
-        content = manager.user_path.read_text(encoding="utf-8")
-        assert "- 回答用中文" in content
-        assert "- https://example.com" in content
-
-    def test_shared_file_is_loaded_once(self, manager: MemoryManager) -> None:
-        manager._merge_memory_items([("用户偏好", "回答用中文")])
-
-        assert manager.load().count("回答用中文") == 1
-        assert manager.get_display_text().count("回答用中文") == 1
+        assert meta is not None
+        assert meta.ended_at is None

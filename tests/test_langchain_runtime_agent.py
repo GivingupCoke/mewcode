@@ -832,11 +832,20 @@ async def test_sqlite_checkpoint_refuses_symlinked_ancestor_directory(
 
 
 @pytest.mark.asyncio
-async def test_successful_fifth_loop_schedules_memory_extraction() -> None:
+async def test_turns_never_write_long_term_memory() -> None:
+    """Memory is built from finished sessions, never during a turn."""
+
     class _AnswerModel(_Model):
         async def ainvoke(self, messages, **kwargs):
             del messages, kwargs
             return AIMessage(content="finished")
+
+    class _ReadOnlyMemory:
+        def load_prompt(self) -> str:
+            return ""
+
+        def __getattr__(self, name: str):
+            raise AssertionError(f"turn touched long-term memory: {name}")
 
     runtime = LangChainRuntimeAgent(
         model=_AnswerModel(),
@@ -844,19 +853,51 @@ async def test_successful_fifth_loop_schedules_memory_extraction() -> None:
         protocol="anthropic",
         checkpointer=InMemorySaver(),
         session_id="memory-extraction",
+        memory_manager=_ReadOnlyMemory(),  # type: ignore[arg-type]
     )
-    runtime._loop_count = 4
-    scheduled: list[list[str]] = []
-    runtime.schedule_memory_extraction = lambda conversation: scheduled.append(  # type: ignore[method-assign]
-        [message.content for message in conversation.history]
+    for turn in range(6):
+        conversation = ConversationManager()
+        conversation.add_user_message(f"turn {turn}")
+        _ = [event async for event in runtime.run(conversation)]
+
+    assert runtime._loop_count == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_memory_citation_is_hidden_from_output_but_kept_in_history(streaming: bool) -> None:
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    reply = "测试用 make test。\n<memory-used>p12 u3</memory-used>"
+
+    class _Streaming(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            del tools, kwargs
+            return self
+
+    class _Plain(_Model):
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            return AIMessage(content=reply)
+
+    model = _Streaming(messages=iter([AIMessage(content=reply)])) if streaming else _Plain()
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id=f"citation-{streaming}",
     )
     conversation = ConversationManager()
-    conversation.add_user_message("fifth turn")
+    conversation.add_user_message("怎么跑测试")
 
-    _ = [event async for event in runtime.run(conversation)]
+    events = [event async for event in runtime.run(conversation)]
 
-    assert runtime._loop_count == 5
-    assert scheduled == [["fifth turn", "finished"]]
+    shown = "".join(event.text for event in events if isinstance(event, StreamText))
+    assert "make test" in shown
+    assert "memory-used" not in shown and "p12" not in shown
+    # The transcript keeps the tag; the memory pipeline counts it later.
+    assert "<memory-used>p12 u3</memory-used>" in conversation.history[-1].content
 
 
 @pytest.mark.asyncio

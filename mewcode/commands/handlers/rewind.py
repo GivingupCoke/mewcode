@@ -6,6 +6,24 @@ import time
 from mewcode.commands.registry import Command, CommandType
 
 
+def _request_text(conversation, index: int) -> str:
+    history = conversation.history
+    return str(history[index].content) if 0 <= index < len(history) else ""
+
+
+def _record_rewind(ctx, user_text: str) -> None:
+    """Mark the transcript so long-term memory skips the discarded turns."""
+    from mewcode.memory.session import make_rewind_marker
+
+    session = getattr(ctx, "session", None)
+    if session is None:
+        return
+    try:
+        session.append_record(make_rewind_marker(user_text))
+    except (OSError, RuntimeError):
+        ctx.ui.add_system_message("回退标记写入会话记录失败，被回退的内容仍可能被整理进长期记忆。")
+
+
 async def _handle_rewind(ctx) -> None:
     try:
         await _rewind(ctx)
@@ -93,12 +111,16 @@ async def _rewind(ctx) -> None:
         changed = fh.rewind(idx, expected_sequence=snap.sequence)
         if inspect.isawaitable(changed):
             changed = await changed
+        rewound_text = _request_text(ctx.conversation, snap.message_index)
         await ctx.agent.rewind_conversation(ctx.conversation, snap.message_index)
+        _record_rewind(ctx, rewound_text)
         ctx.ui.add_system_message(
             f"⟲ Rewound to checkpoint {checkpoint}. Restored {len(changed)} file(s) and conversation."
         )
     elif option == 2:
+        rewound_text = _request_text(ctx.conversation, snap.message_index)
         await ctx.agent.rewind_conversation(ctx.conversation, snap.message_index)
+        _record_rewind(ctx, rewound_text)
         ctx.ui.add_system_message(
             f"⟲ Rewound conversation to checkpoint {checkpoint}. Files unchanged."
         )

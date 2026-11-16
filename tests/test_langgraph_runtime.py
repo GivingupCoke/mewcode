@@ -798,7 +798,9 @@ async def test_plan_approval_accepts_mapping_responses(approved: bool) -> None:
                     ],
                 )
             assert isinstance(messages[-1], ToolMessage)
-            assert messages[-1].status == ("success" if approved else "error")
+            # Keeping on planning is a normal review outcome, not a failed call.
+            assert messages[-1].status == "success"
+            assert ("Plan approved" in messages[-1].content) is approved
             return AIMessage(content="done")
 
     registry = ToolRegistry()

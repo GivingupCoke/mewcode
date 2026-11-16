@@ -377,7 +377,7 @@ async def test_expired_live_session_is_not_deleted(tmp_path):
         async def delete_session(self, session_id):
             pytest.fail("deleted the checkpoint of a live owner")
     try:
-        assert await cleanup_expired_sessions(manager, Runtime()) == 0
+        assert await cleanup_expired_sessions(manager, Runtime(), max_age_days=30) == 0
         assert manager.list()[0].id == session.session_id
     finally:
         session.close()

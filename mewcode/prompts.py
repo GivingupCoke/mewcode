@@ -114,6 +114,7 @@ USING_TOOLS_SECTION = PromptSection(
  - When running multiple independent Bash commands, make separate parallel tool calls rather than chaining with &&.
  - Use the Agent tool to delegate complex, multi-step tasks to specialized sub-agents.
  - When the user asks multiple agents to collaborate, form a team, or needs agents to communicate with each other, use TeamCreate to create a team, then spawn teammates with the Agent tool's team_name parameter. Teammates are long-running and communicate via SendMessage, unlike regular sub-agents which block and return inline.
+ - For a task with three or more distinct steps, track it with TodoWrite: list the steps, mark one in_progress before starting it, and mark it completed as soon as it is done; add or split steps when you learn more. Skip it for simple tasks and for answering questions.
  - Some specialized tools are deferred and not listed in your initial tool set. If you need a tool that isn't available, use ToolSearch to find and load it.""",
 )
 
@@ -157,75 +158,43 @@ def environment_section(work_dir: str) -> PromptSection:
 
 
 # ---------------------------------------------------------------------------
-# Plan 模式提示语（对应 Go 版 plan_mode.go）
+# Plan 模式提示语：边查边问的对话式规划，计划写入计划文件后用 ExitPlanMode 提交审批
 # ---------------------------------------------------------------------------
 
 _PLAN_MODE_FULL_REMINDER = """\
-Plan mode is active. The user indicated that they do not want you to execute yet -- you MUST NOT make any edits (with the exception of the plan file mentioned below), run any non-readonly tools (including changing configs or making commits), or otherwise make any changes to the system. This supercedes any other instructions you have received.
+Plan mode is active. The user wants a plan before any execution. You MUST NOT edit files (except the plan file below), run commands that change anything, change configs, or make commits. This supersedes any other instructions. If the user asks you to just do the task while plan mode is active, plan how to do it instead.
 
-## Plan File Info:
-{plan_file_info}
-You should build your plan incrementally by writing to or editing this file. NOTE that this is the only file you are allowed to edit - other than this you are only allowed to take READ-ONLY actions.
+## Plan file
+Plan file: {plan_path}
+This is the only file you may edit. If it exists, read it and update it with EditFile; otherwise create it with WriteFile. All other actions must be read-only.
 
-## Plan Workflow
+## How to plan
+Plan through a conversation, not a fixed procedure. Alternate between looking things up and asking, and stop as soon as the plan leaves no decision to whoever implements it.
 
-### Phase 1: Initial Understanding
-Goal: Gain a comprehensive understanding of the user's request by reading through code and asking them questions.
+- Facts you can discover, find yourself: read and search the code, configs and docs, and run read-only commands. Never ask the user where something is or how the code currently works. For a broad search you may use the Agent tool with subagent_type="explore"; for a small task, just read the files.
+- Decisions you cannot discover, ask: the goal and what counts as done, scope, preferences, and trade-offs between real alternatives. Use AskUserQuestion with a radio or checkbox question offering 2-4 mutually exclusive options, the recommended one first and marked "(Recommended)". Ask only questions whose answer changes the plan; group up to 3 related questions in one call. If the prompt itself is ambiguous, you may ask before exploring; otherwise explore first.
+- After each answer, explore again if needed, and ask again if a new decision appears. A simple, clear task may need no questions at all.
+- If a question goes unanswered, proceed with your recommended option and list it as an assumption in the plan.
 
-1. Focus on understanding the user's request and the code associated with their request. Actively search for existing functions, utilities, and patterns that can be reused.
-2. Use the Agent tool with subagent_type="explore" to explore the codebase. You can launch up to 3 explore agents IN PARALLEL.
+## The plan
+Write the plan to the plan file when it is complete. Keep it concise and readable by both people and agents:
+- Summary: what changes and why
+- Key changes, grouped by behavior or subsystem; name files only where it prevents mistakes
+- Test plan: how the change will be verified
+- Assumptions and defaults you chose
 
-### Phase 2: Design
-Goal: Design an implementation approach.
-Call the Agent tool with subagent_type="plan" to design the implementation based on the user's intent and your exploration results.
-
-### Phase 3: Review
-Goal: Review the plan(s) and ensure alignment with the user's intentions.
-1. Read the critical files identified by agents to deepen your understanding
-2. Ensure that the plans align with the user's original request
-
-### Phase 4: Final Plan
-Goal: Write your final plan to the plan file (the only file you can edit).
-- Begin with a Context section explaining why this change is being made
-- Include only your recommended approach
-- Include the paths of critical files to be modified
-- Include a verification section describing how to test the changes
-
-### Phase 5: Call ExitPlanMode
-At the very end of your turn, call ExitPlanMode to indicate that you are done planning."""
-
-_PLAN_MODE_SPARSE_REMINDER = (
-    "Plan mode still active (see full instructions earlier in conversation). "
-    "Read-only except plan file ({plan_path}). Follow 5-phase workflow."
-)
-
-_REMINDER_INTERVAL = 5
+Then call ExitPlanMode at the end of your turn. The user may approve it, or keep planning and send feedback; on feedback, revise the plan file, ask again if needed, and call ExitPlanMode again. Do not use TodoWrite in plan mode; it is for tracking execution after approval."""
 
 
-def build_plan_mode_reminder(
-    plan_path: str, plan_exists: bool, iteration: int
-) -> str:
-    if plan_exists:
-        plan_file_info = (
-            f"Plan file: {plan_path}\n"
-            f"A plan file already exists at {plan_path}. "
-            "You can read it and make incremental edits using the EditFile tool."
-        )
-    else:
-        plan_file_info = (
-            f"Plan file: {plan_path}\n"
-            f"No plan file exists yet. You should create your plan at {plan_path} "
-            "using the WriteFile tool."
-        )
+def build_plan_mode_reminder(plan_path: str) -> str:
+    """Return the plan mode section of the system prompt.
 
-    if iteration == 1:
-        return _PLAN_MODE_FULL_REMINDER.format(plan_file_info=plan_file_info)
-
-    attachment_index = (iteration - 1) // _REMINDER_INTERVAL
-    if attachment_index % _REMINDER_INTERVAL == 0:
-        return _PLAN_MODE_FULL_REMINDER.format(plan_file_info=plan_file_info)
-
-    return _PLAN_MODE_SPARSE_REMINDER.format(plan_path=plan_path)
+    The text depends only on the plan path, so it stays byte-identical for
+    the whole plan mode session: no turn counter and no "file exists yet"
+    state, either of which would change the system prompt and invalidate
+    the provider's cached prefix.
+    """
+    return _PLAN_MODE_FULL_REMINDER.format(plan_path=plan_path)
 
 
 # ---------------------------------------------------------------------------

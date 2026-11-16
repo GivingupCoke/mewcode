@@ -9,15 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from mewcode.agents.task_manager import TaskManager
-from mewcode.conversation import ConversationManager
 from mewcode.hooks import Action, Hook, HookContext, HookEngine
 from mewcode.runtime.background_tasks import (
     BackgroundTaskSupervisor,
     TaskKind,
     TaskStatus,
 )
-from mewcode.tools import ToolRegistry
-from runtime_support import Agent
 
 
 class TestBackgroundTaskSupervisor:
@@ -225,33 +222,6 @@ class TestBackgroundTaskSupervisor:
 
 class TestBackgroundTaskIntegration:
     @pytest.mark.asyncio
-    async def test_app_shares_supervisor_and_stops_background_tasks(self) -> None:
-        from mewcode.app import MewCodeApp
-
-        hook_engine = HookEngine([])
-        app = MewCodeApp(providers=[], hook_engine=hook_engine)
-        assert app.task_manager.task_supervisor is app.task_supervisor
-        assert hook_engine.task_supervisor is app.task_supervisor
-
-        started = asyncio.Event()
-
-        async def work() -> None:
-            started.set()
-            await asyncio.Event().wait()
-
-        record = app.task_supervisor.start(
-            work,
-            kind=TaskKind.SYSTEM,
-            name="notification-poll",
-        )
-        await started.wait()
-
-        await app._shutdown_background_tasks(timeout=1.0)
-
-        assert record.status is TaskStatus.CANCELLED
-        assert app.task_supervisor.active_count == 0
-
-    @pytest.mark.asyncio
     async def test_async_hook_is_registered_and_cancelled(self) -> None:
         supervisor = BackgroundTaskSupervisor()
         started = asyncio.Event()
@@ -360,50 +330,3 @@ class TestBackgroundTaskIntegration:
         )
         assert supervisor.cancel(task_id)
         await supervisor.wait(task_id)
-
-    @pytest.mark.asyncio
-    async def test_agent_memory_extraction_uses_snapshot_and_unique_task(
-        self, tmp_path
-    ) -> None:
-        supervisor = BackgroundTaskSupervisor()
-        release = asyncio.Event()
-        seen: list[ConversationManager] = []
-        memory_manager = MagicMock()
-        agent = Agent(
-            client=MagicMock(),
-            registry=ToolRegistry(),
-            protocol="openai",
-            work_dir=str(tmp_path),
-            memory_manager=memory_manager,
-            task_supervisor=supervisor,
-        )
-
-        async def extract(
-            _client: object,
-            snapshot: ConversationManager,
-            _protocol: str,
-            *,
-            session_id: str,
-        ) -> None:
-            assert session_id == agent.session_id
-            seen.append(snapshot)
-            await release.wait()
-
-        memory_manager.extract = AsyncMock(side_effect=extract)
-        conversation = ConversationManager()
-        conversation.add_user_message("first")
-
-        first = agent.schedule_memory_extraction(conversation)
-        second = agent.schedule_memory_extraction(conversation)
-        await asyncio.sleep(0)
-
-        assert first is second
-        assert len(seen) == 1
-        assert seen[0] is not conversation
-        assert seen[0].history[0].content == "first"
-
-        conversation.history[0].content = "changed later"
-        assert seen[0].history[0].content == "first"
-
-        release.set()
-        await supervisor.wait(first.id)

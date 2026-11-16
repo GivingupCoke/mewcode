@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from langchain.agents import create_agent
 
@@ -25,6 +26,29 @@ from mewcode.langgraph_runtime.tools import (
 )
 from mewcode.permissions import PermissionChecker
 from mewcode.tools import ToolRegistry
+
+
+_OFFICIAL_ANTHROPIC_HOST = "api.anthropic.com"
+
+
+def _prompt_cache_middleware(model: Any) -> tuple[Any, ...]:
+    """Enable Anthropic prompt caching on the official API only.
+
+    OpenAI and DeepSeek cache identical prefixes automatically; Anthropic only
+    caches up to explicit ``cache_control`` breakpoints. The middleware also
+    sends a top-level ``cache_control`` field that Anthropic-compatible third
+    party endpoints may not accept, so custom base URLs are left unchanged.
+    """
+    from langchain_anthropic import ChatAnthropic
+
+    if not isinstance(model, ChatAnthropic):
+        return ()
+    host = urlparse(str(model.anthropic_api_url or "")).hostname
+    if host != _OFFICIAL_ANTHROPIC_HOST:
+        return ()
+    from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
+
+    return (AnthropicPromptCachingMiddleware(unsupported_model_behavior="ignore"),)
 
 
 def build_mewcode_graph(
@@ -97,6 +121,9 @@ def build_mewcode_graph(
             execution,
             MewCodeOutputLimitRecoveryMiddleware(),
             MewCodeToolCallAdmissionMiddleware(max_model_calls, hook_engine),
+            # Innermost, so it marks the final system prompt that the
+            # execution middleware installs for each call.
+            *_prompt_cache_middleware(model),
         ),
         state_schema=MewCodeState,
         checkpointer=checkpointer,

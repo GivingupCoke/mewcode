@@ -157,6 +157,22 @@ class WorktreeConfig:
 
 
 @dataclass
+class SessionConfig:
+    # None keeps sessions forever; only an explicit user setting deletes them.
+    retention_days: int | None = None
+
+
+@dataclass
+class MemoryConfig:
+    enabled: bool = True
+    # A session that did not exit normally is mined once idle this long.
+    idle_minutes: int = 60
+    # Entries neither used nor re-confirmed on this many active days are
+    # removed; None keeps them forever.
+    max_unused_active_days: int | None = 30
+
+
+@dataclass
 class AppConfig:
     providers: list[ProviderConfig]
     permission_mode: str = "default"
@@ -185,6 +201,8 @@ class AppConfig:
     worktree_fields_explicit: frozenset[str] = field(
         default_factory=frozenset, repr=False
     )
+    session: SessionConfig = field(default_factory=SessionConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
     provider_models: list[dict[str, str]] = field(default_factory=list, repr=False)
@@ -308,6 +326,8 @@ def _load_single_file(
         worktree_fields_explicit=frozenset(
             raw["worktree"] if isinstance(raw.get("worktree"), dict) else ()
         ),
+        session=SessionConfig(**validated["session"]),
+        memory=MemoryConfig(**validated["memory"]),
         teammate_mode=validated["teammate_mode"],
         enable_coordinator_mode=validated["enable_coordinator_mode"],
         max_iterations=validated["max_iterations"],

@@ -467,19 +467,40 @@ class TestSessionHandler:
 
 class TestMemoryHandler:
     @pytest.mark.asyncio
-    async def test_memory_display(self) -> None:
+    async def test_memory_display(self, tmp_path, monkeypatch) -> None:
         from mewcode.commands.handlers.memory import handle_memory
+        from mewcode.memory.store import MemoryStore
 
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        store = MemoryStore(tmp_path / "project")
+        store.write_consolidated("project", "## 命令\n- make test", "- 测试用 make test")
         ui = MockUI()
-        mm = MagicMock()
-        mm.get_display_text.return_value = "记忆内容"
         ctx = _make_context(args="", ui=ui)
-        ctx.memory_manager = mm
+        ctx.memory_manager = store
         await handle_memory(ctx)
-        assert "记忆内容" in ui.messages[0]
+        assert "测试用 make test" in ui.messages[0]
+        assert "暂无记忆" in ui.messages[0]  # the user scope is still empty
 
     @pytest.mark.asyncio
-    async def test_memory_clear(self) -> None:
+    async def test_memory_display_lists_entries_forgotten_by_disuse(self, tmp_path, monkeypatch) -> None:
+        from mewcode.commands.handlers.memory import handle_memory
+        from mewcode.memory.store import MemoryStore
+
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        store = MemoryStore(tmp_path / "project")
+        store.write_consolidated("project", "## 命令\n- [p2] make test", "- 测试用 make test [p2]")
+        usage = store.load_usage("project")
+        usage["forgotten"] = [{"id": "p1", "text": "旧命令 old-cmd", "date": "2026-11-15"}]
+        store.save_usage("project", usage)
+        ui = MockUI()
+        ctx = _make_context(args="", ui=ui)
+        ctx.memory_manager = store
+        await handle_memory(ctx)
+        assert "长期未用而删除" in ui.messages[0]
+        assert "旧命令 old-cmd" in ui.messages[0]
+
+    @pytest.mark.asyncio
+    async def test_memory_clear_requires_confirmation(self) -> None:
         from mewcode.commands.handlers.memory import handle_memory
 
         ui = MockUI()
@@ -487,7 +508,22 @@ class TestMemoryHandler:
         ctx = _make_context(args="clear", ui=ui)
         ctx.memory_manager = mm
         await handle_memory(ctx)
+        mm.clear.assert_not_called()
+        assert "/memory clear --yes" in ui.messages[0]
+
+    @pytest.mark.asyncio
+    async def test_memory_clear(self) -> None:
+        from mewcode.commands.handlers.memory import handle_memory
+
+        ui = MockUI()
+        mm = MagicMock()
+        agent = MagicMock()
+        ctx = _make_context(args="clear --yes", ui=ui)
+        ctx.memory_manager = mm
+        ctx.agent = agent
+        await handle_memory(ctx)
         mm.clear.assert_called_once()
+        agent.refresh_memory_snapshot.assert_called_once()
         assert "清空" in ui.messages[0]
 
     @pytest.mark.asyncio
@@ -498,7 +534,7 @@ class TestMemoryHandler:
         ctx = _make_context(args="", ui=ui)
         ctx.memory_manager = None
         await handle_memory(ctx)
-        assert "未初始化" in ui.messages[0]
+        assert "未启用" in ui.messages[0]
 
 # ---------------------------------------------------------------------------
 # 集成测试：register_all_commands
@@ -630,7 +666,7 @@ class TestSessionResumeHandler:
 
 @pytest.mark.asyncio
 async def test_line_entrypoint_rebinds_file_worker_with_dynamic_agent_boundary() -> None:
-    from mewcode.__main__ import _install_execution_boundary_sync
+    from mewcode.runtime.assembly import install_execution_boundary_sync
 
     calls = []
     class Sandbox:
@@ -645,7 +681,7 @@ async def test_line_entrypoint_rebinds_file_worker_with_dynamic_agent_boundary()
     agent = type("Agent", (), {})()
     agent.work_dir = "/restored/worktree"
     agent.permission_mode = "plan"
-    tracker = _install_execution_boundary_sync(
+    tracker = install_execution_boundary_sync(
         agent, Sandbox(), file_worker=Worker(), mcp_manager=None
     )
 

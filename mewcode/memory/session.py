@@ -31,7 +31,6 @@ from mewcode.path_security import (
 )
 
 SESSIONS_DIR = ".mewcode/sessions"
-DEFAULT_MAX_AGE_DAYS = 30
 TITLE_MAX_LENGTH = 50
 
 SESSION_SUMMARY_PROMPT = (
@@ -91,6 +90,9 @@ class RecordType(str, Enum):
     # 包含摘要文本和原样保留的 keep 尾部（以序列化 record 形式内联），
     # 使 resume 可以仅凭此标记重建压缩后的状态，无需重放标记之前的原始前缀。
     COMPACT_BOUNDARY = "compact_boundary"
+    # /rewind 回退对话时写入。记录被回退到的那条用户请求的开头文字，
+    # 长期记忆提取据此丢弃被撤销的对话（会话恢复不读取 JSONL）。
+    REWIND = "rewind"
 
 
 @dataclass
@@ -231,6 +233,18 @@ def make_compact_boundary(summary: str, keep: list[Message]) -> SessionRecord:
     return SessionRecord(
         type=RecordType.COMPACT_BOUNDARY,
         content=payload,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
+REWIND_TEXT_LENGTH = 200
+
+
+def make_rewind_marker(user_text: str) -> SessionRecord:
+    """Record that the conversation was rewound to before ``user_text``."""
+    return SessionRecord(
+        type=RecordType.REWIND,
+        content={"user_text": user_text[:REWIND_TEXT_LENGTH]},
         timestamp=datetime.now(timezone.utc),
     )
 
@@ -433,6 +447,9 @@ class SessionMeta:
     output_tokens: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_active: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Set when the owning process closes the session normally; a session whose
+    # ended_at is older than last_active was resumed or did not exit cleanly.
+    ended_at: datetime | None = None
 
     def save(self, path: Path, *, root: Path | None = None) -> None:
         data = {
@@ -448,6 +465,7 @@ class SessionMeta:
             "output_tokens": self.output_tokens,
             "created_at": self.created_at.isoformat(),
             "last_active": self.last_active.isoformat(),
+            "ended_at": self.ended_at.isoformat() if self.ended_at else None,
         }
         candidate = absolute_path(path)
         security_root = absolute_path(root) if root is not None else Path(candidate.anchor)
@@ -479,6 +497,11 @@ class SessionMeta:
                 output_tokens=output_tokens,
                 created_at=datetime.fromisoformat(data["created_at"]),
                 last_active=datetime.fromisoformat(data["last_active"]),
+                ended_at=(
+                    datetime.fromisoformat(data["ended_at"])
+                    if data.get("ended_at")
+                    else None
+                ),
             )
         except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError):
             return None
@@ -577,6 +600,8 @@ class Session:
     def close(self) -> None:
         if self._closed:
             return
+        self.meta.ended_at = datetime.now(timezone.utc)
+        self._save_meta()
         self._closed = True
         try:
             if self._file is not None and not self._file.closed:
@@ -743,6 +768,27 @@ class SessionManager:
         with state_ownership_lock(self._sessions_dir / f"{session_id}.meta", timeout=timeout):
             yield
 
+    def read_transcript_if_idle(self, session_id: str) -> str | None:
+        """Return the JSONL transcript, or None while another owner holds it.
+
+        The ownership lock is held only while reading, so a session that is
+        being resumed or is still running is never read half-written.
+        """
+        if not _is_valid_session_id(session_id):
+            return None
+        try:
+            with self.deletion_guard(session_id, timeout=0):
+                return secure_read_text(
+                    self._sessions_dir / f"{session_id}.jsonl",
+                    root=Path(self._workspace_root),
+                )
+        except TimeoutError:
+            return None
+        except FileNotFoundError:
+            return ""
+        except (OSError, UnicodeError, ValueError):
+            return None
+
     def delete(self, session_id: str, *, timeout: float = DEFAULT_LOCK_TIMEOUT) -> bool:
         if not _is_valid_session_id(session_id):
             return False
@@ -762,12 +808,15 @@ class SessionManager:
         ) or deleted
         return deleted
 
-    def cleanup(self, max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
+    def cleanup(self, max_age_days: int | None) -> int:
         """Remove expired catalog files only.
 
-        Production callers should use ``cleanup_expired_sessions`` so the
-        authoritative LangGraph checkpoint is deleted first.
+        ``None`` keeps every session. Production callers should use
+        ``cleanup_expired_sessions`` so the authoritative LangGraph checkpoint
+        is deleted first.
         """
+        if max_age_days is None:
+            return 0
         expired = self.expired_session_ids(max_age_days)
         removed = 0
         for session_id in expired:
@@ -779,9 +828,7 @@ class SessionManager:
                 continue
         return removed
 
-    def expired_session_ids(
-        self, max_age_days: int = DEFAULT_MAX_AGE_DAYS
-    ) -> list[str]:
+    def expired_session_ids(self, max_age_days: int) -> list[str]:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
         expired: list[str] = []
         for meta_path in list(self._sessions_dir.glob("*.meta")):
@@ -798,10 +845,16 @@ class SessionManager:
 async def cleanup_expired_sessions(
     manager: SessionManager,
     runtime: Any,
-    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+    max_age_days: int | None,
 ) -> int:
-    """Delete checkpoint state before removing its human-readable catalog."""
+    """Delete checkpoint state before removing its human-readable catalog.
 
+    ``None`` (the default configuration) keeps every session: sessions are
+    the source material for long-term memory and must not disappear silently.
+    """
+
+    if max_age_days is None:
+        return 0
     removed = 0
     for session_id in manager.expired_session_ids(max_age_days):
         try:

@@ -1,10 +1,4 @@
-from mewcode.memory.auto_memory import MemoryManager
 from mewcode.memory.instructions import load_instructions, process_includes
-from mewcode.memory.recall import (
-    RelevantMemory,
-    find_relevant_memories,
-    render_reminder,
-)
 from mewcode.memory.session import (
     ResumeResult,
     Session,
@@ -15,26 +9,26 @@ from mewcode.memory.session import (
     cleanup_expired_sessions,
     generate_session_summary,
     make_compact_boundary,
+    make_rewind_marker,
     parse_compact_boundary,
     validate_message_chain,
 )
+from mewcode.memory.store import MemoryStore
 
 __all__ = [
-    "MemoryManager",
-    "RelevantMemory",
+    "MemoryStore",
     "ResumeResult",
     "Session",
     "SessionManager",
     "SessionMeta",
     "SessionRecord",
-    "find_relevant_memories",
+    "build_time_gap_message",
+    "cleanup_expired_sessions",
     "generate_session_summary",
     "load_instructions",
     "make_compact_boundary",
+    "make_rewind_marker",
     "parse_compact_boundary",
     "process_includes",
-    "render_reminder",
     "validate_message_chain",
-    "build_time_gap_message",
-    "cleanup_expired_sessions",
 ]

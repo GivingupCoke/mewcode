@@ -463,14 +463,10 @@ async def test_cancelled_output_watcher_still_cleans_owned_process(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["textual", "line"])
-async def test_escape_only_cancels_foreground_and_exit_cleans_managed(tmp_path, surface):
+async def test_escape_only_cancels_foreground_and_exit_cleans_managed(tmp_path):
     from types import SimpleNamespace
-    if surface == "textual":
-        pytest.importorskip("langchain_core")
-        from mewcode.app import MewCodeApp
-    else:
-        from mewcode.line_terminal import LineTerminalRunner
+
+    from mewcode.line_terminal import LineTerminalRunner
 
     executor = SandboxExecutor()
     manager = ProcessTaskManager(executor, cancel_grace=0.05, cleanup_timeout=2, services_root=tmp_path / "services")
@@ -483,20 +479,12 @@ async def test_escape_only_cancels_foreground_and_exit_cleans_managed(tmp_path, 
         await eventually(lambda: bool(background.stdout))
         await eventually(lambda: bool(manager.service_output(service.id)))
         await asyncio.sleep(0.1)
-        if surface == "textual":
-            ui = SimpleNamespace(
-                _agent_task=foreground, _active_tool_name="Bash", _cancelling_agent_tasks=set(),
-                _cancel_cleanup_finished=lambda _: None, _finish_streaming=lambda: None,
-                _clear_pending_interaction_ui=lambda: None, _show_system_message=lambda _: None,
-            )
-            MewCodeApp.action_cancel(ui)
-        else:
-            ui = SimpleNamespace(
-                _turn_task=foreground, _active_tool_name="Bash", _cancel_turn_requested=False,
-                _stop_tool_status=lambda: None, _set_run_state=lambda _: None,
-                _append_transcript=lambda *_: None,
-            )
-            LineTerminalRunner._cancel_active_turn(ui)
+        ui = SimpleNamespace(
+            _turn_task=foreground, _active_tool_name="Bash", _cancel_turn_requested=False,
+            _stop_tool_status=lambda: None, _set_run_state=lambda _: None,
+            _append_transcript=lambda *_: None,
+        )
+        LineTerminalRunner._cancel_active_turn(ui)
         with pytest.raises(asyncio.CancelledError) as cancelled:
             await asyncio.wait_for(foreground, 3)
         assert cancelled.value.confirmed

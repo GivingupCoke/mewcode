@@ -9,9 +9,7 @@ from mewcode.agents.loader import AgentLoader
 from mewcode.config import load_config
 from mewcode.context.manager import ensure_session_dir
 from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
-from mewcode.memory.auto_memory import MemoryManager
 from mewcode.memory.instructions import load_instructions
-from mewcode.memory.recall import RelevantMemory, render_reminder, scan_memory_files
 from mewcode.memory.session import SessionManager
 from mewcode.path_security import (
     is_link_like,
@@ -98,29 +96,34 @@ def test_project_skill_directory_symlink_is_not_loaded(tmp_path: Path) -> None:
     assert "directory-link" not in SkillLoader(str(project)).load_all()
 
 
-def test_project_flat_and_recalled_memory_links_are_not_loaded(
-    tmp_path: Path,
+def test_linked_memory_files_are_not_loaded_or_migrated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = tmp_path / "project"
-    memory_dir = project / ".mewcode" / "memory"
-    memory_dir.mkdir(parents=True)
-    outside_flat = tmp_path / "flat.md"
-    outside_flat.write_text("FLAT_MEMORY_SENTINEL", encoding="utf-8")
-    _symlink(outside_flat, project / ".mewcode" / "memories.md")
-    outside_recall = tmp_path / "recall.md"
-    outside_recall.write_text(
-        "---\ndescription: linked\ntype: project\n---\nRECALL_SENTINEL",
-        encoding="utf-8",
-    )
-    linked_recall = memory_dir / "linked.md"
-    _symlink(outside_recall, linked_recall)
+    from mewcode.memory.store import PROJECT_SCOPE, USER_SCOPE, MemoryStore
 
-    assert "FLAT_MEMORY_SENTINEL" not in MemoryManager(str(project)).load()
-    assert scan_memory_files(memory_dir, "project") == []
-    rendered = render_reminder(
-        [RelevantMemory(path=str(linked_recall), mtime_ms=0)]
-    )
-    assert "RECALL_SENTINEL" not in rendered
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    (project / ".mewcode").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    outside_flat = tmp_path / "flat.md"
+    outside_flat.write_text("### 项目知识\n- FLAT_MEMORY_SENTINEL\n", encoding="utf-8")
+    _symlink(outside_flat, project / ".mewcode" / "memories.md")
+    store = MemoryStore(project)
+    outside_summary = tmp_path / "summary.md"
+    outside_summary.write_text("SUMMARY_SENTINEL", encoding="utf-8")
+    store.paths(PROJECT_SCOPE).root.mkdir(parents=True)
+    _symlink(outside_summary, store.paths(PROJECT_SCOPE).summary)
+
+    store.migrate_legacy({})
+
+    assert "SUMMARY_SENTINEL" not in store.load_prompt()
+    queued = [
+        path.read_text(encoding="utf-8")
+        for scope in (USER_SCOPE, PROJECT_SCOPE)
+        for path in store.list_pending(scope)
+    ]
+    assert not any("FLAT_MEMORY_SENTINEL" in text for text in queued)
 
 
 @pytest.mark.parametrize("broken", [False, True])

@@ -155,6 +155,22 @@ NotificationProvider = Callable[[], Sequence[BaseMessage]]
 CancellationReporter = Callable[[str, str, CancellationResult], None]
 
 
+_PLAN_APPROVED = (
+    "Plan approved. Continue with implementation. If the work has several steps, "
+    "first record them with TodoWrite and keep their status updated as you go."
+)
+_PLAN_FEEDBACK = (
+    "The user did not approve the plan yet and stays in plan mode. Their feedback:\n"
+    "{feedback}\n"
+    "Revise the plan file to address it. If something is still unclear, ask with "
+    "AskUserQuestion. When the plan is ready, call ExitPlanMode again."
+)
+_PLAN_KEEP_PLANNING = (
+    "The user chose to keep planning and has not given feedback yet; plan mode "
+    "stays active. Do not call any more tools: end your turn and wait for the "
+    "user's next message."
+)
+
 class ModelCallLimitExceeded(RuntimeError):
     """Raised before a primary model call would exceed the product limit."""
 
@@ -1116,22 +1132,24 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                         return validation_message
                 raise
             normalized = getattr(plan_response, "value", plan_response)
+            feedback = ""
             if isinstance(normalized, Mapping):
                 approved = bool(normalized.get("approved"))
+                feedback = str(normalized.get("feedback") or "").strip()
             else:
                 approved = normalized is True or (
                     isinstance(normalized, str)
                     and normalized in {"allow", "approve"}
                 )
-            text = (
-                "Plan approved. Continue with implementation."
-                if approved
-                else f"Plan not approved. Feedback: {normalized}"
-            )
+            if approved:
+                text = _PLAN_APPROVED
+            elif feedback:
+                text = _PLAN_FEEDBACK.format(feedback=feedback)
+            else:
+                text = _PLAN_KEEP_PLANNING
             await self._run_post_hook(node, call)
-            return self._message(
-                request, text, not approved, 0.0, executed=True
-            )
+            # Keeping on planning is a normal outcome, not a failed tool call.
+            return self._message(request, text, False, 0.0, executed=True)
 
         started = time.monotonic()
         stream_writer = get_stream_writer()

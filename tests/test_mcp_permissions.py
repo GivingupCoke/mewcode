@@ -715,79 +715,34 @@ async def test_mcp_manager_rebinds_live_clients_to_new_sandbox_policy(
 
 
 @pytest.mark.asyncio
-async def test_app_applies_latest_agent_boundary_to_mcp(tmp_path: Path) -> None:
-    from mewcode.app import MewCodeApp
+async def test_boundary_sync_applies_only_latest_agent_boundary_to_mcp(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
 
-    app = object.__new__(MewCodeApp)
-    app._pending_mcp_boundary = (str(tmp_path), PermissionMode.PLAN)
-    app.mcp_manager = MagicMock()
-    app.mcp_manager.rebind_sandbox = AsyncMock()
-    app._sandbox_manager = MagicMock()
+    from mewcode.runtime.assembly import install_execution_boundary_sync
+
+    mcp_manager = MagicMock()
+    mcp_manager.rebind_sandbox = AsyncMock()
+    sandbox_manager = MagicMock()
     policy = object()
-    app._sandbox_manager.policy_for.return_value = policy
-    app._show_error = MagicMock()
+    sandbox_manager.policy_for.return_value = policy
+    agent = SimpleNamespace(execution_boundary_changed=None)
+    tracker = install_execution_boundary_sync(
+        agent, sandbox_manager, mcp_manager=mcp_manager
+    )
+    assert tracker is not None
 
-    await app._sync_mcp_execution_boundary()
+    # Two changes before the sync task runs: only the latest one is applied.
+    agent.execution_boundary_changed("/stale", PermissionMode.DEFAULT)
+    agent.execution_boundary_changed(str(tmp_path), PermissionMode.PLAN)
+    await tracker.close()
 
-    app._sandbox_manager.policy_for.assert_called_once_with(
+    sandbox_manager.policy_for.assert_called_once_with(
         PermissionMode.PLAN,
         workspace_root=str(tmp_path),
     )
-    app.mcp_manager.rebind_sandbox.assert_awaited_once_with(policy)
-    assert app._pending_mcp_boundary is None
-
-
-def test_mcp_server_trust_widget_describes_connection_without_credentials() -> None:
-    from mewcode.permission_dialog import InlineMCPServerTrustWidget
-
-    widget = InlineMCPServerTrustWidget(
-        server_name="github",
-        connection="HTTP https://example.com/mcp",
-    )
-
-    content = widget._build_content().plain
-    assert "Trust MCP server" in content
-    assert "github" in content
-    assert "https://example.com/mcp" in content
-    assert "headers" not in content
-
-
-@pytest.mark.asyncio
-async def test_app_mcp_trust_prompt_returns_user_selection() -> None:
-    import asyncio
-
-    from mewcode.app import MewCodeApp
-    from mewcode.config import MCPServerConfig
-    from mewcode.permission_dialog import InlineMCPServerTrustWidget
-
-    app = MewCodeApp([])
-    config = MCPServerConfig(
-        name="filesystem",
-        command="npx",
-        args=["-y", "@modelcontextprotocol/server-filesystem", "."],
-    )
-    assert (
-        MewCodeApp._describe_mcp_connection(
-            MCPServerConfig(name="github", url="https://example.com/mcp")
-        )
-        == "HTTP https://example.com/mcp"
-    )
-
-    async with app.run_test() as pilot:
-        app.query_one("#chat-area").display = True
-        app.query_one("#input-area").display = True
-        response = asyncio.create_task(
-            app._request_mcp_server_trust("filesystem", config, "sha256:filesystem")
-        )
-        await pilot.pause()
-
-        widget = app.query_one(InlineMCPServerTrustWidget)
-        assert app.focused is widget
-        await pilot.press("down")
-        assert widget._cursor == 1
-        await pilot.press("enter")
-
-        assert await asyncio.wait_for(response, timeout=1) is False
+    mcp_manager.rebind_sandbox.assert_awaited_once_with(policy)
 
 
 def test_load_config_parses_unified_mcp_servers_and_authorization(

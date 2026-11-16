@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from mewcode.tools.file_state_cache import FileStateCache
 
 ALL_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
+    # The checklist belongs to the main session; a sub-agent must not overwrite it.
+    "TodoWrite",
     "TaskOutput",
     "ExitPlanMode",
     "EnterPlanMode",

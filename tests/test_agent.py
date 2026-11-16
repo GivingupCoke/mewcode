@@ -506,13 +506,11 @@ def test_system_prompt_normal():
     assert "Plan mode" not in sp
 
 def test_system_prompt_plan():
-    reminder = build_plan_mode_reminder("/tmp/plan.md", False, 1)
+    reminder = build_plan_mode_reminder("/tmp/plan.md")
     assert "Plan mode" in reminder
     assert "MUST NOT" in reminder
-
-def test_plan_mode_sparse_reminder():
-    reminder = build_plan_mode_reminder("/tmp/plan.md", True, 8)
-    assert "Plan mode still active" in reminder
+    assert "Plan file: /tmp/plan.md" in reminder
+    assert "ExitPlanMode" in reminder
 
 def test_environment_context():
     ctx = build_environment_context("/home/user/project")

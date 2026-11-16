@@ -796,3 +796,80 @@ def test_project_layer_rejects_security_or_private_fields(
 
     with pytest.raises(ConfigError):
         load_config(project_root=project, trust_store=store)
+
+
+def test_sessions_are_kept_forever_by_default() -> None:
+    assert validate_config_structure({})["session"] == {"retention_days": None}
+
+
+def test_user_can_configure_session_retention_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
+) -> None:
+    home = tmp_path / "home"
+    _provider_config(home, split_config=split_config)
+    config_path = home / ".mewcode" / "config.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + "session:\n  retention_days: 90\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+
+    config = load_config(path=config_path)
+
+    assert config.session.retention_days == 90
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "30"])
+def test_session_retention_days_must_be_a_positive_integer(value: object) -> None:
+    with pytest.raises(ConfigError, match="session.retention_days.*positive integer"):
+        validate_config_structure({"session": {"retention_days": value}})
+
+
+def test_session_retention_rejects_unknown_fields() -> None:
+    with pytest.raises(ConfigError, match="session"):
+        validate_config_structure({"session": {"max_age": 30}})
+
+
+def test_project_configuration_cannot_set_session_retention() -> None:
+    # A repository must not be able to delete the user's session history.
+    with pytest.raises(ConfigError, match="session.*user configuration"):
+        validate_config_structure(
+            {"session": {"retention_days": 1}}, project_layer=True
+        )
+
+
+def test_memory_defaults_to_enabled_with_one_hour_idle() -> None:
+    assert validate_config_structure({})["memory"] == {
+        "enabled": True,
+        "idle_minutes": 60,
+        "max_unused_active_days": 30,
+    }
+
+
+def test_forgetting_by_disuse_can_be_turned_off() -> None:
+    memory = validate_config_structure({"memory": {"max_unused_active_days": None}})["memory"]
+
+    assert memory["max_unused_active_days"] is None
+
+
+@pytest.mark.parametrize(
+    "memory",
+    [
+        {"enabled": "no"},
+        {"idle_minutes": 0},
+        {"idle_minutes": True},
+        {"recall": True},
+        {"max_unused_active_days": 0},
+        {"max_unused_active_days": "30"},
+        {"max_unused_active_days": False},
+    ],
+)
+def test_invalid_memory_settings_are_rejected(memory: dict[str, object]) -> None:
+    with pytest.raises(ConfigError, match="memory"):
+        validate_config_structure({"memory": memory})
+
+
+def test_project_configuration_cannot_change_memory() -> None:
+    with pytest.raises(ConfigError, match="memory.*user configuration"):
+        validate_config_structure({"memory": {"enabled": False}}, project_layer=True)

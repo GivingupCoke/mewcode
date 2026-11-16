@@ -5,7 +5,6 @@ from __future__ import annotations
 from mewcode.teams.mailbox import consume_messages
 
 import asyncio
-import copy
 import inspect
 import logging
 import os
@@ -56,7 +55,8 @@ from mewcode.langgraph_runtime.tools import (
     ModelCompaction,
     snapshot_permission_checker,
 )
-from mewcode.memory.auto_memory import MemoryManager
+from mewcode.memory.entries import CitationFilter, strip_citations
+from mewcode.memory.store import MemoryStore
 from mewcode.path_security import absolute_path, ensure_secure_directory, is_link_like
 from mewcode.permissions import PermissionChecker, PermissionMode
 from mewcode.permissions.rules import PermissionRulesChangedError
@@ -65,7 +65,7 @@ from mewcode.prompts import (
     build_plan_mode_reminder,
     build_system_prompt,
 )
-from mewcode.runtime.background_tasks import BackgroundTaskSupervisor, TaskKind
+from mewcode.runtime.background_tasks import BackgroundTaskSupervisor
 from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
 from mewcode.runtime.events import (
     AskUserEvent,
@@ -154,7 +154,7 @@ class LangChainRuntimeAgent:
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         instructions_content: str = "",
         project_instructions_content: str | None = None,
-        memory_manager: MemoryManager | None = None,
+        memory_manager: MemoryStore | None = None,
         hook_engine: HookEngine | None = None,
         task_supervisor: BackgroundTaskSupervisor | None = None,
         checkpointer: Any | None = None,
@@ -178,6 +178,7 @@ class LangChainRuntimeAgent:
             else project_instructions_content
         )
         self.memory_manager = memory_manager
+        self._memory_snapshot: str | None = None
         self.hook_engine = hook_engine
         self.task_supervisor = task_supervisor or BackgroundTaskSupervisor()
         self.session_id = session_id or uuid.uuid4().hex[:12]
@@ -339,6 +340,24 @@ class LangChainRuntimeAgent:
                 f"{self.checkpoint_path}"
             )
 
+    def _memory_prompt(self) -> str:
+        """Return the long-term memory read at the start of this session.
+
+        Memory is consolidated in the background and may be rewritten while a
+        session runs. Re-reading it for each request would change the system
+        prompt and invalidate the provider's cached prefix for the whole
+        conversation, so new memories take effect from the next session.
+        """
+        if self.memory_manager is None:
+            return ""
+        if self._memory_snapshot is None:
+            self._memory_snapshot = self.memory_manager.load_prompt()
+        return self._memory_snapshot
+
+    def refresh_memory_snapshot(self) -> None:
+        """Re-read long-term memory on the next request (explicit user change)."""
+        self._memory_snapshot = None
+
     def _system_prompt(self, *, consume_hook_prompts: bool = True) -> str:
         hook_prompts = (
             self.hook_engine.get_prompt_messages()
@@ -361,18 +380,10 @@ class LangChainRuntimeAgent:
         if self.instructions_content:
             parts.append(self.instructions_content)
         if self.plan_mode:
-            plan_path = self._get_plan_path()
-            parts.append(
-                build_plan_mode_reminder(
-                    str(plan_path),
-                    plan_path.exists(),
-                    self._loop_count + 1,
-                )
-            )
-        if self.memory_manager is not None:
-            memory = self.memory_manager.load()
-            if memory:
-                parts.append("# Long-term memory\n" + memory)
+            parts.append(build_plan_mode_reminder(str(self._get_plan_path())))
+        memory = self._memory_prompt()
+        if memory:
+            parts.append("# Long-term memory\n" + memory)
         deferred = self.registry.get_deferred_tool_names()
         if deferred:
             parts.append(
@@ -432,6 +443,10 @@ class LangChainRuntimeAgent:
         self._current_conversation = conversation
         self._conversation = conversation
         self._active_permission_mode = self.permission_mode
+        if self.plan_mode:
+            # The checker only allows the plan file once it knows the path; the
+            # per-run snapshot below must already carry it.
+            self._get_plan_path()
         self._active_permission_checker = snapshot_permission_checker(
             self.permission_checker
         )
@@ -601,6 +616,9 @@ class LangChainRuntimeAgent:
         output_recoveries = 0
         while True:
             translator = _StreamTranslator()
+            # Memory citations stay in history for the memory pipeline but are
+            # never shown to the user.
+            citations = CitationFilter()
             interrupted: list[tuple[str, Mapping[str, Any]]] = []
             streamed_text = False
             model_stop_reason: str | None = None
@@ -628,7 +646,9 @@ class LangChainRuntimeAgent:
                 for stream_event in translator.accept(part):
                     if isinstance(stream_event, TextDelta):
                         streamed_text = True
-                        yield StreamText(stream_event.text)
+                        visible = citations.feed(stream_event.text)
+                        if visible:
+                            yield StreamText(visible)
                     elif isinstance(stream_event, ThinkingDelta):
                         yield ThinkingText(stream_event.text)
                 data = part.get("data")
@@ -641,6 +661,9 @@ class LangChainRuntimeAgent:
                         for message in raw_messages:
                             if not isinstance(message, AIMessage):
                                 continue
+                            tail = citations.flush()
+                            if tail:
+                                yield StreamText(tail)
                             message_key = id(message)
                             if (
                                 message.usage_metadata is not None
@@ -668,7 +691,9 @@ class LangChainRuntimeAgent:
                                 and isinstance(message.content, str)
                                 and message.content
                             ):
-                                yield StreamText(message.content)
+                                visible = strip_citations(message.content)
+                                if visible:
+                                    yield StreamText(visible)
                             for call in message.tool_calls:
                                 call_id = str(call.get("id", ""))
                                 yield ToolUseEvent(
@@ -700,6 +725,9 @@ class LangChainRuntimeAgent:
                     conversation.history
                 )
 
+            tail = citations.flush()
+            if tail:
+                yield StreamText(tail)
             stop_reason = model_stop_reason or "end_turn"
             usage_anchor: tuple[int, int, int, int] | None = None
             for stream_event in translator.finish():
@@ -788,8 +816,6 @@ class LangChainRuntimeAgent:
             self._checkpoint_id = None
             self._conversation_cursors[id(conversation)] = len(conversation.history)
             self._loop_count += 1
-            if self._loop_count % 5 == 0:
-                self.schedule_memory_extraction(conversation)
             await self._run_lifecycle_hook("turn_end")
             await self._run_lifecycle_hook("session_end")
             for event in self._drain_hook_events():
@@ -845,8 +871,13 @@ class LangChainRuntimeAgent:
         self,
         request_id: str,
         permission_mode: PermissionMode | None,
+        feedback: str = "",
     ) -> None:
-        """Apply an approved execution mode and resume the interrupted graph."""
+        """Apply an approved execution mode and resume the interrupted graph.
+
+        ``None`` keeps planning: plan mode stays active and ``feedback`` (may be
+        empty) goes back to the model.
+        """
 
         if permission_mode not in {
             None,
@@ -860,7 +891,7 @@ class LangChainRuntimeAgent:
         if future is None or future.done():
             raise ValueError(f"no pending interrupt request: {request_id}")
         if permission_mode is None:
-            future.set_result({"approved": False})
+            future.set_result({"approved": False, "feedback": feedback.strip()})
             return
         self.set_permission_mode(permission_mode)
         self._active_permission_mode = permission_mode
@@ -992,6 +1023,7 @@ class LangChainRuntimeAgent:
         self.recovery_state = RecoveryState()
         self.active_skills.clear()
         self._plan_path_cache = None
+        self._memory_snapshot = None
         if self.permission_checker is not None:
             self.permission_checker.plan_file_path = ""
         self._graph = None
@@ -1491,38 +1523,6 @@ class LangChainRuntimeAgent:
             result = owned.close()
             if inspect.isawaitable(result):
                 await result
-
-    def schedule_memory_extraction(
-        self, conversation: ConversationManager
-    ) -> Any | None:
-        if self.memory_manager is None or self.model is None:
-            return None
-        memory_manager = self.memory_manager
-        model = self.model
-        snapshot = copy.deepcopy(conversation)
-        session_id = self.session_id
-        return self.task_supervisor.start(
-            lambda: memory_manager.extract(
-                model,
-                snapshot,
-                self.protocol,
-                session_id=session_id,
-            ),
-            kind=TaskKind.MEMORY,
-            name="memory-extraction",
-            owner=self.agent_id,
-            key=f"memory:{self.agent_id}:{session_id}",
-        )
-
-    async def _extract_memories(self, conversation: ConversationManager) -> None:
-        if self.memory_manager is None or self.model is None:
-            return
-        await self.memory_manager.extract(
-            self.model,
-            conversation,
-            self.protocol,
-            session_id=self.session_id,
-        )
 
     async def close(self, status: str = "completed") -> None:
         if self._closed:

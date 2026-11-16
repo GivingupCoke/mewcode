@@ -10,7 +10,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from runtime_support import ScriptedChatModel
 
 
 def _run_together(target, arguments: list[tuple]) -> None:
@@ -25,43 +24,36 @@ def _run_together(target, arguments: list[tuple]) -> None:
         assert process.exitcode == 0
 
 
-def _memory_writer(
-    home: str, project: str, category: str, value: str, start
-) -> None:
-    from mewcode.memory.auto_memory import MemoryManager
-
-    original_write = MemoryManager._write
-
-    def delayed_write(self, path, content):
-        time.sleep(0.15)
-        return original_write(self, path, content)
+def _memory_note_writer(home: str, project: str, scope: str, value: str, start) -> None:
+    from mewcode.memory.store import MemoryStore
 
     with patch.object(Path, "home", classmethod(lambda cls: Path(home))):
-        with patch.object(MemoryManager, "_write", delayed_write):
-            manager = MemoryManager(project)
-            assert start.wait(5)
-            manager._merge_memory_items([(category, value)])
+        store = MemoryStore(project)
+        assert start.wait(5)
+        store.add_pending(
+            scope,
+            {"source": {"kind": "note"}, "items": [{"type": "preference", "content": value}]},
+        )
 
 
-@pytest.mark.parametrize(
-    ("category", "filename"),
-    [("用户偏好", "user"), ("项目知识", "project")],
-)
-def test_concurrent_memory_updates_keep_both_entries(
-    tmp_path: Path, category: str, filename: str
-) -> None:
+@pytest.mark.parametrize("scope", ["user", "project"])
+def test_concurrent_memory_notes_keep_both_entries(tmp_path: Path, scope: str) -> None:
+    from mewcode.memory.store import MemoryStore
+
     home = tmp_path / "home"
     project = tmp_path / "project"
     home.mkdir()
     project.mkdir()
     _run_together(
-        _memory_writer,
-        [(str(home), str(project), category, value) for value in ("first", "second")],
+        _memory_note_writer,
+        [(str(home), str(project), scope, value) for value in ("first", "second")],
     )
-    target = (home if filename == "user" else project) / ".mewcode" / "memories.md"
-    content = target.read_text(encoding="utf-8")
-    assert "- first" in content
-    assert "- second" in content
+    with patch.object(Path, "home", classmethod(lambda cls: home)):
+        store = MemoryStore(project)
+        contents = [path.read_text(encoding="utf-8") for path in store.list_pending(scope)]
+    assert len(contents) == 2
+    assert any("first" in text for text in contents)
+    assert any("second" in text for text in contents)
 
 
 def _trust_writer(home: str, store_path: str, project: str, start) -> None:
@@ -170,21 +162,6 @@ def test_sidecar_lock_is_private_and_stable_across_data_replacement(
             assert stat.S_IMODE(lock_path.parent.stat().st_mode) == 0o700
 
 
-def test_legacy_memory_writer_merges_instead_of_replacing(tmp_path: Path) -> None:
-    from mewcode.memory.auto_memory import MemoryManager
-
-    home = tmp_path / "home"
-    home.mkdir()
-    with patch.object(Path, "home", classmethod(lambda cls: home)):
-        manager = MemoryManager(str(tmp_path / "project"))
-        manager._write_memories("### 用户偏好\n- first\n")
-        manager._write_memories("### 用户偏好\n- second\n")
-        content = manager.user_path.read_text(encoding="utf-8")
-
-    assert "- first" in content
-    assert "- second" in content
-
-
 def test_lock_timeout_does_not_clear_local_rules(tmp_path: Path) -> None:
     from mewcode.locking import state_file_lock
     from mewcode.permissions import rules as rules_module
@@ -205,47 +182,6 @@ def test_lock_timeout_does_not_clear_local_rules(tmp_path: Path) -> None:
             with patch.object(rules_module, "state_file_lock", short_lock):
                 assert engine.clear_local_rules() is False
     assert "echo first" in local_path.read_text(encoding="utf-8")
-
-
-@pytest.mark.asyncio
-async def test_memory_extraction_retries_after_lock_timeout(tmp_path: Path) -> None:
-    from mewcode.conversation import ConversationManager, Message
-    from mewcode.memory.auto_memory import MemoryManager
-    from mewcode.tools.base import TextDelta
-
-    home = tmp_path / "home"
-    home.mkdir()
-    conversation = ConversationManager(
-        history=[Message(role="user", content="我偏好使用空格缩进")]
-    )
-
-    class _Client:
-        async def stream(self, conversation, *, system):
-            del conversation, system
-            yield TextDelta(
-                '{"items":[{"category":"用户偏好","content":"使用空格缩进",'
-                '"source_index":0,"source_quote":"我偏好使用空格缩进"}]}'
-            )
-
-    with patch.object(Path, "home", classmethod(lambda cls: home)):
-        manager = MemoryManager(str(tmp_path / "project"))
-        original_merge = manager._merge_memory_items
-        attempts = 0
-
-        def timed_out_once(items):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise TimeoutError("state lock busy")
-            original_merge(items)
-
-        manager._merge_memory_items = timed_out_once
-        with pytest.raises(TimeoutError):
-            await manager.extract(ScriptedChatModel(_Client()), conversation, "openai", session_id="retry")
-        await manager.extract(ScriptedChatModel(_Client()), conversation, "openai", session_id="retry")
-
-        assert attempts == 2
-        assert "使用空格缩进" in manager.user_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation requires Windows privileges")

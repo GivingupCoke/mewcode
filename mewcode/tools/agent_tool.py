@@ -276,11 +276,7 @@ class AgentTool(Tool[AgentToolParams]):
         from mewcode.conversation import ConversationManager
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
         from mewcode.permissions import (
-            DangerousCommandDetector,
-            PathSandbox,
-            PermissionChecker,
             PermissionMode,
-            RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
         from mewcode.tools.file_state_cache import FileStateCache
@@ -342,35 +338,7 @@ class AgentTool(Tool[AgentToolParams]):
             self._parent_agent.permission_checker,
             pm_enum,
         )
-        parent_checker = self._parent_agent.permission_checker
-        parent_rule_engine = getattr(parent_checker, "rule_engine", None)
-        rule_engine = (
-            parent_rule_engine
-            if parent_rule_engine is not None
-            else RuleEngine(
-                project_rules_path=(
-                    Path(self._parent_agent.work_dir)
-                    / ".mewcode"
-                    / "rules.yaml"
-                )
-            )
-        )
-        checker = PermissionChecker(
-            detector=DangerousCommandDetector(),
-            sandbox=PathSandbox(self._parent_agent.work_dir),
-            rule_engine=rule_engine,
-            mode=child_permissions.mode,
-            parent_checker=(self._parent_agent.permission_checker if isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
-            mode_ceiling=(self._parent_agent.permission_mode if not isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
-            shell_dialect=child_permissions.shell_dialect,
-            mcp_policy=getattr(parent_checker, "mcp_policy", None),
-            sandbox_manager=getattr(parent_checker, "sandbox_manager", None),
-            control_roots=getattr(
-                parent_checker,
-                "control_roots",
-                (self._parent_agent.work_dir,),
-            ),
-        )
+        checker = self._build_child_checker(child_permissions)
 
         project_instructions = _parent_project_instructions(self._parent_agent)
         child_instructions = compose_child_instructions(
@@ -598,12 +566,6 @@ class AgentTool(Tool[AgentToolParams]):
         )
         from mewcode.conversation import ConversationManager
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
-        from mewcode.permissions import (
-            DangerousCommandDetector,
-            PathSandbox,
-            PermissionChecker,
-            RuleEngine,
-        )
         from mewcode.permissions.child_policy import derive_child_permission_settings
         from mewcode.teams.models import BackendType, TeammateInfo, TeammateState
 
@@ -762,44 +724,8 @@ class AgentTool(Tool[AgentToolParams]):
             self._parent_agent.permission_checker,
             teammate_requested_permission_mode(self._parent_agent.permission_mode),
         )
-        parent_rule_engine = getattr(
-            self._parent_agent.permission_checker, "rule_engine", None
-        )
-        rule_engine = (
-            parent_rule_engine.derive_for_worktree(Path(wt.path))
-            if parent_rule_engine is not None
-            else RuleEngine(
-                project_rules_path=Path(wt.path)
-                / ".mewcode"
-                / "rules.yaml"
-            )
-        )
-        checker = PermissionChecker(
-            detector=DangerousCommandDetector(),
-            sandbox=PathSandbox(wt.path),
-            rule_engine=rule_engine,
-            mode=child_permissions.mode,
-            parent_checker=(self._parent_agent.permission_checker if isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
-            mode_ceiling=(self._parent_agent.permission_mode if not isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
-            shell_dialect=child_permissions.shell_dialect,
-            mcp_policy=(
-                self._parent_agent.permission_checker.mcp_policy
-                if self._parent_agent.permission_checker is not None
-                else None
-            ),
-            sandbox_manager=(
-                self._parent_agent.permission_checker.sandbox_manager
-                if self._parent_agent.permission_checker is not None
-                else None
-            ),
-            control_roots=(
-                *getattr(
-                    self._parent_agent.permission_checker,
-                    "control_roots",
-                    (self._worktree_manager.repo_root,),
-                ),
-                wt.path,
-            ),
+        checker = self._build_child_checker(
+            child_permissions, worktree_path=wt.path
         )
         child_hook_engine = None
         if self._parent_agent.hook_engine is not None:
@@ -1044,6 +970,64 @@ class AgentTool(Tool[AgentToolParams]):
                 f"Worktree: {wt.path}\n"
                 f"The teammate is running in an independent process."
             )
+        )
+
+    def _build_child_checker(
+        self,
+        child_permissions: Any,
+        *,
+        worktree_path: str | Path | None = None,
+    ) -> Any:
+        """Create a child Agent's checker bounded by the parent's checker.
+
+        Without ``worktree_path`` the child shares the parent's workspace and
+        rule engine. In a worktree it gets rules derived for that worktree and
+        the worktree's control files are protected as well.
+        """
+        from mewcode.permissions import (
+            DangerousCommandDetector,
+            PathSandbox,
+            PermissionChecker,
+            RuleEngine,
+        )
+
+        parent_checker = self._parent_agent.permission_checker
+        parent_is_checker = isinstance(parent_checker, PermissionChecker)
+        parent_rule_engine = getattr(parent_checker, "rule_engine", None)
+        if worktree_path is None:
+            root = self._parent_agent.work_dir
+            rule_engine = parent_rule_engine
+            control_roots = tuple(getattr(parent_checker, "control_roots", (root,)))
+        else:
+            root = str(worktree_path)
+            rule_engine = (
+                parent_rule_engine.derive_for_worktree(Path(root))
+                if parent_rule_engine is not None
+                else None
+            )
+            control_roots = (
+                *getattr(
+                    parent_checker,
+                    "control_roots",
+                    (self._worktree_manager.repo_root,),
+                ),
+                root,
+            )
+        if rule_engine is None:
+            rule_engine = RuleEngine(
+                project_rules_path=Path(root) / ".mewcode" / "rules.yaml"
+            )
+        return PermissionChecker(
+            detector=DangerousCommandDetector(),
+            sandbox=PathSandbox(root),
+            rule_engine=rule_engine,
+            mode=child_permissions.mode,
+            parent_checker=parent_checker if parent_is_checker else None,
+            mode_ceiling=None if parent_is_checker else self._parent_agent.permission_mode,
+            shell_dialect=child_permissions.shell_dialect,
+            mcp_policy=getattr(parent_checker, "mcp_policy", None),
+            sandbox_manager=getattr(parent_checker, "sandbox_manager", None),
+            control_roots=control_roots,
         )
 
     @staticmethod
@@ -1372,11 +1356,7 @@ class AgentTool(Tool[AgentToolParams]):
         from mewcode.hooks import HookEngine, HookStateStore
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
         from mewcode.permissions import (
-            DangerousCommandDetector,
-            PathSandbox,
-            PermissionChecker,
             PermissionMode,
-            RuleEngine,
         )
         from mewcode.permissions.child_policy import derive_child_permission_settings
         from mewcode.tools.file_state_cache import FileStateCache
@@ -1409,34 +1389,11 @@ class AgentTool(Tool[AgentToolParams]):
             self._parent_agent.permission_checker,
             permission_mode,
         )
-        parent_checker = self._parent_agent.permission_checker
-        parent_rule_engine = getattr(parent_checker, "rule_engine", None)
-        rule_engine = (
-            parent_rule_engine.derive_for_worktree(Path(wt.path))
-            if parent_rule_engine is not None
-            else RuleEngine(
-                project_rules_path=Path(wt.path) / ".mewcode" / "rules.yaml"
-            )
+        sandbox_manager = getattr(
+            self._parent_agent.permission_checker, "sandbox_manager", None
         )
-        sandbox_manager = getattr(parent_checker, "sandbox_manager", None)
-        checker = PermissionChecker(
-            detector=DangerousCommandDetector(),
-            sandbox=PathSandbox(wt.path),
-            rule_engine=rule_engine,
-            mode=child_permissions.mode,
-            parent_checker=(self._parent_agent.permission_checker if isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
-            mode_ceiling=(self._parent_agent.permission_mode if not isinstance(self._parent_agent.permission_checker, PermissionChecker) else None),
-            shell_dialect=child_permissions.shell_dialect,
-            mcp_policy=getattr(parent_checker, "mcp_policy", None),
-            sandbox_manager=sandbox_manager,
-            control_roots=(
-                *getattr(
-                    parent_checker,
-                    "control_roots",
-                    (self._worktree_manager.repo_root,),
-                ),
-                wt.path,
-            ),
+        checker = self._build_child_checker(
+            child_permissions, worktree_path=wt.path
         )
         child_hook_engine = None
         if self._parent_agent.hook_engine is not None:

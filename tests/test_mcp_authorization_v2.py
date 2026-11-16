@@ -700,37 +700,6 @@ def test_mcp_permission_description_redacts_sensitive_arguments() -> None:
     assert "Service annotations: readOnly=True, destructive=False" in description
 
 
-def test_explicit_prompt_widget_only_offers_once_or_deny() -> None:
-    from mewcode.runtime.events import PermissionResponse
-    from mewcode.permission_dialog import InlinePermissionWidget
-
-    widget = InlinePermissionWidget(
-        "mcp__filesystem__write_file",
-        "description",
-        allow_session=False,
-        allow_always=False,
-    )
-
-    assert [response for _label, response in widget._options] == [
-        PermissionResponse.ALLOW,
-        PermissionResponse.DENY,
-    ]
-
-
-def test_first_connection_widget_shows_stdio_sandbox_boundary() -> None:
-    from mewcode.permission_dialog import InlineMCPServerTrustWidget
-
-    widget = InlineMCPServerTrustWidget(
-        server_name="filesystem",
-        connection="STDIO npx -y package@1.0.0 .",
-        sandbox="bubblewrap enforced; mode=workspace-write; network=denied",
-    )
-
-    content = widget._build_content().plain
-    assert "bubblewrap enforced" in content
-    assert "network=denied" in content
-
-
 @pytest.mark.asyncio
 async def test_explicit_prompt_cannot_be_persisted_by_forged_response(
     tmp_path: Path,
