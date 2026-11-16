@@ -65,7 +65,17 @@ class FileWorkerProtocolError(FileWorkerError):
 
 
 class FileWorkerRemoteError(FileWorkerProtocolError):
-    pass
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# Same value as mewcode.file_worker.server.UNKNOWN_SCOPE_CODE; the client does
+# not import the server module.
+_UNKNOWN_SCOPE_CODE = -32004
+# file.execute retries in _execute_unlocked instead, where each attempt binds
+# the authorized files again (a restarted worker may have new placeholders).
+_SCOPED_METHODS = ("scope.close",)
 
 
 class FileWorkerCrashedError(FileWorkerError):
@@ -97,6 +107,10 @@ class _Boundary:
     history: _HistoryConfig | None
     network_access: bool = False
     additional_writable_paths: tuple[str, ...] = ()
+    # Kept apart from the late "additional" binds: an ordinary repository's
+    # .git is writable but its config and hooks stay protected on top of it.
+    git_readable_paths: tuple[str, ...] = ()
+    git_writable_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_context(
@@ -126,6 +140,8 @@ class _Boundary:
             additional_writable_paths=tuple(
                 str(path) for path in policy.additional_writable_paths
             ),
+            git_readable_paths=tuple(str(path) for path in policy.git_readable_paths),
+            git_writable_paths=tuple(str(path) for path in policy.git_writable_paths),
         )
 
     def to_json(self) -> str:
@@ -149,6 +165,8 @@ class _Boundary:
                 "history": history,
                 "network_access": self.network_access,
                 "additional_writable_paths": self.additional_writable_paths,
+                "git_readable_paths": self.git_readable_paths,
+                "git_writable_paths": self.git_writable_paths,
             },
             separators=(",", ":"),
         )
@@ -352,7 +370,9 @@ class FileWorkerClient:
         except FileWorkerProtocolError as exc:
             return ToolResult(output=f"Error: {exc}", is_error=True)
         attempts = 2 if tool_name in READ_TOOLS else 1
-        for attempt in range(attempts):
+        attempt = 0
+        scope_recreated = False
+        while True:
             try:
                 await self._ensure_scope_available(context, scope_id)
                 context = self._materialized_context(context)
@@ -380,6 +400,7 @@ class FileWorkerClient:
                     ) from exc
                 if attempt + 1 >= attempts:
                     raise
+                attempt += 1
                 await self._stop_after_requests()
             except TimeoutError as exc:
                 if tool_name not in READ_TOOLS:
@@ -388,10 +409,49 @@ class FileWorkerClient:
                     ) from exc
                 raise
             except FileWorkerRemoteError as exc:
+                if (
+                    exc.code == _UNKNOWN_SCOPE_CODE
+                    and not scope_recreated
+                    and scope_id in self._scope_specs
+                ):
+                    # The request switched the worker to another boundary
+                    # after the scope check had passed. The worker rejects an
+                    # unknown scope before doing anything, so recreating the
+                    # scope and sending the request again repeats no effect.
+                    scope_recreated = True
+                    self._known_scopes.discard(scope_id)
+                    continue
                 return ToolResult(output=f"Error: {exc}", is_error=True)
-        raise AssertionError("unreachable")
 
     async def request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        context: ToolExecutionContext,
+    ) -> Any:
+        try:
+            return await self._request_once(method, params, context)
+        except FileWorkerRemoteError as exc:
+            scope_id = self._scope_of(method, params, context)
+            if exc.code != _UNKNOWN_SCOPE_CODE or scope_id not in self._scope_specs:
+                raise
+        # The request switched the worker to another boundary, which started a
+        # new process without our scopes after the scope check had passed. The
+        # worker rejects an unknown scope before doing anything, so recreating
+        # the scope and sending the request again cannot repeat an effect.
+        self._known_scopes.discard(scope_id)
+        await self._ensure_scope_available(context, scope_id)
+        return await self._request_once(method, params, context)
+
+    @staticmethod
+    def _scope_of(method: str, params: dict[str, Any], context: ToolExecutionContext) -> Any:
+        if method in _SCOPED_METHODS:
+            return params.get("scope_id")
+        if method.startswith("history."):
+            return params.get("scope_id", getattr(context, "execution_scope_id", None))
+        return None
+
+    async def _request_once(
         self,
         method: str,
         params: dict[str, Any],
@@ -700,7 +760,10 @@ class FileWorkerClient:
                 if "error" in message:
                     error = message["error"]
                     detail = error.get("message", "unknown error") if isinstance(error, dict) else "unknown error"
-                    future.set_exception(FileWorkerRemoteError(str(detail)))
+                    code = error.get("code") if isinstance(error, dict) else None
+                    future.set_exception(
+                        FileWorkerRemoteError(str(detail), code if isinstance(code, int) else None)
+                    )
                 elif "result" in message:
                     future.set_result(message["result"])
                 else:
@@ -765,12 +828,17 @@ class FileWorkerClient:
     def _policy_from_boundary(boundary: _Boundary) -> SandboxPolicy:
         session_tmp = Path(boundary.session_tmp)
         writable = tuple(Path(path) for path in boundary.writable_roots)
+        git_writable = tuple(Path(path) for path in boundary.git_writable_paths)
         if boundary.additional_writable_paths:
             additional = tuple(Path(path) for path in boundary.additional_writable_paths)
         elif boundary.mode == SandboxMode.READ_ONLY.value:
             additional = tuple(path for path in writable if path != session_tmp)
         else:
-            standard = {session_tmp, *(Path(path) for path in boundary.workspace_roots)}
+            standard = {
+                session_tmp,
+                *(Path(path) for path in boundary.workspace_roots),
+                *git_writable,
+            }
             additional = tuple(path for path in writable if path not in standard)
         return SandboxPolicy(
             workspace_roots=tuple(Path(path) for path in boundary.workspace_roots),
@@ -781,6 +849,8 @@ class FileWorkerClient:
             ),
             deny_read=tuple(Path(path) for path in boundary.deny_read),
             additional_writable_paths=additional,
+            git_readable_paths=tuple(Path(path) for path in boundary.git_readable_paths),
+            git_writable_paths=git_writable,
             network_access=boundary.network_access,
             mode=SandboxMode(boundary.mode),
         )

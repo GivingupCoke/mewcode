@@ -879,14 +879,8 @@ class LangChainRuntimeAgent:
         empty) goes back to the model.
         """
 
-        if permission_mode not in {
-            None,
-            PermissionMode.DONT_ASK,
-            PermissionMode.BYPASS,
-        }:
-            raise ValueError(
-                "plan approval mode must be dontAsk or bypassPermissions"
-            )
+        if permission_mode is PermissionMode.PLAN:
+            raise ValueError("an approved plan cannot be executed in plan mode")
         future = self._pending_responses.get(request_id)
         if future is None or future.done():
             raise ValueError(f"no pending interrupt request: {request_id}")

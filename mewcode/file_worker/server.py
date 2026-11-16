@@ -42,6 +42,15 @@ class _ScopeBundle:
     closing: bool = False
 
 
+# JSON-RPC error code for a scope this worker process does not have. A restarted
+# worker starts without scopes; the client recreates the scope and retries.
+UNKNOWN_SCOPE_CODE = -32004
+
+
+class UnknownScopeError(ValueError):
+    """The request names a scope that this worker process never created."""
+
+
 class BoundaryValidator:
     def __init__(self, data: dict[str, Any]) -> None:
         self.cwd = Path(self._string(data, "cwd")).resolve(strict=False)
@@ -55,6 +64,8 @@ class BoundaryValidator:
         self.additional_writable_paths = self._paths(
             data, "additional_writable_paths", default=[]
         )
+        self.git_readable_paths = self._paths(data, "git_readable_paths", default=[])
+        self.git_writable_paths = self._paths(data, "git_writable_paths", default=[])
         self.deny_read = self._paths(data, "deny_read")
         self.session_tmp = Path(self._string(data, "session_tmp")).resolve(strict=False)
         if self.mode not in {"read-only", "workspace-write", "full-access"}:
@@ -222,8 +233,11 @@ class FileWorkerServer:
                 additional_writable_paths=tuple(
                     path for path in self.boundary.writable_roots
                     if path not in self.boundary.workspace_roots
+                    and path not in self.boundary.git_writable_paths
                     and str(path) != boundary["session_tmp"]
                 ),
+                git_readable_paths=self.boundary.git_readable_paths,
+                git_writable_paths=self.boundary.git_writable_paths,
                 mode=SandboxMode(self.boundary.mode),
             ),
         )
@@ -313,6 +327,8 @@ class FileWorkerServer:
             await self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
         except asyncio.CancelledError:
             return
+        except UnknownScopeError as exc:
+            await self._write_error(request_id, UNKNOWN_SCOPE_CODE, str(exc))
         except Exception as exc:
             await self._write_error(request_id, -32602, str(exc))
 
@@ -395,7 +411,7 @@ class FileWorkerServer:
             if scope is None:
                 if scope_id in self._closed_scopes:
                     raise ValueError("execution scope is closed")
-                raise ValueError("execution scope is unknown")
+                raise UnknownScopeError("execution scope is unknown")
             with scope.condition:
                 if scope.closing:
                     raise ValueError("execution scope is closing")
@@ -428,7 +444,7 @@ class FileWorkerServer:
             if scope is None:
                 if scope_id in self._closed_scopes:
                     raise ValueError("execution scope is closed")
-                raise ValueError("execution scope is unknown")
+                raise UnknownScopeError("execution scope is unknown")
             with scope.condition:
                 if scope.closing:
                     raise ValueError("execution scope is closing")

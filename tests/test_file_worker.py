@@ -1430,3 +1430,98 @@ def test_file_globs_still_cannot_escape_the_base_path(
         server._dispatch_sync(
             "file.execute", {"scope_id": "search", "tool": tool, "arguments": arguments}
         )
+
+
+def test_ordinary_repository_boundary_keeps_git_out_of_late_writable_binds(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    # Since .git became writable for sandboxed Shell, the worker rebuilt it as
+    # an "additional" writable path. Those are bound after the protections, so
+    # .git/config would have become writable again and bubblewrap refused to
+    # start the worker in every ordinary repository.
+    from mewcode.sandbox.backend import _validate_additional_writable_paths
+
+    (tmp_path / ".git" / "hooks").mkdir(parents=True)
+    policy = sandbox_manager.policy_for("default", workspace_root=tmp_path)
+    assert (tmp_path / ".git").resolve() in policy.git_writable_paths
+    boundary = _Boundary.from_context(
+        ToolExecutionContext(working_directory=str(tmp_path), sandbox_policy=policy), None
+    )
+
+    restored = FileWorkerClient._policy_from_boundary(boundary)
+
+    assert restored.additional_writable_paths == ()
+    assert restored.git_writable_paths == policy.git_writable_paths
+    assert restored.git_readable_paths == policy.git_readable_paths
+    assert restored.writable_roots == policy.writable_roots
+    _validate_additional_writable_paths(restored)
+    server = FileWorkerServer(json.loads(boundary.to_json()), max_message_bytes=1024 * 1024)
+    assert server.context.sandbox_policy is not None
+    assert server.context.sandbox_policy.additional_writable_paths == ()
+    assert server.context.sandbox_policy.git_writable_paths == policy.git_writable_paths
+
+
+@pytest.mark.asyncio
+async def test_scope_survives_an_implicit_boundary_switch(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    # Plan mode writes the plan file with a wider per-call policy. The worker
+    # restarted for that boundary, but the client still believed the scope
+    # existed, so the first call after each switch failed with
+    # "execution scope is unknown" (also when closing the scope at exit).
+    source = tmp_path / "app.py"
+    source.write_text("print('hi')\n", encoding="utf-8")
+    plan = tmp_path / ".mewcode" / "plans" / "plan.md"
+    plan.parent.mkdir(parents=True)  # created by the runtime before plan mode writes
+    worker = FileWorkerClient(sandbox_manager.backend)
+    read_context = _scope_context(sandbox_manager, tmp_path, "plan-scope")
+    assert read_context.sandbox_policy is not None
+    plan_context = replace(
+        read_context,
+        sandbox_policy=replace(read_context.sandbox_policy, additional_writable_paths=(plan,)),
+    )
+    try:
+        await _create_scope(worker, read_context, "plan-scope")
+        first = await worker.execute("ReadFile", {"file_path": "app.py"}, read_context)
+        written = await worker.execute(
+            "WriteFile", {"file_path": str(plan), "content": "# Plan\n"}, plan_context
+        )
+        again = await worker.execute("ReadFile", {"file_path": "app.py"}, read_context)
+        await worker.close_scope("plan-scope", read_context)
+
+        assert not first.is_error
+        assert not written.is_error, written.output
+        assert not again.is_error, again.output
+        assert plan.read_text(encoding="utf-8") == "# Plan\n"
+        assert worker.start_count == 3
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_retry_after_boundary_switch_rebinds_a_new_plan_file_placeholder(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    # A plan file that does not exist yet is authorized as "no file" and the
+    # restarted worker gets an empty placeholder for it. The retry must bind
+    # the placeholder again instead of resending the stale "no file" identity.
+    plan = tmp_path / ".mewcode" / "plans" / "plan.md"
+    plan.parent.mkdir(parents=True)
+    worker = FileWorkerClient(sandbox_manager.backend)
+    read_context = _scope_context(sandbox_manager, tmp_path, "plan-scope")
+    assert read_context.sandbox_policy is not None
+    plan_context = replace(
+        read_context,
+        sandbox_policy=replace(read_context.sandbox_policy, additional_writable_paths=(plan,)),
+        authorized_paths=((str(plan), str(plan), None, None),),
+    )
+    try:
+        await _create_scope(worker, read_context, "plan-scope")
+        written = await worker.execute(
+            "WriteFile", {"file_path": str(plan), "content": "# Plan\n"}, plan_context
+        )
+
+        assert not written.is_error, written.output
+        assert plan.read_text(encoding="utf-8") == "# Plan\n"
+    finally:
+        await worker.close()

@@ -91,10 +91,12 @@ class _PlanContentTool(Tool):
 @pytest.mark.parametrize(
     ("answer", "expected_mode"),
     [
-        ("1", PermissionMode.DONT_ASK),
-        ("dontAsk", PermissionMode.DONT_ASK),
-        ("2", PermissionMode.BYPASS),
+        ("1", PermissionMode.ACCEPT_EDITS),
+        ("acceptEdits", PermissionMode.ACCEPT_EDITS),
+        ("2", PermissionMode.DEFAULT),  # the mode before plan mode; default when unknown
+        ("3", PermissionMode.BYPASS),
         ("bypassPermissions", PermissionMode.BYPASS),
+        ("dontAsk", PermissionMode.DONT_ASK),
         ("cancel", None),
         (None, None),
     ],
@@ -112,9 +114,28 @@ async def test_line_plan_approval_uses_shared_permission_modes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before", ["default", "acceptEdits", "bypassPermissions"])
+async def test_line_plan_approval_can_return_to_the_mode_before_plan(before: str) -> None:
+    agent = _PlanAgent()
+    prompts: list[str] = []
+
+    def read_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return "2"
+
+    runner = LineTerminalRunner(agent, input_fn=read_input)  # type: ignore[arg-type]
+    runner._permission_mode_before_plan = before
+
+    await runner._approve_plan(PlanApprovalRequest("plan-request", "plan.md", "Write the feature"))
+
+    assert f"back to {before}" in prompts[0]
+    assert agent.plan_responses == [("plan-request", PermissionMode(before))]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("answers", "expected_feedback"),
-    [(["3", "第二步改用 Redis"], "第二步改用 Redis"), (["3", ""], ""), (["keep", None], "")],
+    [(["4", "第二步改用 Redis"], "第二步改用 Redis"), (["4", ""], ""), (["keep", None], "")],
 )
 async def test_line_plan_approval_can_keep_planning_with_feedback(
     answers: list[str | None], expected_feedback: str
@@ -131,7 +152,8 @@ async def test_line_plan_approval_can_keep_planning_with_feedback(
 
     await runner._approve_plan(PlanApprovalRequest("plan-request", "plan.md", "Write the feature"))
 
-    assert "[3]" in prompts[0] and "keep planning" in prompts[0]
+    assert "[4]" in prompts[0] and "keep planning" in prompts[0]
+    assert "dontAsk" not in prompts[0]  # it cannot run tests, so it is no longer offered
     assert agent.plan_responses == [("plan-request", None)]
     assert agent.feedback == [expected_feedback]
 
@@ -220,7 +242,7 @@ async def test_runtime_keeps_plan_mode_and_passes_feedback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_rejects_unapproved_plan_target_mode() -> None:
+async def test_runtime_rejects_plan_as_the_execution_mode() -> None:
     runtime = LangChainRuntimeAgent(
         registry=ToolRegistry(),
         protocol="anthropic",
@@ -229,11 +251,25 @@ async def test_runtime_rejects_unapproved_plan_target_mode() -> None:
     future = asyncio.get_running_loop().create_future()
     runtime._pending_responses["plan-request"] = future
 
-    with pytest.raises(ValueError, match="dontAsk or bypassPermissions"):
-        runtime.submit_plan_approval("plan-request", PermissionMode.DEFAULT)
+    with pytest.raises(ValueError, match="plan mode"):
+        runtime.submit_plan_approval("plan-request", PermissionMode.PLAN)
 
     assert runtime.permission_mode is PermissionMode.PLAN
     assert future.done() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [PermissionMode.DEFAULT, PermissionMode.ACCEPT_EDITS])
+async def test_runtime_executes_an_approved_plan_in_ordinary_modes(mode: PermissionMode) -> None:
+    runtime = LangChainRuntimeAgent(registry=ToolRegistry(), protocol="anthropic")
+    runtime.set_permission_mode(PermissionMode.PLAN)
+    future = asyncio.get_running_loop().create_future()
+    runtime._pending_responses["plan-request"] = future
+
+    runtime.submit_plan_approval("plan-request", mode)
+
+    assert runtime.permission_mode is mode
+    assert await future == {"approved": True, "permission_mode": mode.value}
 
 
 @pytest.mark.asyncio

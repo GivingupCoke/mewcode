@@ -1614,20 +1614,33 @@ class LineTerminalRunner:
         self._set_run_state("Approval required")
         if event.plan_content:
             self._append_transcript("plan", event.plan_content)
+        before = self._permission_mode_before_plan
+        previous = (
+            PermissionMode(before)
+            if before and before != PermissionMode.PLAN.value
+            else PermissionMode.DEFAULT
+        )
         answer = await self.input.read(
-            "Execute plan with [1] dontAsk (safety checks still apply) / "
-            "[2] bypassPermissions (full access; bypasses permission rules "
-            "and sandbox restrictions) / [3] keep planning (stay in plan mode)"
+            "Execute plan with [1] acceptEdits (edits without asking; commands run "
+            f"in the sandbox) / [2] back to {previous.value} (the mode before plan "
+            "mode) / [3] bypassPermissions (full access; bypasses permission rules "
+            "and sandbox restrictions) / [4] keep planning (stay in plan mode)"
         )
         normalized = answer.strip().lower() if answer is not None else "cancel"
+        # dontAsk is still accepted by name, but it rejects commands that are
+        # not provably read-only (tests, builds), so it is no longer offered.
         permission_mode = {
-            "1": PermissionMode.DONT_ASK,
-            "dontask": PermissionMode.DONT_ASK,
-            "2": PermissionMode.BYPASS,
+            "1": PermissionMode.ACCEPT_EDITS,
+            "acceptedits": PermissionMode.ACCEPT_EDITS,
+            "2": previous,
+            "3": PermissionMode.BYPASS,
             "bypasspermissions": PermissionMode.BYPASS,
+            "dontask": PermissionMode.DONT_ASK,
         }.get(normalized)
         feedback = ""
-        if permission_mode is None and normalized in {"3", "keep", "keep planning"}:
+        if permission_mode is None and normalized in {"4", "keep", "keep planning"}:
             feedback = await self.input.read("Feedback for the plan (Enter to skip):") or ""
         self.agent.submit_plan_approval(event.request_id, permission_mode, feedback=feedback)
+        if permission_mode is not None:
+            self.permission_mode_changed(PermissionMode.PLAN, permission_mode)
         self._set_run_state("Working")
