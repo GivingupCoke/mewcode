@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
-from mewcode.tools.base import SKIP_DIRS, Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.file_search import WalkStats, glob_regex, ignored_note, walk_files
 
 if TYPE_CHECKING:
     from mewcode.file_worker import FileWorkerClient
@@ -18,7 +19,10 @@ class Params(BaseModel):
 
 class Glob(Tool[Params]):
     name = "Glob"
-    description = "Find files matching a glob pattern, returning relative paths."
+    description = (
+        "Find files matching a glob pattern, returning relative paths. "
+        "Files ignored by .gitignore are skipped unless path names an ignored directory."
+    )
     params_model = Params
     category = "read"
     is_concurrency_safe = True
@@ -45,15 +49,17 @@ class Glob(Tool[Params]):
         if not base.exists():
             return ToolResult(output=f"Error: path not found: {params.path}", is_error=True)
 
+        stats = WalkStats()
         try:
+            regex = glob_regex(params.pattern)
             matches = sorted(
-                str(p.relative_to(base))
-                for p in base.glob(params.pattern)
-                if p.is_file() and not any(part in SKIP_DIRS for part in p.parts)
+                relative
+                for path, relative in walk_files(base, stats)
+                if regex.match(relative) and path.is_file()
             )
         except Exception as e:
             return ToolResult(output=f"Error: {e}", is_error=True)
 
         if not matches:
-            return ToolResult(output="No files matched the pattern.")
+            return ToolResult(output="No files matched the pattern." + ignored_note(stats))
         return ToolResult(output="\n".join(matches))

@@ -8,7 +8,8 @@ from pydantic import BaseModel, Field
 
 from mewcode.permissions.sandbox import PathAccessPolicy
 from mewcode.sandbox.policy import SandboxMode
-from mewcode.tools.base import SKIP_DIRS, Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.file_search import WalkStats, glob_regex, ignored_note, walk_files
 
 if TYPE_CHECKING:
     from mewcode.file_worker import FileWorkerClient
@@ -22,7 +23,10 @@ class Params(BaseModel):
 
 class Grep(Tool[Params]):
     name = "Grep"
-    description = "Search file contents using a regex pattern, returning file:line:content matches."
+    description = (
+        "Search file contents using a regex pattern, returning file:line:content matches. "
+        "Files ignored by .gitignore are skipped unless path names an ignored directory."
+    )
     params_model = Params
     category = "read"
     is_concurrency_safe = True
@@ -57,12 +61,12 @@ class Grep(Tool[Params]):
         glob_pattern = params.include if params.include else "**/*"
         if not glob_pattern.startswith("**/"):
             glob_pattern = "**/" + glob_pattern
+        include = glob_regex(glob_pattern)
+        stats = WalkStats()
 
-        results: list[str] = []
-        for file_path in sorted(base.glob(glob_pattern)):
-            if not file_path.is_file():
-                continue
-            if any(part in SKIP_DIRS for part in file_path.parts):
+        results: list[tuple[str, int, str]] = []
+        for file_path, relative in walk_files(base, stats):
+            if not include.match(relative) or not file_path.is_file():
                 continue
             if context is not None and not self._may_read(file_path, context):
                 continue
@@ -72,12 +76,12 @@ class Grep(Tool[Params]):
                 continue
             for line_num, line in enumerate(text.splitlines(), 1):
                 if regex.search(line):
-                    rel = file_path.relative_to(base)
-                    results.append(f"{rel}:{line_num}:{line}")
+                    results.append((relative, line_num, line))
 
         if not results:
-            return ToolResult(output="No matches found.")
-        return ToolResult(output="\n".join(results))
+            return ToolResult(output="No matches found." + ignored_note(stats))
+        results.sort(key=lambda item: (item[0], item[1]))
+        return ToolResult(output="\n".join(f"{rel}:{num}:{line}" for rel, num, line in results))
 
     @staticmethod
     def _may_read(file_path: Path, context: ToolExecutionContext) -> bool:
