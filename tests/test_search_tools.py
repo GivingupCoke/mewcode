@@ -192,3 +192,65 @@ async def test_worktree_uses_its_own_index_and_the_shared_exclude_file(tmp_path:
 
     assert (worktree / ".git").is_file()
     assert await _glob("**/*.md", worktree) == ["docs/tracked.md"]
+
+
+@pytest.mark.asyncio
+async def test_mewcode_runtime_state_is_never_searched(tmp_path: Path) -> None:
+    # Without a .gitignore rule for .mewcode/, the conversation transcripts
+    # (which contain the search term the model just typed) and file backups
+    # matched almost every search. Files the user writes there still match.
+    for generated in (
+        ".mewcode/sessions/s1.jsonl",
+        ".mewcode/session/tool-results/r1.txt",
+        ".mewcode/file-history/s1/backup.py",
+        ".mewcode/history",
+        ".mewcode/debug.log",
+        ".mewcode/langgraph-checkpoints.sqlite",
+        ".mewcode/langgraph-checkpoints.sqlite-wal",
+    ):
+        _write(tmp_path, generated)
+    for authored in (".mewcode/rules/style.md", ".mewcode/plans/plan.md", ".mewcode/MEWCODE.md"):
+        _write(tmp_path, authored)
+    _write(tmp_path, "src/app.py")
+
+    expected = [".mewcode/MEWCODE.md", ".mewcode/plans/plan.md", ".mewcode/rules/style.md", "src/app.py"]
+    assert await _grep(tmp_path) == expected
+    assert await _glob("**/*", tmp_path) == expected
+    # Naming the directory is an explicit request, as for ignored directories.
+    assert await _grep(tmp_path / ".mewcode" / "sessions") == ["s1.jsonl"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("**/*.{py,md}", ["a/b/deep.py", "a/mid.py", "notes.md", "top.py"]),
+        ("{a,docs}/*.{py,txt}", ["a/mid.py", "docs/x.txt"]),
+        ("**/*.{p{y,yi},md}", ["a/b/deep.py", "a/mid.py", "notes.md", "stub.pyi", "top.py"]),
+        ("{a/b,docs}/*", ["a/b/deep.py", "docs/x.txt"]),
+        # Not a brace list: kept as literal characters.
+        ("{solo}.txt", ["{solo}.txt"]),
+        ("{open.txt", ["{open.txt"]),
+    ],
+)
+async def test_glob_expands_brace_lists(tmp_path: Path, pattern: str, expected: list[str]) -> None:
+    for name in ("top.py", "a/mid.py", "a/b/deep.py", "notes.md", "stub.pyi", "docs/x.txt",
+                 "{solo}.txt", "{open.txt"):
+        _write(tmp_path, name)
+
+    assert await _glob(pattern, tmp_path) == expected
+
+
+@pytest.mark.asyncio
+async def test_grep_include_accepts_brace_lists(tmp_path: Path) -> None:
+    for name in ("a.py", "b.md", "c.txt"):
+        _write(tmp_path, name)
+
+    assert await _grep(tmp_path, include="*.{py,md}") == ["a.py", "b.md"]
+
+
+def test_brace_expansion_is_bounded() -> None:
+    from mewcode.tools.file_search import glob_regex
+
+    with pytest.raises(ValueError, match="too many"):
+        glob_regex("{a,b}" * 12)  # 4096 alternatives

@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class Params(BaseModel):
-    pattern: str = Field(description="Glob pattern to match (e.g. '**/*.py')")
+    pattern: str = Field(description="Glob pattern to match (e.g. '**/*.py' or '**/*.{py,md}')")
     path: str = Field(default=".", description="Base directory to search from")
 
 

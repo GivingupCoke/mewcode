@@ -33,6 +33,11 @@ class FileStateCache:
             cloned._versions = dict(self._versions)
         return cloned
 
+    def export_versions(self, limit: int) -> list[tuple[str, FileVersion]]:
+        """The most recently recorded exact versions, oldest first."""
+        with self._lock:
+            return list(self._versions.items())[-limit:] if limit > 0 else []
+
     def record(self, path: str, mtime_ns: int | FileVersion) -> None:
         """Record the exact version read/written, accepting legacy mtimes safely."""
         version = mtime_ns if isinstance(mtime_ns, FileVersion) else None
@@ -46,6 +51,8 @@ class FileStateCache:
         with self._lock:
             self._cache[path] = mtime_ns if isinstance(mtime_ns, int) else mtime_ns.mtime_ns
             if version is not None:
+                # Re-insert so export_versions keeps the most recent reads.
+                self._versions.pop(path, None)
                 self._versions[path] = version
             else:
                 self._versions.pop(path, None)

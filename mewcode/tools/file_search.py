@@ -12,6 +12,11 @@ an ignored ``docs/``). Tracked paths come from ``.git/index``, parsed here
 rather than by running ``git``: git may execute commands named in the
 repository's own config (``core.fsmonitor``), which an untrusted repository
 controls. An index that cannot be parsed leaves only the ignore files.
+
+MewCode's own runtime state under any ``.mewcode/`` directory (transcripts,
+tool outputs, file backups, logs, checkpoints) is always skipped: transcripts
+contain the very term being searched for. Files the user writes there, such as
+rules, hooks and plans, are still searched.
 """
 
 from __future__ import annotations
@@ -27,6 +32,20 @@ from typing import Iterator
 import pathspec
 
 from mewcode.tools.base import SKIP_DIRS
+
+
+_MEWCODE_DIR = ".mewcode"
+_MEWCODE_STATE_DIRS = frozenset({"file-history", "sessions", "session"})
+_MEWCODE_STATE_FILES = frozenset({"history", "debug.log"})
+_MEWCODE_STATE_PREFIXES = ("langgraph-checkpoints.sqlite",)
+
+
+def _is_mewcode_state(directory: Path, name: str, is_dir: bool) -> bool:
+    if directory.name != _MEWCODE_DIR:
+        return False
+    if is_dir:
+        return name in _MEWCODE_STATE_DIRS
+    return name in _MEWCODE_STATE_FILES or name.startswith(_MEWCODE_STATE_PREFIXES)
 
 
 @dataclass
@@ -220,7 +239,7 @@ def walk_files(base: Path, stats: WalkStats | None = None) -> Iterator[tuple[Pat
 
         kept_dirs = []
         for name in sorted(dirnames):
-            if name in SKIP_DIRS:
+            if name in SKIP_DIRS or _is_mewcode_state(directory, name, True):
                 continue
             relative = root_prefix + name
             if ignores is not None and (parent_ignored or ignores.ignored(relative, True)):
@@ -233,6 +252,8 @@ def walk_files(base: Path, stats: WalkStats | None = None) -> Iterator[tuple[Pat
         dirnames[:] = kept_dirs
 
         for name in sorted(filenames):
+            if _is_mewcode_state(directory, name, False):
+                continue
             relative = root_prefix + name
             if (
                 ignores is not None
@@ -245,9 +266,57 @@ def walk_files(base: Path, stats: WalkStats | None = None) -> Iterator[tuple[Pat
             yield directory / name, prefix + name
 
 
+MAX_BRACE_ALTERNATIVES = 256
+
+
 @lru_cache(maxsize=256)
 def glob_regex(pattern: str) -> re.Pattern[str]:
-    """Translate a pathlib-style glob (``*``, ``?``, ``[...]``, ``**``) to a regex."""
+    """Translate a glob (``*``, ``?``, ``[...]``, ``**``, ``{a,b}``) to a regex."""
+    alternatives = _expand_braces(pattern, [0])
+    body = "|".join(f"(?:{_translate(item)})" for item in dict.fromkeys(alternatives))
+    return re.compile(f"(?:{body})\\Z", re.DOTALL)
+
+
+def _expand_braces(pattern: str, count: list[int]) -> list[str]:
+    """Shell-style brace lists; ``{x}`` without a comma or an unclosed ``{`` stays literal."""
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "[":
+            close = pattern.find("]", index + 2)
+            index = close + 1 if close > 0 else index + 1
+            continue
+        if char == "{":
+            depth, commas, end = 0, [], index
+            while end < len(pattern):
+                if pattern[end] == "{":
+                    depth += 1
+                elif pattern[end] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif pattern[end] == "," and depth == 1:
+                    commas.append(end)
+                end += 1
+            if end < len(pattern) and commas:
+                head, tail = pattern[:index], pattern[end + 1:]
+                bounds = [index, *commas, end]
+                results: list[str] = []
+                for start, stop in zip(bounds, bounds[1:]):
+                    results.extend(
+                        _expand_braces(head + pattern[start + 1:stop] + tail, count)
+                    )
+                return results
+        index += 1
+    count[0] += 1
+    if count[0] > MAX_BRACE_ALTERNATIVES:
+        raise ValueError(
+            f"too many brace alternatives (more than {MAX_BRACE_ALTERNATIVES}); use a simpler pattern"
+        )
+    return [pattern]
+
+
+def _translate(pattern: str) -> str:
     parts = pattern.strip("/").split("/")
     regex = ""
     for index, part in enumerate(parts):
@@ -256,7 +325,7 @@ def glob_regex(pattern: str) -> re.Pattern[str]:
             regex += ".*" if last else "(?:[^/]+/)*"
             continue
         regex += _segment(part) + ("" if last else "/")
-    return re.compile(regex + r"\Z", re.DOTALL)
+    return regex
 
 
 def _segment(part: str) -> str:

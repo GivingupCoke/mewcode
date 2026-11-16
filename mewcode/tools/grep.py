@@ -61,7 +61,10 @@ class Grep(Tool[Params]):
         glob_pattern = params.include if params.include else "**/*"
         if not glob_pattern.startswith("**/"):
             glob_pattern = "**/" + glob_pattern
-        include = glob_regex(glob_pattern)
+        try:
+            include = glob_regex(glob_pattern)
+        except ValueError as e:
+            return ToolResult(output=f"Error: invalid include: {e}", is_error=True)
         stats = WalkStats()
 
         results: list[tuple[str, int, str]] = []

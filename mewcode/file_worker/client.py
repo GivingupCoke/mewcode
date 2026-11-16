@@ -205,6 +205,9 @@ class FileWorkerClient:
         self._switching_boundary = False
         self._known_scopes: set[str] = set()
         self._scope_specs: dict[str, tuple[str | None, str | None, str | None]] = {}
+        # Read records exported from the previous worker at a boundary switch,
+        # handed to the next worker when it recreates each scope.
+        self._carried_state: dict[str, list[Any]] = {}
         self._scope_recovery_locks: dict[str, asyncio.Lock] = {}
         self._materialized_files: dict[str, tuple[int, int]] = {}
 
@@ -305,6 +308,9 @@ class FileWorkerClient:
             params["history_parent_scope_id"] = history_parent_scope_id
         if task_id is not None:
             params["task_id"] = task_id
+        carried = self._carried_state.pop(scope_id, None)
+        if carried:
+            params["read_state"] = carried
         result = await self.request("scope.create", params, context)
         if not isinstance(result, dict) or result.get("scope_id") != scope_id:
             raise FileWorkerProtocolError("worker returned an invalid scope result")
@@ -328,6 +334,7 @@ class FileWorkerClient:
         )
         self._known_scopes.discard(scope_id)
         self._scope_specs.pop(scope_id, None)
+        self._carried_state.pop(scope_id, None)
 
     async def execute(
         self, tool_name: str, arguments: dict[str, Any], context: ToolExecutionContext,
@@ -432,6 +439,20 @@ class FileWorkerClient:
         try:
             return await self._request_once(method, params, context)
         except FileWorkerRemoteError as exc:
+            if exc.code == _UNKNOWN_SCOPE_CODE and method == "scope.create":
+                parents = {
+                    params.get("parent_scope_id"),
+                    params.get("history_parent_scope_id"),
+                } & set(self._scope_specs)
+                if not parents:
+                    raise
+                # Creating this scope switched the worker to another boundary,
+                # so its parents are gone; nothing was created. Restore the
+                # parents in the new worker and create the scope once more.
+                for parent in sorted(parents):
+                    self._known_scopes.discard(parent)
+                    await self._ensure_scope_available(context, parent)
+                return await self._request_once(method, params, context)
             scope_id = self._scope_of(method, params, context)
             if exc.code != _UNKNOWN_SCOPE_CODE or scope_id not in self._scope_specs:
                 raise
@@ -568,7 +589,7 @@ class FileWorkerClient:
         """Eagerly invalidate the current process after an execution-boundary change."""
         del context
         async with asyncio.timeout(self.close_timeout):
-            await self._stop_after_requests()
+            await self._stop_after_requests(carry_state=True)
 
     async def close(self) -> None:
         try:
@@ -578,6 +599,7 @@ class FileWorkerClient:
             self.terminate_nowait()
         self._known_scopes.clear()
         self._scope_specs.clear()
+        self._carried_state.clear()
 
     def terminate_nowait(self) -> None:
         """Best-effort emergency cleanup when the owning event loop has exited."""
@@ -632,13 +654,13 @@ class FileWorkerClient:
             if self._active_requests == 0:
                 self._boundary_condition.notify_all()
 
-    async def _stop_after_requests(self) -> None:
+    async def _stop_after_requests(self, *, carry_state: bool = False) -> None:
         async with self._boundary_condition:
             while self._switching_boundary or self._active_requests > 0:
                 await self._boundary_condition.wait()
             self._switching_boundary = True
         try:
-            await self._discard_process()
+            await self._discard_process(carry_state=carry_state)
         finally:
             async with self._boundary_condition:
                 self._switching_boundary = False
@@ -648,7 +670,7 @@ class FileWorkerClient:
         async with self._lifecycle_lock:
             if self.is_running and self._boundary == boundary:
                 return
-            await self._stop_locked()
+            await self._stop_locked(carry_state=True)
             await self._start_locked(boundary)
 
     async def _start_locked(self, boundary: _Boundary) -> None:
@@ -787,11 +809,36 @@ class FileWorkerClient:
                 return
             log.warning("file worker: %s", line.decode(errors="replace").rstrip())
 
-    async def _discard_process(self) -> None:
+    async def _discard_process(self, *, carry_state: bool = False) -> None:
         async with self._lifecycle_lock:
-            await self._stop_locked()
+            await self._stop_locked(carry_state=carry_state)
 
-    async def _stop_locked(self) -> None:
+    async def _export_read_state(self) -> None:
+        """Keep each scope's read records before a deliberate boundary restart.
+
+        Only a healthy worker is asked, briefly; crashes, timeouts and normal
+        shutdown skip this, so a stuck worker never delays recovery. Losing the
+        records only means the model reads those files again. Scopes the old
+        worker never recreated keep the records carried from the switch before.
+        """
+        if not self.is_running or not self._known_scopes:
+            return
+        try:
+            result = await asyncio.wait_for(
+                self._request_started("scope.export_state", {}), timeout=2.0
+            )
+        except Exception:
+            return
+        scopes = result.get("scopes") if isinstance(result, dict) else None
+        if not isinstance(scopes, dict):
+            return
+        for scope_id, rows in scopes.items():
+            if scope_id in self._scope_specs and isinstance(rows, list):
+                self._carried_state[scope_id] = rows
+
+    async def _stop_locked(self, *, carry_state: bool = False) -> None:
+        if carry_state:
+            await self._export_read_state()
         process = self._process
         process_tree_handle = self._process_tree_handle
         reader = self._reader_task

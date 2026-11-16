@@ -20,7 +20,7 @@ from mewcode.sandbox.output_logs import is_session_output_log
 from mewcode.tools.base import ToolExecutionContext, ToolResult
 from mewcode.tools.edit_file import EditFile
 from mewcode.tools.file_state_cache import FileStateCache
-from mewcode.file_access import read_snapshot
+from mewcode.file_access import FileVersion, read_snapshot
 from mewcode.tools.glob import Glob
 from mewcode.tools.grep import Grep
 from mewcode.tools.read_file import ReadFile
@@ -41,6 +41,11 @@ class _ScopeBundle:
     active_requests: int = 0
     closing: bool = False
 
+
+# Read records carried per scope across a boundary restart. Older records are
+# dropped first; the model simply reads those files again.
+MAX_CARRIED_READ_RECORDS = 2000
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
 # JSON-RPC error code for a scope this worker process does not have. A restarted
 # worker starts without scopes; the client recreates the scope and retries.
@@ -372,14 +377,20 @@ class FileWorkerServer:
         with self._scope_lock:
             if scope_id in self._scopes or scope_id in self._closed_scopes:
                 raise ValueError("execution scope id is already used")
-            if parent_scope_id is None:
+            carried = params.get("read_state")
+            if carried is not None:
+                # Records exported by the previous worker for this very scope,
+                # before a boundary restart. Each keeps the exact version that
+                # was read, so a file changed meanwhile is still rejected.
+                state = self._carried_state(carried)
+            elif parent_scope_id is None:
                 state = self._initial_state.clone()
             else:
                 parent = self._scopes.get(parent_scope_id)
                 if parent is None:
                     if parent_scope_id in self._closed_scopes:
                         raise ValueError("parent execution scope is closed")
-                    raise ValueError("parent execution scope is unknown")
+                    raise UnknownScopeError("parent execution scope is unknown")
                 # FileStateCache.clone() is lock-protected; keeping the
                 # lookup and snapshot under the scope lock makes fork
                 # creation atomic with respect to close/create operations.
@@ -400,6 +411,40 @@ class FileWorkerServer:
                 condition=threading.Condition(),
             )
         return {"scope_id": scope_id}
+
+    def _export_state(self) -> dict[str, Any]:
+        with self._scope_lock:
+            scopes = dict(self._scopes)
+        return {
+            "scopes": {
+                scope_id: [
+                    [path, v.device, v.inode, v.mtime_ns, v.size, v.digest]
+                    for path, v in bundle.state.export_versions(MAX_CARRIED_READ_RECORDS)
+                ]
+                for scope_id, bundle in scopes.items()
+            }
+        }
+
+    def _carried_state(self, rows: Any) -> FileStateCache:
+        if not isinstance(rows, list) or len(rows) > MAX_CARRIED_READ_RECORDS:
+            raise ValueError("invalid carried read state")
+        # Start from this worker's own initial records (empty authorized write
+        # placeholders) and add what the scope had read before the restart.
+        state = self._initial_state.clone()
+        for row in rows:
+            if (
+                not isinstance(row, list)
+                or len(row) != 6
+                or not isinstance(row[0], str)
+                or not row[0]
+                or "\x00" in row[0]
+                or not all(isinstance(value, int) and not isinstance(value, bool) for value in row[1:5])
+                or not isinstance(row[5], str)
+                or _DIGEST_RE.fullmatch(row[5]) is None
+            ):
+                raise ValueError("invalid carried read state")
+            state.record(row[0], FileVersion(*row[1:5], row[5]))
+        return state
 
     def _close_scope(self, params: dict[str, Any]) -> None:
         scope_id = self._required_scope_id(params)
@@ -474,6 +519,8 @@ class FileWorkerServer:
             return self._create_scope(params)
         if method == "scope.close":
             return self._close_scope(params)
+        if method == "scope.export_state":
+            return self._export_state()
         if method == "file.execute":
             with self._scope_lease(params) as scope:
                 tool_name = params.get("tool")

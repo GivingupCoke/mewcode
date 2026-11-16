@@ -1525,3 +1525,123 @@ async def test_retry_after_boundary_switch_rebinds_a_new_plan_file_placeholder(
         assert plan.read_text(encoding="utf-8") == "# Plan\n"
     finally:
         await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_read_records_survive_a_permission_mode_switch(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    # Approving a plan switches plan -> acceptEdits and restarts the worker.
+    # The new worker used to start with empty read records, so the first edit
+    # of every file read during planning failed with "has not been read yet".
+    source = tmp_path / "app.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _scope_context(sandbox_manager, tmp_path, "main")
+    try:
+        await _create_scope(worker, context, "main")
+        await worker.execute("ReadFile", {"file_path": "app.py"}, context)
+        await worker.rebind(context)
+
+        edited = await worker.execute(
+            "EditFile", {"file_path": "app.py", "old_string": "1", "new_string": "2"}, context
+        )
+
+        assert not edited.is_error, edited.output
+        assert source.read_text(encoding="utf-8") == "value = 2\n"
+        assert worker.start_count == 2
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_carried_read_records_still_reject_files_changed_meanwhile(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    source = tmp_path / "app.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _scope_context(sandbox_manager, tmp_path, "main")
+    try:
+        await _create_scope(worker, context, "main")
+        await worker.execute("ReadFile", {"file_path": "app.py"}, context)
+        await worker.rebind(context)
+        source.write_text("value = 1  # changed by the user\n", encoding="utf-8")
+
+        edited = await worker.execute(
+            "EditFile", {"file_path": "app.py", "old_string": "1", "new_string": "2"}, context
+        )
+
+        assert edited.is_error
+        assert "modified since last read" in edited.output
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_read_records_survive_an_implicit_boundary_switch_per_scope(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    (tmp_path / "parent.txt").write_text("p\n", encoding="utf-8")
+    (tmp_path / "child.txt").write_text("c\n", encoding="utf-8")
+    plan = tmp_path / ".mewcode" / "plans" / "plan.md"
+    plan.parent.mkdir(parents=True)
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _scope_context(sandbox_manager, tmp_path, "parent")
+    child = replace(context, execution_scope_id="child")
+    assert context.sandbox_policy is not None
+    plan_context = replace(
+        context,
+        sandbox_policy=replace(context.sandbox_policy, additional_writable_paths=(plan,)),
+    )
+    try:
+        await _create_scope(worker, context, "parent")
+        await worker.execute("ReadFile", {"file_path": "parent.txt"}, context)
+        await _create_scope(worker, context, "child", parent_scope_id="parent")
+        await worker.execute("ReadFile", {"file_path": "child.txt"}, child)
+        await worker.execute("WriteFile", {"file_path": str(plan), "content": "# Plan\n"}, plan_context)
+
+        child_edit = await worker.execute(
+            "EditFile", {"file_path": "child.txt", "old_string": "c", "new_string": "C"}, child
+        )
+        parent_edit = await worker.execute(
+            "EditFile", {"file_path": "child.txt", "old_string": "C", "new_string": "X"}, context
+        )
+
+        assert not child_edit.is_error, child_edit.output
+        # The parent never read child.txt; its records must not gain the child's.
+        assert parent_edit.is_error and "not been read" in parent_edit.output
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        "not a list",
+        [["/a", 1, 2, 3, 4]],  # missing digest
+        [["/a", 1, 2, 3, 4, "not-a-digest"]],
+        [["", 1, 2, 3, 4, "0" * 64]],
+        [["/a", True, 2, 3, 4, "0" * 64]],
+        [["/a", 1, 2, 3, 4, "0" * 64]] * 2001,
+    ],
+)
+def test_server_rejects_malformed_carried_read_state(tmp_path: Path, rows: object) -> None:
+    session_tmp = tmp_path / "session-tmp"
+    session_tmp.mkdir()
+    server = FileWorkerServer(
+        {
+            "cwd": str(tmp_path),
+            "mode": "workspace-write",
+            "workspace_roots": [str(tmp_path)],
+            "writable_roots": [str(tmp_path)],
+            "protected_paths": [],
+            "deny_read": [],
+            "session_tmp": str(session_tmp),
+        },
+        max_message_bytes=1024 * 1024,
+    )
+
+    with pytest.raises(ValueError, match="carried read state"):
+        server._dispatch_sync("scope.create", {"scope_id": "s1", "read_state": rows})
+    assert "s1" not in server._scopes
