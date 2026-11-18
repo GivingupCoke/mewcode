@@ -100,6 +100,13 @@ async def handle_session(ctx: CommandContext) -> None:
         ctx.ui.add_system_message(
             f"会话已恢复: {session_id} ({result.session.meta.message_count} msgs)"
         )
+        take_notices = getattr(ctx.agent, "take_recovery_notices", None)
+        notices = cast(list[str], take_notices()) if callable(take_notices) else []
+        if notices:
+            ctx.ui.add_system_message(
+                "上次进程中断时有未返回的工具调用，已按执行记录补全结果（未重新执行）：\n"
+                + "\n".join(notices)
+            )
         if await ctx.agent.has_pending_interrupt():
             resume_interrupted = ctx.config.get("resume_interrupted")
             if not callable(resume_interrupted):
@@ -142,6 +149,12 @@ async def handle_session(ctx: CommandContext) -> None:
             ctx.ui.add_system_message(f"会话正被其他进程使用，不能删除: {session_id}")
             return
         if deleted_catalog or deleted_graph:
+            if ctx.memory_manager is not None:
+                try:
+                    ctx.memory_manager.forget_session(session_id)
+                except OSError as exc:
+                    ctx.ui.add_system_message(f"会话已删除，但长期记忆中的会话摘要删除失败：{exc}")
+                    return
             ctx.ui.add_system_message(f"会话已删除: {session_id}")
         else:
             ctx.ui.add_system_message(f"会话未找到: {session_id}")

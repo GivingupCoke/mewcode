@@ -14,6 +14,7 @@ from mewcode.conversation import (
     ToolResultBlock,
     ToolUseBlock,
 )
+import mewcode.memory.instructions as instructions_module
 from mewcode.memory.instructions import (
     MAX_INCLUDE_DEPTH,
     load_instructions,
@@ -112,6 +113,160 @@ class TestLoadInstructions:
         result = load_instructions(str(workspace), fallback_root=str(source))
 
         assert "source-only instructions" in result
+
+
+class TestAgentsMdInstructions:
+    """AGENTS.md is the instruction file other coding agents read too."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        return home
+
+    @staticmethod
+    def _repo(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        return repo
+
+    def test_agents_md_in_the_project_root_is_loaded(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        (repo / "AGENTS.md").write_text("agents rules", encoding="utf-8")
+
+        assert "agents rules" in load_instructions(str(repo))
+
+    def test_chain_runs_from_repository_root_to_working_directory(
+        self, tmp_path: Path
+    ) -> None:
+        repo = self._repo(tmp_path)
+        package = repo / "pkg" / "sub"
+        package.mkdir(parents=True)
+        (repo / "AGENTS.md").write_text("root rules", encoding="utf-8")
+        (repo / "pkg" / "AGENTS.md").write_text("pkg rules", encoding="utf-8")
+        (package / "AGENTS.md").write_text("sub rules", encoding="utf-8")
+        (package / "MEWCODE.md").write_text("mewcode rules", encoding="utf-8")
+
+        result = load_instructions(str(package))
+
+        assert (
+            result.index("root rules")
+            < result.index("pkg rules")
+            < result.index("sub rules")
+            < result.index("mewcode rules")
+        )
+
+    def test_override_replaces_agents_md_in_the_same_directory(
+        self, tmp_path: Path
+    ) -> None:
+        repo = self._repo(tmp_path)
+        package = repo / "pkg"
+        package.mkdir()
+        (repo / "AGENTS.md").write_text("root rules", encoding="utf-8")
+        (package / "AGENTS.md").write_text("shared pkg rules", encoding="utf-8")
+        (package / "AGENTS.override.md").write_text("local pkg rules", encoding="utf-8")
+
+        result = load_instructions(str(package))
+
+        assert "root rules" in result
+        assert "local pkg rules" in result
+        assert "shared pkg rules" not in result
+
+    def test_without_a_repository_only_the_working_directory_is_read(
+        self, tmp_path: Path
+    ) -> None:
+        parent = tmp_path / "plain"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        (parent / "AGENTS.md").write_text("parent rules", encoding="utf-8")
+        (child / "AGENTS.md").write_text("child rules", encoding="utf-8")
+
+        result = load_instructions(str(child))
+
+        assert "child rules" in result
+        assert "parent rules" not in result
+
+    def test_chain_never_reads_above_the_home_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outer = tmp_path / "outer"
+        (outer / ".git").mkdir(parents=True)
+        home = outer / "home"
+        project = home / "project"
+        project.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        (outer / "AGENTS.md").write_text("outside home", encoding="utf-8")
+        (project / "AGENTS.md").write_text("project rules", encoding="utf-8")
+
+        result = load_instructions(str(project))
+
+        assert "project rules" in result
+        assert "outside home" not in result
+
+    def test_budget_drops_broader_files_before_the_most_specific(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(instructions_module, "PROJECT_DOC_MAX_BYTES", 100)
+        repo = self._repo(tmp_path)
+        package = repo / "pkg"
+        package.mkdir()
+        (repo / "AGENTS.md").write_text("root " + "x" * 95, encoding="utf-8")
+        (package / "AGENTS.md").write_text("pkg rules", encoding="utf-8")
+
+        result = load_instructions(str(package))
+
+        assert "pkg rules" in result
+        assert "root " not in result
+
+    def test_budget_truncates_a_single_oversized_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(instructions_module, "PROJECT_DOC_MAX_BYTES", 50)
+        repo = self._repo(tmp_path)
+        (repo / "AGENTS.md").write_text("start " + "y" * 200, encoding="utf-8")
+
+        result = load_instructions(str(repo))
+
+        assert result.startswith("start ")
+        assert "truncated" in result
+        assert len(result.encode("utf-8")) < 200
+
+    def test_user_level_agents_md_is_loaded(
+        self, tmp_path: Path, _isolated_home: Path
+    ) -> None:
+        user_dir = _isolated_home / ".mewcode"
+        user_dir.mkdir()
+        (user_dir / "AGENTS.md").write_text("user agents rules", encoding="utf-8")
+        repo = self._repo(tmp_path)
+        (repo / "AGENTS.md").write_text("project rules", encoding="utf-8")
+
+        result = load_instructions(str(repo))
+
+        assert result.index("project rules") < result.index("user agents rules")
+
+    def test_symlinked_agents_md_is_not_followed(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        outside = tmp_path / "secret.md"
+        outside.write_text("SECRET_SENTINEL", encoding="utf-8")
+        try:
+            (repo / "AGENTS.md").symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+
+        assert "SECRET_SENTINEL" not in load_instructions(str(repo))
+
+    def test_worktree_without_agents_md_falls_back_to_source(
+        self, tmp_path: Path
+    ) -> None:
+        workspace = tmp_path / "worktree"
+        workspace.mkdir()
+        source = self._repo(tmp_path)
+        (source / "AGENTS.md").write_text("source agents rules", encoding="utf-8")
+
+        result = load_instructions(str(workspace), fallback_root=str(source))
+
+        assert "source agents rules" in result
 
 # =========================================================================
 # B. 会话记录 SessionRecord
@@ -214,18 +369,27 @@ class TestSession:
         assert meta.message_count == 2
         assert meta.title == "hello"
 
-    def test_jsonl_write_failure_does_not_block_metadata_update(
+    def test_jsonl_write_failure_raises_and_leaves_metadata_for_the_retry(
         self, tmp_path: Path
     ) -> None:
+        # The terminal retries failed writes in order; a swallowed failure
+        # would leave a silent gap in the middle of the log instead.
         sessions_dir = tmp_path / ".mewcode" / "sessions"
         sessions_dir.mkdir(parents=True)
         meta = SessionMeta(id="test_session")
-        (sessions_dir / "test_session.jsonl").mkdir()
+        blocker = sessions_dir / "test_session.jsonl"
+        blocker.mkdir()
         session = Session("test_session", None, meta, sessions_dir)
 
-        session.append(Message(role="user", content="hello"))
+        with pytest.raises(OSError):
+            session.append(Message(role="user", content="hello"))
+        assert meta.message_count == 0
+        assert meta.title == ""
 
+        blocker.rmdir()
+        session.append(Message(role="user", content="hello"))
         assert meta.message_count == 1
+        assert meta.title == "hello"
         assert SessionMeta.load(sessions_dir / "test_session.meta") is not None
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")

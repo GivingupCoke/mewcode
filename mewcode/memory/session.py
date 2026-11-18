@@ -27,10 +27,13 @@ from mewcode.path_security import (
     secure_append_text,
     secure_atomic_write_text,
     secure_read_text,
+    secure_remove_tree,
     secure_unlink,
 )
 
 SESSIONS_DIR = ".mewcode/sessions"
+# Where FileHistory keeps one directory of file backups per session.
+FILE_HISTORY_DIR = ".mewcode/file-history"
 TITLE_MAX_LENGTH = 50
 
 SESSION_SUMMARY_PROMPT = (
@@ -240,11 +243,18 @@ def make_compact_boundary(summary: str, keep: list[Message]) -> SessionRecord:
 REWIND_TEXT_LENGTH = 200
 
 
-def make_rewind_marker(user_text: str) -> SessionRecord:
-    """Record that the conversation was rewound to before ``user_text``."""
+def make_rewind_marker(user_text: str, *, message_id: str | None = None) -> SessionRecord:
+    """Record that the conversation was rewound to before one user request.
+
+    ``message_id`` names the request exactly; the text is kept for markers
+    whose id cannot be found in the log (and for logs written before ids).
+    """
+    content: dict[str, str] = {"user_text": user_text[:REWIND_TEXT_LENGTH]}
+    if message_id:
+        content["message_id"] = message_id
     return SessionRecord(
         type=RecordType.REWIND,
-        content={"user_text": user_text[:REWIND_TEXT_LENGTH]},
+        content=content,
         timestamp=datetime.now(timezone.utc),
     )
 
@@ -450,6 +460,9 @@ class SessionMeta:
     # Set when the owning process closes the session normally; a session whose
     # ended_at is older than last_active was resumed or did not exit cleanly.
     ended_at: datetime | None = None
+    # False for ``mewcode -p`` (scripts, evaluations, pane teammates): nobody
+    # typed the conversation, so long-term memory does not learn from it.
+    interactive: bool = True
 
     def save(self, path: Path, *, root: Path | None = None) -> None:
         data = {
@@ -466,6 +479,7 @@ class SessionMeta:
             "created_at": self.created_at.isoformat(),
             "last_active": self.last_active.isoformat(),
             "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+            "interactive": self.interactive,
         }
         candidate = absolute_path(path)
         security_root = absolute_path(root) if root is not None else Path(candidate.anchor)
@@ -502,6 +516,7 @@ class SessionMeta:
                     if data.get("ended_at")
                     else None
                 ),
+                interactive=data.get("interactive", True) is not False,
             )
         except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError):
             return None
@@ -542,14 +557,32 @@ class Session:
         LangGraph checkpoint state remains the only source used for resume.
         """
         self._assert_open()
+        # Write first: a failed write raises and must leave the catalog as it
+        # was, so the caller's retry neither double-counts nor loses a title.
+        self._append_records(SessionRecord.from_message(message))
         self.meta.message_count += 1
         self.meta.last_active = datetime.now(timezone.utc)
 
         if not self.meta.title and message.role == "user" and message.content:
             self.meta.title = message.content[:TITLE_MAX_LENGTH]
 
-        self._append_records(SessionRecord.from_message(message))
         self._save_meta()
+
+    def read_records(self) -> list[SessionRecord]:
+        """Records already in this session's JSONL log (empty when unreadable)."""
+        self._assert_open()
+        try:
+            text = secure_read_text(
+                self._sessions_dir / f"{self.session_id}.jsonl",
+                root=self._security_root,
+            )
+        except FileNotFoundError:
+            return []
+        except (OSError, UnicodeError, ValueError) as exc:
+            log.warning("Unable to read observational session JSONL: %s", exc)
+            return []
+        records = (SessionRecord.from_jsonl(line) for line in text.splitlines())
+        return [record for record in records if record is not None]
 
     def append_record(self, record: SessionRecord) -> None:
         """Append a human-readable event without making it resume state."""
@@ -568,24 +601,27 @@ class Session:
         self._save_meta()
 
     def _append_records(self, records: list[SessionRecord]) -> None:
-        owned_file: IO[str] | None = None
+        """Append records; ``OSError`` propagates so callers can retry in order.
+
+        A record that cannot be serialized is skipped: retrying it would fail
+        the same way and hold back every later message.
+        """
         try:
-            target = self._file
-            if target is None:
-                secure_append_text(
-                    self._sessions_dir / f"{self.session_id}.jsonl",
-                    "".join(record.to_jsonl() + "\n" for record in records),
-                    root=self._security_root,
-                    locked=False,  # The session lifecycle guarantees one writer.
-                )
-                return
-            target.write("".join(record.to_jsonl() + "\n" for record in records))
-            target.flush()
-        except (OSError, TypeError, ValueError) as exc:
-            log.warning("Unable to append observational session JSONL: %s", exc)
-        finally:
-            if owned_file is not None:
-                owned_file.close()
+            payload = "".join(record.to_jsonl() + "\n" for record in records)
+        except (TypeError, ValueError) as exc:
+            log.warning("Unable to serialize observational session JSONL: %s", exc)
+            return
+        target = self._file
+        if target is None:
+            secure_append_text(
+                self._sessions_dir / f"{self.session_id}.jsonl",
+                payload,
+                root=self._security_root,
+                locked=False,  # The session lifecycle guarantees one writer.
+            )
+            return
+        target.write(payload)
+        target.flush()
 
     def _save_meta(self) -> None:
         self._assert_open()
@@ -679,7 +715,7 @@ class SessionManager:
         self._managed_worktree_id = managed_worktree_id
         _ensure_private_directory(self._sessions_dir, root=workspace_root)
 
-    def create(self) -> Session:
+    def create(self, *, interactive: bool = True) -> Session:
         # A generated name is only a candidate until ownership and publication.
         while True:
             session_id = _generate_session_id()
@@ -693,6 +729,7 @@ class SessionManager:
             repository_root=self._repository_root,
             workspace_root=self._workspace_root,
             managed_worktree_id=self._managed_worktree_id,
+            interactive=interactive,
         )
         try:
             meta.save(path, root=Path(self._workspace_root))
@@ -806,7 +843,17 @@ class SessionManager:
         deleted = secure_unlink(
             meta_path, root=Path(self._workspace_root)
         ) or deleted
+        self._delete_file_history(session_id)
         return deleted
+
+    def _delete_file_history(self, session_id: str) -> None:
+        """Remove the session's file backups (copies of project files)."""
+        workspace = Path(self._workspace_root)
+        try:
+            secure_remove_tree(workspace / FILE_HISTORY_DIR / session_id, root=workspace)
+        except OSError as exc:
+            # The catalog is already gone; a left-over backup is logged, not fatal.
+            log.warning("Unable to delete file history of session %s: %s", session_id, exc)
 
     def cleanup(self, max_age_days: int | None) -> int:
         """Remove expired catalog files only.
@@ -846,11 +893,14 @@ async def cleanup_expired_sessions(
     manager: SessionManager,
     runtime: Any,
     max_age_days: int | None,
+    *,
+    memory_store: Any | None = None,
 ) -> int:
     """Delete checkpoint state before removing its human-readable catalog.
 
     ``None`` (the default configuration) keeps every session: sessions are
     the source material for long-term memory and must not disappear silently.
+    The memory recap of each deleted session is removed from ``memory_store``.
     """
 
     if max_age_days is None:
@@ -865,6 +915,8 @@ async def cleanup_expired_sessions(
                 deleted_checkpoint = await runtime.delete_session(session_id)
                 if deleted_checkpoint and manager._delete_owned(session_id):
                     removed += 1
+                    if memory_store is not None:
+                        memory_store.forget_session(session_id)
         except TimeoutError:
             continue
         except Exception as exc:  # noqa: BLE001 - preserve catalog on storage failure

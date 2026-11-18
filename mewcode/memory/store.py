@@ -12,6 +12,7 @@ Everything lives under the user's home directory, never inside a repository::
         history/            versions saved before each consolidation
         sessions/           one recap per processed session (project scope only)
         state.json          extraction progress (project scope only)
+        removed-sessions/   deleted sessions whose recap and progress still go
 
 The project key is derived from the repository root, so managed worktrees of
 one repository share a project memory.
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from mewcode.locking import state_ownership_lock
 from mewcode.path_security import (
     UnsafePathError,
     absolute_path,
@@ -111,6 +113,11 @@ MEMORY_GUIDE = """\
 引用：最终回答用到了带编号（例如 [p12]、[u3]）的记忆条目时，在回答最后单独一行写 <memory-used>p12 u3</memory-used>，只列真正用到的编号，没用到就不写。这一行不会显示给用户，用来统计哪些记忆有用。
 
 冲突时的优先级：用户当前的要求 > 代码和仓库的实际情况 > 项目记忆 > 用户记忆。涉及代码、命令或环境的记忆，使用前应核实。"""
+
+
+def section_hash(section: str) -> str:
+    """Identity of one recap section, used to delete it later."""
+    return hashlib.sha256(section.strip().encode("utf-8")).hexdigest()
 
 
 def redact_secrets(text: str) -> str:
@@ -361,6 +368,25 @@ class MemoryStore:
             and _SESSION_ID_RE.match(path.stem)
         )
 
+    def remove_session_summary_sections(self, session_id: str, hashes: set[str]) -> int:
+        """Delete recap sections by ``section_hash``; return how many went."""
+        text = self.read_session_summary(session_id)
+        if not text or not hashes:
+            return 0
+        sections = [part for part in re.split(r"(?m)^(?=## )", text) if part.strip()]
+        kept = [part for part in sections if section_hash(part) not in hashes]
+        if len(kept) == len(sections):
+            return 0
+        path = self.session_summary_path(session_id)
+        if path is None:
+            return 0
+        if kept:
+            body = "\n".join(part.rstrip() + "\n" for part in kept)
+            secure_atomic_write_text(path, body, root=self.home)
+        else:
+            self.remove_session_summary(session_id)
+        return len(sections) - len(kept)
+
     def remove_session_summary(self, session_id: str) -> None:
         path = self.session_summary_path(session_id)
         if path is None:
@@ -466,6 +492,60 @@ class MemoryStore:
             root=self.home,
         )
 
+    # -- deleted sessions ----------------------------------------------------------
+
+    @property
+    def removed_sessions_dir(self) -> Path:
+        return self.paths(PROJECT_SCOPE).root / "removed-sessions"
+
+    def forget_session(self, session_id: str) -> None:
+        """Remove what memory keeps of a deleted session: its recap and progress.
+
+        The request is queued first. When the memory pipeline is running it
+        holds the state, so it applies the request itself (it also skips the
+        session from then on); otherwise the request is applied right away.
+        Entries already merged into MEMORY.md are not touched.
+        """
+        if not _SESSION_ID_RE.match(session_id):
+            return
+        directory = self._ensure_dir(self.removed_sessions_dir)
+        secure_atomic_write_text(directory / session_id, "", root=self.home)
+        try:
+            lock = state_ownership_lock(self.state_path, timeout=0).acquire()
+        except TimeoutError:
+            return
+        try:
+            state = self.load_state()
+            if self.apply_session_removals(state):
+                self.save_state(state)
+        finally:
+            lock.close()
+
+    def session_removed(self, session_id: str) -> bool:
+        path = self.removed_sessions_dir / session_id
+        return bool(_SESSION_ID_RE.match(session_id)) and path.is_file() and not is_link_like(path)
+
+    def apply_session_removals(self, state: dict[str, Any]) -> bool:
+        """Apply queued removals; the caller holds the state lock and saves.
+
+        Return True when ``state`` changed.
+        """
+        directory = self.removed_sessions_dir
+        try:
+            ensure_no_link_components(directory, root=self.home, allow_missing=False)
+        except (FileNotFoundError, OSError):
+            return False
+        changed = False
+        for marker in sorted(directory.iterdir()):
+            if is_link_like(marker) or not marker.is_file() or not _SESSION_ID_RE.match(marker.name):
+                continue
+            self.remove_session_summary(marker.name)
+            sessions = state.get("sessions")
+            if isinstance(sessions, dict) and sessions.pop(marker.name, None) is not None:
+                changed = True
+            secure_unlink(marker, root=self.home)
+        return changed
+
     # -- legacy memories.md --------------------------------------------------------
 
     def migrate_legacy(self, state: dict[str, Any]) -> bool:
@@ -555,4 +635,5 @@ __all__ = [
     "USER_SCOPE",
     "project_key",
     "redact_secrets",
+    "section_hash",
 ]

@@ -67,3 +67,77 @@ def test_recovery_skills_budget():
     emitted = out.count("### skill-")
     # 25K / 每个 skill 5K ⇒ 最多 5 个
     assert 1 <= emitted <= 5
+
+
+def test_recovery_attachment_includes_current_todos():
+    state = RecoveryState()
+    state.record_todos([
+        {"content": "写失败测试", "status": "completed"},
+        {"content": "修改压缩实现", "status": "in_progress"},
+        {"content": "跑回归", "status": "pending"},
+    ])
+
+    out = build_recovery_attachment(state, None)
+
+    assert "## 当前待办" in out
+    assert "[x] 写失败测试" in out
+    assert "[>] 修改压缩实现" in out
+    assert "[ ] 跑回归" in out
+
+
+def test_recovery_ignores_malformed_todos():
+    state = RecoveryState()
+    state.record_todos([{"content": "ok", "status": "pending"}, {"status": "pending"}, "bad"])
+
+    assert state.snapshot_todos() == [{"content": "ok", "status": "pending"}]
+
+
+def test_recovery_file_records_are_capped():
+    state = RecoveryState()
+    for i in range(RECOVERY_FILE_LIMIT + 3):
+        state.record_file_read(f"/f{i}", "x")
+    # 重新读取会把文件移到最新位置，而不是被淘汰。
+    state.record_file_read("/f3", "fresh")
+
+    paths = {record.path for record in state.snapshot_files(0)}
+    assert len(paths) == RECOVERY_FILE_LIMIT
+    assert "/f3" in paths
+    assert "/f0" not in paths
+
+
+def test_recovery_state_round_trips_through_disk(tmp_path):
+    state = RecoveryState()
+    state.record_file_read("/a.py", "print('a')\n")
+    state.record_skill_invocation("planner", "step 1")
+    state.record_todos([{"content": "继续", "status": "in_progress"}])
+    path = tmp_path / "recovery_state.json"
+
+    state.save(path)
+    loaded = RecoveryState.load(path)
+
+    assert [(r.path, r.content) for r in loaded.snapshot_files(0)] == [("/a.py", "print('a')\n")]
+    assert [(r.name, r.body) for r in loaded.snapshot_skills()] == [("planner", "step 1")]
+    assert loaded.snapshot_todos() == [{"content": "继续", "status": "in_progress"}]
+    assert not loaded.dirty
+
+
+def test_recovery_state_load_tolerates_missing_and_corrupt_files(tmp_path):
+    missing = RecoveryState.load(tmp_path / "missing.json")
+    corrupt_path = tmp_path / "corrupt.json"
+    corrupt_path.write_text("{not json", encoding="utf-8")
+    corrupt = RecoveryState.load(corrupt_path)
+
+    for state in (missing, corrupt):
+        assert state.snapshot_files(0) == []
+        assert state.snapshot_todos() == []
+
+
+def test_recovery_state_save_only_marks_clean_after_write(tmp_path):
+    state = RecoveryState()
+    assert not state.dirty
+    state.record_todos([{"content": "a", "status": "pending"}])
+    assert state.dirty
+
+    state.save(tmp_path / "recovery_state.json")
+
+    assert not state.dirty

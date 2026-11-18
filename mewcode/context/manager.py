@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
 import shutil
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from mewcode.conversation import (
     ConversationManager,
@@ -24,6 +27,8 @@ from mewcode.path_security import (
     secure_read_text,
 )
 
+log = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
@@ -31,10 +36,9 @@ from mewcode.path_security import (
 SINGLE_RESULT_CHAR_LIMIT = 50_000
 AGGREGATE_CHAR_LIMIT = 200_000
 PREVIEW_CHARS = 2_000
-
-KEEP_RECENT_TURNS = 10
-OLD_RESULT_SNIP_CHARS = 2_000
-SNIPPED_TAG = "<snipped>"
+# 落盘预览同时保留开头和结尾：Shell 日志、测试输出的报错通常在末尾。
+PREVIEW_HEAD_CHARS = 1_500
+PREVIEW_TAIL_CHARS = PREVIEW_CHARS - PREVIEW_HEAD_CHARS
 
 SUMMARY_OUTPUT_RESERVE = 20_000
 AUTO_COMPACT_SAFETY_MARGIN = 13_000
@@ -52,9 +56,22 @@ KEEP_MAX_TOKENS = 40_000
 # 退化为不压缩、保留原始历史（避免「压了个寂寞」）。
 MIN_SUMMARIZE_PREFIX_TOKENS = 2_000
 
+# 压缩时由程序直接摘录的用户原话：总预算与单条上限（token 估算）。
+USER_MESSAGES_TOKEN_BUDGET = 8_000
+USER_MESSAGE_TOKEN_CAP = 500
+
+# 压缩前原文落盘的子目录；摘要消息的 message_id 前缀，供会话日志识别。
+COMPACT_TRANSCRIPT_SUBDIR = "compacted"
+COMPACT_SUMMARY_ID_PREFIX = "compact-summary:"
+_COMPACT_SUMMARY_LEADS = (
+    "以下摘要替代了较早的对话",
+    "本次会话延续自之前的对话",
+)
+
 PERSISTED_TAG = "<persisted-output>"
 
 SESSION_SUBDIR = ".mewcode/session/tool-results"
+RECOVERY_STATE_FILENAME = "recovery_state.json"
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +98,9 @@ class CompactEvent:
     # 摘要成功时填充，调用方可据此持久化 compact_boundary 记录。
     # 未产出摘要时为 None。
     boundary: CompactBoundary | None = None
+    # 重建后对话的 token 估算值，以及被摘要原文的落盘路径（未写成时为空）。
+    after_tokens: int = 0
+    transcript_path: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +222,16 @@ def ensure_session_dir(work_dir: str, session_id: str | None = None) -> Path:
     return _ensure_private_directory(session_dir, root=root)
 
 
+def remove_private_directory(path: Path) -> None:
+    """Delete a session directory for good; a missing one is fine."""
+    candidate = absolute_path(path)
+    try:
+        ensure_no_link_components(candidate, root=Path(candidate.anchor), allow_missing=False)
+    except FileNotFoundError:
+        return
+    shutil.rmtree(candidate)
+
+
 def cleanup_tool_results(session_dir: Path) -> None:
     candidate = absolute_path(session_dir)
     root = Path(candidate.anchor)
@@ -217,13 +247,17 @@ def cleanup_tool_results(session_dir: Path) -> None:
 # Layer 1：大型工具结果落盘
 # ---------------------------------------------------------------------------
 
-def persist_tool_result(tool_use_id: str, content: str, session_dir: Path) -> Path:
-    session_dir = _ensure_private_directory(session_dir)
+def _content_digest(tool_use_id: str, content: str) -> str:
     digest = hashlib.sha256()
     digest.update(tool_use_id.encode("utf-8", errors="surrogatepass"))
     digest.update(b"\0")
     digest.update(content.encode("utf-8", errors="surrogatepass"))
-    file_path = session_dir / f"{digest.hexdigest()}.txt"
+    return digest.hexdigest()
+
+
+def persist_tool_result(tool_use_id: str, content: str, session_dir: Path) -> Path:
+    session_dir = _ensure_private_directory(session_dir)
+    file_path = session_dir / f"{_content_digest(tool_use_id, content)}.txt"
     try:
         secure_atomic_write_text(
             file_path, content, root=Path(session_dir.anchor), overwrite=False,
@@ -248,26 +282,30 @@ def _persisted_preview_path(content: str, session_dir: Path) -> Path | None:
     return candidate
 
 
+def _head_and_tail(content: str, head: int, tail: int) -> str:
+    """Keep both ends of ``content`` and state how much was left out."""
+    if len(content) <= head + tail:
+        return content
+    omitted = len(content) - head - tail
+    return f"{content[:head]}\n…（中间省略 {omitted} 字符）…\n{content[-tail:]}"
+
+
 def make_persisted_preview(content: str, file_path: Path) -> str:
     size_kb = len(content.encode("utf-8")) // 1024
-    preview = content[:PREVIEW_CHARS]
+    if len(content) <= PREVIEW_CHARS:
+        label = "预览（全文）："
+    else:
+        label = f"预览（开头 {PREVIEW_HEAD_CHARS} 字符 + 结尾 {PREVIEW_TAIL_CHARS} 字符）："
+    preview = _head_and_tail(content, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS)
     return (
         f"{PERSISTED_TAG}\n"
         f"输出太大（{size_kb}KB），完整内容已保存到：\n"
         f"{file_path}\n"
         f"\n"
-        f"预览（前 2KB）：\n"
+        f"{label}\n"
         f"{preview}\n"
         f"</persisted-output>"
     )
-
-
-def _count_turns(messages: list[Message]) -> int:
-    count = 0
-    for m in messages:
-        if m.role == "assistant" and not m.tool_uses:
-            count += 1
-    return count
 
 
 def _copy_message_with_results(
@@ -283,54 +321,6 @@ def _copy_message_with_results(
     )
 
 
-def _snip_stale_messages(
-    history: list[Message],
-) -> list[Message]:
-    total_turns = _count_turns(history)
-    if total_turns <= KEEP_RECENT_TURNS:
-        return history
-
-    out: list[Message] = []
-    turns_seen = 0
-    old_boundary = total_turns - KEEP_RECENT_TURNS
-
-    for msg in history:
-        if msg.role == "assistant" and not msg.tool_uses:
-            turns_seen += 1
-        if turns_seen > old_boundary or not msg.tool_results:
-            out.append(msg)
-            continue
-
-        new_results: list[ToolResultBlock] = []
-        changed = False
-        for tr in msg.tool_results:
-            if (
-                tr.content.startswith(SNIPPED_TAG)
-                or tr.content.startswith(PERSISTED_TAG)
-                or len(tr.content) <= OLD_RESULT_SNIP_CHARS
-            ):
-                new_results.append(tr)
-                continue
-            preview = tr.content[:200]
-            orig_len = len(tr.content)
-            new_content = (
-                f"{SNIPPED_TAG}\n"
-                f"(旧结果已裁剪，原始长度 {orig_len} 字符)\n"
-                f"{preview}\n"
-                f"… (snipped)"
-            )
-            new_results.append(ToolResultBlock(
-                tool_use_id=tr.tool_use_id,
-                content=new_content,
-                is_error=tr.is_error,
-            ))
-            changed = True
-
-        out.append(_copy_message_with_results(msg, new_results) if changed else msg)
-
-    return out
-
-
 def _apply_tool_result_budget_grouped(
     conversation: ConversationManager,
     session_dir: Path,
@@ -341,7 +331,8 @@ def _apply_tool_result_budget_grouped(
 
     返回一个新的 ConversationManager，其中 tool_result.content 已根据 state.replacements
     应用了决策，并对本轮 fresh 候选执行了 Pass 1（单条超限）+ Pass 2（聚合超限）。
-    Pass 3（陈旧裁剪）在新 history 上跑，仍然 stateless（边界 drift 是已知 trade-off）。
+    已经发给模型的旧结果不再改写：改写历史中间会让其后的提示词缓存全部失效，
+    上下文过长时由整体压缩处理。
 
     state 会被 mutate：本轮新决定的 id 进入 seen_ids，新决定替换的 id 进入 replacements。
     """
@@ -449,9 +440,6 @@ def _apply_tool_result_budget_grouped(
         ]
         new_history.append(_copy_message_with_results(msg, new_tool_results))
 
-    # Pass 3：在新 history 上裁剪过期结果（无状态；边界漂移是已知 trade-off）
-    new_history = _snip_stale_messages(new_history)
-
     new_conv = ConversationManager()
     new_conv.history = new_history
     new_conv.env_injected = conversation.env_injected
@@ -556,14 +544,27 @@ def apply_tool_result_budget(
 # Layer 2：全对话摘要（Auto-Compact）
 # ---------------------------------------------------------------------------
 
-def compute_compact_threshold(context_window: int, manual: bool = False) -> int:
+def compute_compact_threshold(
+    context_window: int, manual: bool = False, ratio: float = 0.0
+) -> int:
+    """Return the token count at which compaction starts.
+
+    The reserved formula (window − summary output − safety margin) is always the
+    upper bound: the summary request itself needs that room. A configured
+    ``ratio`` (0 < ratio < 1) can only make automatic compaction start earlier.
+    """
     effective = context_window - SUMMARY_OUTPUT_RESERVE
     margin = MANUAL_COMPACT_SAFETY_MARGIN if manual else AUTO_COMPACT_SAFETY_MARGIN
-    return effective - margin
+    threshold = effective - margin
+    if not manual and 0.0 < ratio < 1.0:
+        threshold = min(threshold, int(context_window * ratio))
+    return threshold
 
 
-def should_auto_compact(last_input_tokens: int, context_window: int) -> bool:
-    return last_input_tokens >= compute_compact_threshold(context_window)
+def should_auto_compact(
+    last_input_tokens: int, context_window: int, ratio: float = 0.0
+) -> bool:
+    return last_input_tokens >= compute_compact_threshold(context_window, ratio=ratio)
 
 
 SUMMARY_PROMPT = """\
@@ -580,7 +581,7 @@ SUMMARY_PROMPT = """\
 3. **文件和代码段**：涉及哪些文件，关键代码片段要保留
 4. **错误和修复**：遇到了什么错，怎么解决的
 5. **问题解决过程**：解决问题的思路和方法
-6. **所有用户消息**：用户说过的所有非工具结果的话（原文保留，不可改写！）
+6. **用户需求的变化**：用户原话会由程序另外原样附在摘要后面，这里只需概括用户的要求、约束和确认过的方案如何演变
 7. **待办任务**：还没完成的事
 8. **当前工作**：最近在做什么（要最详细）
 9. **可能的下一步**：接下来打算做什么
@@ -601,21 +602,195 @@ def build_compact_messages(
     attachment: str = "",
     has_keep_tail: bool = False,
     transcript_path: str = "",
+    user_messages: str = "",
 ) -> list[Message]:
     content = (
         "以下摘要替代了较早的对话，可能省略细节；"
         "缺少关键依据时重新查证。\n\n"
         + summary
     )
+    if user_messages:
+        content += "\n\n" + user_messages
     if has_keep_tail:
         content += "\n\n近期消息已原样保留。"
     if transcript_path:
-        content += f"\n\n如果你需要压缩前的具体细节（代码片段、报错信息等），请用 ReadFile 读取完整会话记录：{transcript_path}"
+        content += (
+            "\n\n如果你需要压缩前的具体细节（代码片段、报错信息等），"
+            f"请用 ReadFile 读取完整会话记录（被压缩部分的原文）：\n{transcript_path}"
+        )
     if attachment:
         content += "\n\n---\n\n" + attachment
     return [
-        Message(role="user", content=content),
+        Message(
+            role="user",
+            content=content,
+            message_id=f"{COMPACT_SUMMARY_ID_PREFIX}{uuid.uuid4().hex}",
+        ),
     ]
+
+
+def is_compact_summary_message(message: Message) -> bool:
+    """Whether ``message`` is a summary produced by compaction, not user input."""
+    if message.role != "user" or message.tool_results:
+        return False
+    if message.message_id.startswith(COMPACT_SUMMARY_ID_PREFIX):
+        return True
+    return message.content.startswith(_COMPACT_SUMMARY_LEADS)
+
+
+# ---------------------------------------------------------------------------
+# 用户原话：由程序从被摘要的前缀中摘录，不经模型复述
+# ---------------------------------------------------------------------------
+
+_USER_SECTION_HEADING = "## 用户原话"
+_USER_BLOCK_OPEN = "<user-messages>"
+_USER_BLOCK_CLOSE = "</user-messages>"
+_USER_ITEM_OPEN = "<user-message>"
+_USER_ITEM_CLOSE = "</user-message>"
+_USER_BLOCK_RE = re.compile(
+    re.escape(_USER_BLOCK_OPEN) + r"\n(.*?)\n" + re.escape(_USER_BLOCK_CLOSE), re.S
+)
+_USER_ITEM_RE = re.compile(
+    re.escape(_USER_ITEM_OPEN) + r"\n(.*?)\n" + re.escape(_USER_ITEM_CLOSE), re.S
+)
+
+
+@dataclass
+class _UserText:
+    text: str
+    # 上一次压缩已截断过的条目原样沿用，不再二次截断。
+    capped: bool = False
+
+
+def _collect_user_messages(messages: list[Message]) -> list[_UserText]:
+    """Return what the user actually wrote, oldest first.
+
+    Tool results, runtime reminders and earlier compaction summaries are not
+    user input. An earlier summary's verbatim section is carried forward so that
+    repeated compactions keep the oldest instructions.
+    """
+    items: list[_UserText] = []
+    for message in messages:
+        if message.role != "user" or message.tool_results:
+            continue
+        if is_compact_summary_message(message):
+            items.extend(_parse_user_section(message.content))
+            continue
+        text = message.content
+        if not text.strip() or text.lstrip().startswith("<system-reminder>"):
+            continue
+        items.append(_UserText(text))
+    return items
+
+
+def _parse_user_section(content: str) -> list[_UserText]:
+    block = _USER_BLOCK_RE.search(content)
+    if block is None:
+        return []
+    return [_UserText(item, capped=True) for item in _USER_ITEM_RE.findall(block.group(1))]
+
+
+def _cap_user_text(item: _UserText) -> str:
+    text = item.text.replace(_USER_ITEM_CLOSE, "<\\/user-message>")
+    if item.capped:
+        return text
+    max_chars = int(USER_MESSAGE_TOKEN_CAP * _RECOVERY_CHARS_PER_TOKEN)
+    if len(text) <= max_chars:
+        return text
+    head = max_chars * 2 // 3
+    tail = max_chars - head
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n…（此条过长，中间省略 {omitted} 字符）…\n{text[-tail:]}"
+
+
+def render_user_messages(messages: list[Message], *, has_transcript: bool = False) -> str:
+    """Render the verbatim user section appended to a compaction summary.
+
+    The earliest message (usually the task goal) is always kept; the rest are
+    filled newest-first until ``USER_MESSAGES_TOKEN_BUDGET`` is used up.
+    """
+    items = [_cap_user_text(item) for item in _collect_user_messages(messages)]
+    if not items:
+        return ""
+    used = _approx_tokens(items[0])
+    kept_from = len(items)
+    for index in range(len(items) - 1, 0, -1):
+        cost = _approx_tokens(items[index])
+        if used + cost > USER_MESSAGES_TOKEN_BUDGET:
+            break
+        used += cost
+        kept_from = index
+    omitted = kept_from - 1
+    lines = [
+        _USER_SECTION_HEADING,
+        "",
+        "以下是被压缩部分中用户的原始消息，由程序按时间顺序直接摘录，未经模型改写。",
+        _USER_BLOCK_OPEN,
+        f"{_USER_ITEM_OPEN}\n{items[0]}\n{_USER_ITEM_CLOSE}",
+    ]
+    if omitted > 0:
+        where = "，可在下方的完整会话记录中查看" if has_transcript else ""
+        lines.append(f"（中间有 {omitted} 条用户消息因篇幅省略{where}）")
+    lines.extend(
+        f"{_USER_ITEM_OPEN}\n{item}\n{_USER_ITEM_CLOSE}" for item in items[kept_from:]
+    )
+    lines.append(_USER_BLOCK_CLOSE)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 压缩前原文落盘
+# ---------------------------------------------------------------------------
+
+
+def _render_transcript(messages: list[Message]) -> str:
+    parts = [
+        "# 压缩前的会话原文",
+        "",
+        "以下是一次上下文压缩中被摘要替代的对话，按时间顺序排列。",
+        "",
+    ]
+    for index, message in enumerate(messages, start=1):
+        if message.tool_results:
+            for result in message.tool_results:
+                kind = "工具错误" if result.is_error else "工具结果"
+                parts.append(f"## [{index}] {kind} {result.tool_use_id}\n\n{result.content}\n")
+            continue
+        role = "用户" if message.role == "user" else "助手"
+        parts.append(f"## [{index}] {role}\n\n{message.content}\n")
+        for call in message.tool_uses:
+            arguments = json.dumps(call.arguments, ensure_ascii=False, indent=2, default=str)
+            parts.append(
+                f"### 工具调用 {call.tool_name} ({call.tool_use_id})\n\n"
+                f"```json\n{arguments}\n```\n"
+            )
+    return "\n".join(parts)
+
+
+def write_compact_transcript(messages: list[Message], session_dir: Path) -> Path | None:
+    """Write the summarized prefix verbatim so the model can reread details.
+
+    The file name is derived from the content, so retrying the same compaction
+    reuses the same file. Failure only drops the pointer; it never blocks
+    compaction.
+    """
+    text = _render_transcript(messages)
+    digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
+    try:
+        directory = _ensure_private_directory(
+            absolute_path(session_dir) / COMPACT_TRANSCRIPT_SUBDIR
+        )
+        path = directory / f"compact-{digest}.md"
+        try:
+            secure_atomic_write_text(
+                path, text, root=Path(directory.anchor), overwrite=False
+            )
+        except FileExistsError:
+            pass
+    except (OSError, ValueError):
+        log.warning("Failed to write compaction transcript", exc_info=True)
+        return None
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -629,6 +804,7 @@ RECOVERY_TOKENS_PER_FILE = 5_000
 RECOVERY_SKILLS_BUDGET = 25_000
 RECOVERY_TOKENS_PER_SKILL = 5_000
 _RECOVERY_CHARS_PER_TOKEN = 3.5
+_TODO_MARKS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]"}
 
 
 @dataclass
@@ -657,14 +833,27 @@ class RecoveryState:
         self._lock = threading.Lock()
         self._files: dict[str, FileReadRecord] = {}
         self._skills: dict[str, SkillInvocationRecord] = {}
+        self._todos: list[dict[str, str]] = []
+        self._dirty = False
+
+    @property
+    def dirty(self) -> bool:
+        """Whether there are changes not yet written by :meth:`save`."""
+        with self._lock:
+            return self._dirty
 
     def record_file_read(self, path: str, content: str) -> None:
         if not path:
             return
         with self._lock:
+            # 重新读取同一文件时移到最新位置；只保留附件会用到的最新几份。
+            self._files.pop(path, None)
             self._files[path] = FileReadRecord(
                 path=path, content=content, timestamp=time.time()
             )
+            while len(self._files) > RECOVERY_FILE_LIMIT:
+                self._files.pop(next(iter(self._files)))
+            self._dirty = True
 
     def record_skill_invocation(self, name: str, body: str) -> None:
         if not name:
@@ -673,6 +862,98 @@ class RecoveryState:
             self._skills[name] = SkillInvocationRecord(
                 name=name, body=body, timestamp=time.time()
             )
+            self._dirty = True
+
+    def record_todos(self, todos: Iterable[Any]) -> None:
+        """Replace the checklist with the items TodoWrite last accepted."""
+        cleaned: list[dict[str, str]] = []
+        for item in todos:
+            if not isinstance(item, Mapping):
+                continue
+            content = item.get("content")
+            status = item.get("status")
+            if (
+                isinstance(content, str)
+                and content.strip()
+                and status in _TODO_MARKS
+            ):
+                cleaned.append({"content": content, "status": str(status)})
+        with self._lock:
+            self._todos = cleaned
+            self._dirty = True
+
+    def snapshot_todos(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [dict(item) for item in self._todos]
+
+    def save(self, path: Path) -> None:
+        """Atomically write the snapshot into the private session directory."""
+        with self._lock:
+            payload = {
+                "version": 1,
+                "files": [
+                    {"path": r.path, "content": r.content, "timestamp": r.timestamp}
+                    for r in self._files.values()
+                ],
+                "skills": [
+                    {"name": r.name, "body": r.body, "timestamp": r.timestamp}
+                    for r in self._skills.values()
+                ],
+                "todos": [dict(item) for item in self._todos],
+            }
+            self._dirty = False
+        target = absolute_path(path)
+        try:
+            directory = _ensure_private_directory(target.parent)
+            secure_atomic_write_text(
+                directory / target.name,
+                json.dumps(payload, ensure_ascii=False),
+                root=Path(directory.anchor),
+            )
+        except BaseException:
+            with self._lock:
+                self._dirty = True
+            raise
+
+    @classmethod
+    def load(cls, path: Path) -> RecoveryState:
+        """Load a saved snapshot; a missing or damaged file yields an empty state."""
+        state = cls()
+        target = absolute_path(path)
+        try:
+            raw = json.loads(secure_read_text(target, root=Path(target.anchor)))
+        except FileNotFoundError:
+            return state
+        except (OSError, UnicodeError, ValueError):
+            log.warning("Ignoring unreadable recovery state %s", target, exc_info=True)
+            return state
+        if not isinstance(raw, dict):
+            return state
+        for item in raw.get("files", []) if isinstance(raw.get("files"), list) else []:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("path"), str)
+                and isinstance(item.get("content"), str)
+                and isinstance(item.get("timestamp"), (int, float))
+            ):
+                state._files[item["path"]] = FileReadRecord(
+                    item["path"], item["content"], float(item["timestamp"])
+                )
+        for item in raw.get("skills", []) if isinstance(raw.get("skills"), list) else []:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("body"), str)
+                and isinstance(item.get("timestamp"), (int, float))
+            ):
+                state._skills[item["name"]] = SkillInvocationRecord(
+                    item["name"], item["body"], float(item["timestamp"])
+                )
+        todos = raw.get("todos")
+        if isinstance(todos, list):
+            state.record_todos(todos)
+        state._dirty = False
+        return state
 
     def snapshot_files(self, limit: int) -> list[FileReadRecord]:
         with self._lock:
@@ -760,6 +1041,15 @@ def build_recovery_attachment(
                 emitted = True
             if emitted:
                 sections.append("".join(buf))
+
+        todos = state.snapshot_todos()
+        if todos:
+            buf = ["## 当前待办\n",
+                   "以下是压缩前 TodoWrite 记录的任务列表，继续工作时以此为准并及时更新：\n"]
+            buf.extend(
+                f"{_TODO_MARKS[item['status']]} {item['content']}\n" for item in todos
+            )
+            sections.append("".join(buf))
 
     if tool_schemas:
         buf = ["## 可用工具\n",
@@ -891,6 +1181,35 @@ def _is_prompt_too_long_error(error: BaseException) -> bool:
     return any(marker in message for marker in _PROMPT_TOO_LONG_MARKERS)
 
 
+_CONTEXT_OVERFLOW_MARKERS = (
+    "maximum context length",  # OpenAI, vLLM, DeepSeek and other compatible services
+    "context_length_exceeded",  # OpenAI error code
+    "prompt is too long",  # Anthropic
+    "exceed context limit",  # Anthropic: input length and max_tokens exceed context limit
+    "context window",
+    "too many tokens",
+    "input is too long",
+)
+# Statuses providers use for a request that is larger than the model accepts.
+_CONTEXT_OVERFLOW_STATUSES = frozenset({400, 413, 422})
+
+
+def is_context_overflow_error(error: BaseException) -> bool:
+    """Whether a model request failed because its input exceeds the context window.
+
+    Stricter than the summary check above, because the agent compacts the
+    whole conversation when this is true: a rate limit ("429 Too Many
+    Requests: too many tokens per minute") must not look like an overflow.
+    """
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int) and status not in _CONTEXT_OVERFLOW_STATUSES:
+        return False
+    message = str(error).lower()
+    if "rate limit" in message or "per minute" in message:
+        return False
+    return any(marker in message for marker in _CONTEXT_OVERFLOW_MARKERS)
+
+
 def _prefix_too_small_to_compact(prefix: list[Message]) -> bool:
     """当摘要 `prefix` 能回收的空间太少、不值得做时返回 True。"""
     if not prefix:
@@ -935,8 +1254,11 @@ async def auto_compact(
     tool_schemas: list[Mapping[str, Any]] | None = None,
     transcript_path: str = "",
     focus: str = "",
+    compact_ratio: float = 0.0,
 ) -> CompactEvent | str | None:
-    threshold = compute_compact_threshold(context_window, manual=manual)
+    threshold = compute_compact_threshold(
+        context_window, manual=manual, ratio=compact_ratio
+    )
 
     # 以真实 API 用量为锚点做阈值判断：current_tokens() 返回上次计费基准
     # （input + cache_read + cache_creation + output）加上锚点之后新增消息的
@@ -1025,12 +1347,21 @@ async def auto_compact(
         return "摘要生成失败：响应未完整结束，原历史已保留"
 
     attachment = build_recovery_attachment(recovery, tool_schemas)
+    # 被摘要的前缀原样落盘，摘要里给出路径；重试时丢掉的早期轮次也能从这里找回。
+    if not transcript_path:
+        written = write_compact_transcript(to_summarize, session_dir)
+        transcript_path = str(written) if written is not None else ""
+    # 用户原话由程序从完整前缀中摘录，不依赖模型复述，也不受重试裁剪影响。
+    user_messages = render_user_messages(
+        to_summarize, has_transcript=bool(transcript_path)
+    )
     # 重建 = 摘要(user) + 尾部原文。
     new_messages = build_compact_messages(
         summary,
         attachment=attachment,
         has_keep_tail=bool(keep_tail),
         transcript_path=transcript_path,
+        user_messages=user_messages,
     )
     new_messages = new_messages + list(keep_tail)
 
@@ -1049,4 +1380,6 @@ async def auto_compact(
     return CompactEvent(
         before_tokens=before_tokens,
         boundary=CompactBoundary(summary=summary, keep=list(keep_tail)),
+        after_tokens=conversation.current_tokens(),
+        transcript_path=transcript_path,
     )

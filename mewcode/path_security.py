@@ -496,6 +496,29 @@ def secure_unlink(path: str | Path, *, root: str | Path) -> bool:
         os.close(parent_fd)
 
 
+def secure_remove_tree(path: str | Path, *, root: str | Path) -> bool:
+    """Remove a managed directory and everything in it without following links.
+
+    Return False when it does not exist. A link anywhere on the way is refused.
+    """
+
+    anchor, relative = _relative_path(path, root)
+    if not relative.parts:
+        raise UnsafePathError(f"refusing to remove managed root: {anchor}")
+    candidate = anchor / relative
+    try:
+        ensure_no_link_components(candidate, root=anchor, allow_missing=False)
+    except FileNotFoundError:
+        return False
+    for child in candidate.iterdir():
+        if child.is_dir() and not is_link_like(child):
+            secure_remove_tree(child, root=anchor)
+        else:
+            secure_unlink(child, root=anchor)
+    os.rmdir(candidate)
+    return True
+
+
 __all__ = [
     "UnsafePathError",
     "absolute_path",
@@ -507,5 +530,6 @@ __all__ = [
     "secure_open_append_text",
     "secure_read_bytes",
     "secure_read_text",
+    "secure_remove_tree",
     "secure_unlink",
 ]

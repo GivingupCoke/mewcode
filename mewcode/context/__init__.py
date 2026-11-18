@@ -1,10 +1,12 @@
 from mewcode.context.manager import (
+    COMPACT_SUMMARY_ID_PREFIX,
     CompactBoundary,
     CompactCircuitBreaker,
     CompactEvent,
     ContentReplacementRecord,
     ContentReplacementState,
     FileReadRecord,
+    RECOVERY_STATE_FILENAME,
     REPLACEMENT_RECORDS_FILENAME,
     RecoveryState,
     SkillInvocationRecord,
@@ -18,18 +20,21 @@ from mewcode.context.manager import (
     compute_compact_threshold,
     create_replacement_state,
     ensure_session_dir,
+    is_compact_summary_message,
     load_replacement_records,
     reconstruct_replacement_state,
 )
 
 
 __all__ = [
+    "COMPACT_SUMMARY_ID_PREFIX",
     "CompactBoundary",
     "CompactCircuitBreaker",
     "CompactEvent",
     "ContentReplacementRecord",
     "ContentReplacementState",
     "FileReadRecord",
+    "RECOVERY_STATE_FILENAME",
     "REPLACEMENT_RECORDS_FILENAME",
     "RecoveryState",
     "SkillInvocationRecord",
@@ -43,6 +48,7 @@ __all__ = [
     "compute_compact_threshold",
     "create_replacement_state",
     "ensure_session_dir",
+    "is_compact_summary_message",
     "load_replacement_records",
     "reconstruct_replacement_state",
 ]

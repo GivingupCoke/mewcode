@@ -227,3 +227,33 @@ class TestValidator:
                     }
                 ]
             )
+
+
+class TestAutoCompactRatioConfig:
+    @staticmethod
+    def _entry(**extra):
+        return {
+            "name": "p",
+            "protocol": "anthropic",
+            "base_url": "u",
+            "model": "claude-sonnet-4-6",
+            **extra,
+        }
+
+    def test_unset_ratio_defaults_to_zero(self):
+        cleaned = validate_providers([self._entry()])
+        assert cleaned[0]["auto_compact_ratio"] == 0.0
+
+    @pytest.mark.parametrize("value", [0.5, 0.75, 0.95, 0.8])
+    def test_valid_ratio_preserved(self, value):
+        cleaned = validate_providers([self._entry(auto_compact_ratio=value)])
+        assert cleaned[0]["auto_compact_ratio"] == value
+
+    @pytest.mark.parametrize("bad", [0.0, 0.2, 0.99, 1, 1.5, -0.5, "0.7", True, None])
+    def test_invalid_ratio_rejected(self, bad):
+        with pytest.raises(ConfigError, match="auto_compact_ratio"):
+            validate_providers([self._entry(auto_compact_ratio=bad)])
+
+    def test_provider_config_carries_ratio(self):
+        cleaned = validate_providers([self._entry(auto_compact_ratio=0.7)])
+        assert ProviderConfig(**cleaned[0]).auto_compact_ratio == 0.7

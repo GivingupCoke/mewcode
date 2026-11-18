@@ -91,9 +91,9 @@ class TestMakePersistedPreview:
         content = "a" * 5_000
         preview = make_persisted_preview(content, tmp_path / "test.txt")
         lines = preview.split("\n")
-        preview_line = [l for l in lines if l.startswith("aaa")]
-        assert len(preview_line) == 1
-        assert len(preview_line[0]) == 2_000
+        preview_lines = [l for l in lines if l.startswith("aaa")]
+        # 开头 1500 + 结尾 500，总量仍为 2KB。
+        assert [len(line) for line in preview_lines] == [1_500, 500]
 
 # ---------------------------------------------------------------------------
 # apply_tool_result_budget
@@ -972,3 +972,223 @@ class TestAutoCompactKeepRecent:
         assert result.boundary.summary == "PREFIX SUMMARY"
         # 保留的尾部与原样沿用下来的内容完全一致。
         assert result.boundary.keep == kept_before
+
+
+# ---------------------------------------------------------------------------
+# 压缩缺口回归：预览保留结尾、旧结果裁剪可重读、压缩前原文落盘、用户原话
+# ---------------------------------------------------------------------------
+
+
+class TestPreviewKeepsTail:
+    def test_preview_keeps_head_and_tail(self, tmp_path: Path) -> None:
+        content = "HEAD_LINE\n" + "m" * 60_000 + "\nTraceback: FINAL_ERROR"
+        preview = make_persisted_preview(content, tmp_path / "out.txt")
+
+        assert "HEAD_LINE" in preview
+        assert "FINAL_ERROR" in preview
+        assert "省略" in preview
+        assert len(preview) < 3_000
+
+    def test_short_content_is_not_split(self, tmp_path: Path) -> None:
+        content = "short output"
+        preview = make_persisted_preview(content, tmp_path / "out.txt")
+
+        assert "short output" in preview
+        assert "省略" not in preview
+
+
+def _old_turns_with_result(result_content: str, turns: int = 12) -> ConversationManager:
+    conv = ConversationManager()
+    conv.history.append(
+        Message(role="assistant", content="", tool_uses=[ToolUseBlock("old", "Bash", {})])
+    )
+    conv.history.append(
+        Message(role="user", content="", tool_results=[ToolResultBlock("old", result_content)])
+    )
+    for index in range(turns):
+        conv.history.append(Message(role="user", content=f"q{index}"))
+        conv.history.append(Message(role="assistant", content=f"a{index}"))
+    return conv
+
+
+class TestOldResultsAreNeverRewritten:
+    """Old tool results stay verbatim; only compaction shrinks history."""
+
+    def test_old_large_result_stays_verbatim(self, tmp_path: Path) -> None:
+        original = "START\n" + "s" * 5_000 + "\nEND_OF_LOG_ERROR"
+        conv = _old_turns_with_result(original, turns=30)
+
+        api_conv, _ = apply_tool_result_budget(conv, tmp_path, create_replacement_state())
+
+        assert api_conv.history[1].tool_results[0].content == original
+
+    def test_history_prefix_is_identical_as_the_conversation_grows(
+        self, tmp_path: Path
+    ) -> None:
+        conv = _old_turns_with_result("x" * 5_000, turns=5)
+        before, _ = apply_tool_result_budget(conv, tmp_path, create_replacement_state())
+
+        for index in range(5, 30):
+            conv.history.append(Message(role="user", content=f"q{index}"))
+            conv.history.append(Message(role="assistant", content=f"a{index}"))
+            after, _ = apply_tool_result_budget(
+                conv, tmp_path, create_replacement_state()
+            )
+            assert after.history[: len(before.history)] == before.history, index
+            before = after
+
+
+class TestCompactThresholdRatio:
+    def test_ratio_lowers_auto_threshold(self) -> None:
+        assert compute_compact_threshold(200_000, ratio=0.7) == 140_000
+
+    def test_ratio_never_exceeds_reserved_formula(self) -> None:
+        assert compute_compact_threshold(200_000, ratio=0.95) == compute_compact_threshold(200_000)
+
+    def test_unset_ratio_keeps_formula(self) -> None:
+        assert compute_compact_threshold(200_000, ratio=0.0) == 200_000 - 20_000 - 13_000
+
+    def test_should_auto_compact_uses_ratio(self) -> None:
+        assert should_auto_compact(150_000, 200_000, ratio=0.7)
+        assert not should_auto_compact(150_000, 200_000)
+
+    @pytest.mark.asyncio
+    async def test_auto_compact_triggers_at_ratio(self, tmp_path: Path) -> None:
+        conv = _make_long_conversation()
+        conv.record_usage_anchor(input_tokens=150_000)
+        client = _SummaryClient()
+
+        untouched = await auto_compact(
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
+        )
+        compacted = await auto_compact(
+            conv, ScriptedChatModel(client), context_window=200_000, session_dir=tmp_path,
+            compact_ratio=0.7,
+        )
+
+        from mewcode.context.manager import CompactEvent
+
+        assert untouched is None
+        assert isinstance(compacted, CompactEvent)
+
+
+def _conversation_with_user_turns() -> ConversationManager:
+    conv = ConversationManager()
+    for index in range(8):
+        conv.history.append(
+            Message(role="user", content=f"USER_ORIGINAL_{index}: 请不要修改公共接口")
+        )
+        conv.history.append(
+            Message(role="assistant", content="", tool_uses=[ToolUseBlock(f"t{index}", "Grep", {})])
+        )
+        conv.history.append(
+            Message(
+                role="user",
+                content="",
+                tool_results=[ToolResultBlock(f"t{index}", f"TOOL_OUTPUT_{index}_" + "o" * 9_000)],
+            )
+        )
+        conv.history.append(Message(role="assistant", content="a" * 3_000))
+    conv.history.append(Message(role="user", content="<system-reminder>\nNOTE_REMINDER\n</system-reminder>"))
+    for index in range(6):
+        conv.history.append(
+            Message(role="user", content=f"RECENT_{index}_" + "z" * int(4000 * _CHARS_PER_TOKEN))
+        )
+    return conv
+
+
+@pytest.mark.asyncio
+class TestCompactPreservesEvidence:
+    async def test_summarized_prefix_is_written_to_readable_transcript(
+        self, tmp_path: Path
+    ) -> None:
+        conv = _conversation_with_user_turns()
+        conv.record_usage_anchor(input_tokens=200_000)
+
+        await auto_compact(
+            conv, ScriptedChatModel(_SummaryClient()), context_window=200_000,
+            session_dir=tmp_path,
+        )
+
+        summary_message = conv.history[0].content
+        assert "请用 ReadFile 读取完整会话记录" in summary_message
+        transcript_paths = [
+            Path(token.rstrip("。，"))
+            for token in summary_message.split()
+            if "compact-" in token
+        ]
+        assert transcript_paths, summary_message
+        transcript = transcript_paths[0].read_text(encoding="utf-8")
+        assert "USER_ORIGINAL_0" in transcript
+        assert "TOOL_OUTPUT_0_" + "o" * 9_000 in transcript
+        assert transcript_paths[0].parent.resolve() == tmp_path.resolve() / "compacted"
+
+    async def test_user_messages_are_kept_verbatim_by_code(self, tmp_path: Path) -> None:
+        conv = _conversation_with_user_turns()
+        conv.record_usage_anchor(input_tokens=200_000)
+
+        await auto_compact(
+            conv, ScriptedChatModel(_SummaryClient("SUMMARY WITHOUT USER WORDS")),
+            context_window=200_000, session_dir=tmp_path,
+        )
+
+        summary_message = conv.history[0].content
+        for index in range(8):
+            assert f"USER_ORIGINAL_{index}: 请不要修改公共接口" in summary_message
+        assert "NOTE_REMINDER" not in summary_message
+        assert "TOOL_OUTPUT_0_" not in summary_message
+        assert summary_message.index("USER_ORIGINAL_0") < summary_message.index("USER_ORIGINAL_7")
+
+    async def test_user_messages_survive_a_second_compaction(self, tmp_path: Path) -> None:
+        conv = _conversation_with_user_turns()
+        conv.record_usage_anchor(input_tokens=200_000)
+        await auto_compact(
+            conv, ScriptedChatModel(_SummaryClient("FIRST")), context_window=200_000,
+            session_dir=tmp_path,
+        )
+        for index in range(8):
+            conv.history.append(Message(role="user", content=f"LATER_USER_{index}"))
+            conv.history.append(Message(role="assistant", content="b" * 12_000))
+        for index in range(6):
+            conv.history.append(
+                Message(role="user", content=f"TAIL2_{index}_" + "z" * int(4000 * _CHARS_PER_TOKEN))
+            )
+        conv.record_usage_anchor(input_tokens=200_000)
+
+        await auto_compact(
+            conv, ScriptedChatModel(_SummaryClient("SECOND")), context_window=200_000,
+            session_dir=tmp_path,
+        )
+
+        summary_message = conv.history[0].content
+        assert "SECOND" in summary_message
+        assert summary_message.count("USER_ORIGINAL_0: 请不要修改公共接口") == 1
+        assert "LATER_USER_7" in summary_message
+        assert summary_message.index("USER_ORIGINAL_0") < summary_message.index("LATER_USER_0")
+
+    async def test_user_message_section_is_bounded(self, tmp_path: Path) -> None:
+        conv = ConversationManager()
+        for index in range(40):
+            conv.history.append(Message(role="user", content=f"BULK_{index:02d}_" + "w" * 4_000))
+            conv.history.append(Message(role="assistant", content="a" * 2_000))
+        for index in range(6):
+            conv.history.append(
+                Message(role="user", content=f"RECENT_{index}_" + "z" * int(4000 * _CHARS_PER_TOKEN))
+            )
+        conv.record_usage_anchor(input_tokens=200_000)
+
+        await auto_compact(
+            conv, ScriptedChatModel(_SummaryClient()), context_window=200_000,
+            session_dir=tmp_path,
+        )
+
+        from mewcode.context.manager import USER_MESSAGES_TOKEN_BUDGET
+
+        summary_message = conv.history[0].content
+        # 最早一条通常是任务目标，始终保留；其余从最新往前填满预算。
+        assert "BULK_00_" in summary_message
+        assert "BULK_39_" in summary_message
+        assert "BULK_05_" not in summary_message
+        assert "条用户消息因篇幅省略" in summary_message
+        section = summary_message.split("## 用户原话", 1)[1]
+        assert estimate_tokens([Message(role="user", content=section)]) < USER_MESSAGES_TOKEN_BUDGET * 1.2

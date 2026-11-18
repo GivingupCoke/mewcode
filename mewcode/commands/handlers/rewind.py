@@ -6,20 +6,25 @@ import time
 from mewcode.commands.registry import Command, CommandType
 
 
-def _request_text(conversation, index: int) -> str:
+def _request(conversation, index: int):
     history = conversation.history
-    return str(history[index].content) if 0 <= index < len(history) else ""
+    return history[index] if 0 <= index < len(history) else None
 
 
-def _record_rewind(ctx, user_text: str) -> None:
-    """Mark the transcript so long-term memory skips the discarded turns."""
+def _record_rewind(ctx, request) -> None:
+    """Mark the transcript so long-term memory skips the discarded turns.
+
+    The marker names the request by message id; the text is a fallback.
+    """
     from mewcode.memory.session import make_rewind_marker
 
     session = getattr(ctx, "session", None)
     if session is None:
         return
+    text = str(request.content) if request is not None else ""
+    message_id = getattr(request, "message_id", None)
     try:
-        session.append_record(make_rewind_marker(user_text))
+        session.append_record(make_rewind_marker(text, message_id=message_id))
     except (OSError, RuntimeError):
         ctx.ui.add_system_message("回退标记写入会话记录失败，被回退的内容仍可能被整理进长期记忆。")
 
@@ -111,16 +116,16 @@ async def _rewind(ctx) -> None:
         changed = fh.rewind(idx, expected_sequence=snap.sequence)
         if inspect.isawaitable(changed):
             changed = await changed
-        rewound_text = _request_text(ctx.conversation, snap.message_index)
+        rewound = _request(ctx.conversation, snap.message_index)
         await ctx.agent.rewind_conversation(ctx.conversation, snap.message_index)
-        _record_rewind(ctx, rewound_text)
+        _record_rewind(ctx, rewound)
         ctx.ui.add_system_message(
             f"⟲ Rewound to checkpoint {checkpoint}. Restored {len(changed)} file(s) and conversation."
         )
     elif option == 2:
-        rewound_text = _request_text(ctx.conversation, snap.message_index)
+        rewound = _request(ctx.conversation, snap.message_index)
         await ctx.agent.rewind_conversation(ctx.conversation, snap.message_index)
-        _record_rewind(ctx, rewound_text)
+        _record_rewind(ctx, rewound)
         ctx.ui.add_system_message(
             f"⟲ Rewound conversation to checkpoint {checkpoint}. Files unchanged."
         )

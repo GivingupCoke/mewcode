@@ -233,18 +233,16 @@ async def test_memory_clear_command_removes_memory_from_current_prompt(
 
 
 # ---------------------------------------------------------------------------
-# Plan mode instructions do not depend on the turn number or the plan file
+# Plan mode is announced in the conversation, never in the system prompt
 # ---------------------------------------------------------------------------
 
 
-def test_plan_mode_prompt_is_identical_across_turns_and_plan_file_creation(
-    tmp_path, ticking_clock: None
-) -> None:
+def _plan_runtime(tmp_path: Path) -> LangChainRuntimeAgent:
     from mewcode.permissions import PermissionMode
 
     checker = _AllowAll()
     checker.mode = PermissionMode.PLAN  # type: ignore[assignment]
-    runtime = LangChainRuntimeAgent(
+    return LangChainRuntimeAgent(
         model=_RecordingModel(),
         registry=ToolRegistry(),
         protocol="openai",
@@ -253,19 +251,64 @@ def test_plan_mode_prompt_is_identical_across_turns_and_plan_file_creation(
         checkpointer=InMemorySaver(),
         session_id="plan-cache",
     )
-    first = runtime._system_prompt()
-    assert "Plan mode is active" in first
-    assert str(runtime._get_plan_path()) in first
+
+
+def _texts(messages: list[Any]) -> list[str]:
+    return [str(message.content) for message in messages]
+
+
+def test_entering_and_leaving_plan_mode_keeps_the_system_prompt(
+    tmp_path, ticking_clock: None
+) -> None:
+    from mewcode.permissions import PermissionMode
+
+    runtime = _plan_runtime(tmp_path)
+    in_plan = runtime._system_prompt()
+    assert "Plan mode is active" not in in_plan
 
     for loop_count in range(1, 31):
         runtime._loop_count = loop_count
-        assert runtime._system_prompt() == first, f"changed at loop {loop_count}"
+        assert runtime._system_prompt() == in_plan, f"changed at loop {loop_count}"
 
     plan_path = runtime._get_plan_path()
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text("# plan\n", encoding="utf-8")
+    assert runtime._system_prompt() == in_plan
 
-    assert runtime._system_prompt() == first
+    runtime.permission_mode = PermissionMode.DEFAULT
+    assert runtime._system_prompt() == in_plan
+
+
+def test_plan_mode_changes_are_appended_once_each(tmp_path) -> None:
+    from mewcode.permissions import PermissionMode
+
+    runtime = _plan_runtime(tmp_path)
+
+    entered = _texts(runtime._drain_model_notifications())
+    assert len(entered) == 1
+    assert "Plan mode is active" in entered[0]
+    assert str(runtime._get_plan_path()) in entered[0]
+    assert runtime._drain_model_notifications() == []
+
+    runtime.permission_mode = PermissionMode.DEFAULT
+    left = _texts(runtime._drain_model_notifications())
+    assert len(left) == 1
+    assert "Plan mode has ended" in left[0]
+    assert runtime._drain_model_notifications() == []
+
+    runtime.permission_mode = PermissionMode.PLAN
+    again = _texts(runtime._drain_model_notifications())
+    assert len(again) == 1
+    assert "Plan mode is active" in again[0]
+
+
+def test_default_mode_session_announces_nothing(tmp_path) -> None:
+    from mewcode.permissions import PermissionMode
+
+    runtime = _plan_runtime(tmp_path)
+    runtime.permission_mode = PermissionMode.DEFAULT
+
+    assert runtime._drain_model_notifications() == []
 
 
 # ---------------------------------------------------------------------------

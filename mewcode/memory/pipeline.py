@@ -70,6 +70,7 @@ from mewcode.memory.store import (
     USER_SCOPE,
     MemoryStore,
     redact_secrets,
+    section_hash,
 )
 
 log = logging.getLogger(__name__)
@@ -90,6 +91,9 @@ MIN_QUOTE_CHARS = 4
 # A record time later than this past "now" comes from a wrong clock.
 FUTURE_TOLERANCE = timedelta(minutes=5)
 MAX_DATE_PROBLEMS = 3
+# Per session, what was extracted from which transcript line, for /rewind.
+MAX_TRACKED_ITEMS = 500
+MAX_TRACKED_RECAPS = 200
 
 _USER_TEXT_LIMIT = 4_000
 _ASSISTANT_TEXT_LIMIT = 2_000
@@ -181,6 +185,9 @@ class _Chunk:
     end_line: int
     user_times: list[datetime] = field(default_factory=list)
     all_times: list[datetime] = field(default_factory=list)
+    user_lines: list[int] = field(default_factory=list)
+    all_lines: list[int] = field(default_factory=list)
+    start_line: int = 0
     used_ids: set[str] = field(default_factory=set)
     used_sessions: set[str] = field(default_factory=set)
 
@@ -290,9 +297,24 @@ def _record_usage(record: SessionRecord) -> tuple[set[str], set[str]]:
     return set(), set()
 
 
+@dataclass(frozen=True)
+class _Rewind:
+    """A /rewind marker: records from ``cut_line`` up to ``marker_line`` are void."""
+
+    cut_line: int
+    marker_line: int
+    at: datetime
+
+
 def _live_records(lines: list[str]) -> list[tuple[int, SessionRecord]]:
-    """Parse the transcript and drop conversation that /rewind discarded."""
+    return _rewind_view(lines)[0]
+
+
+def _rewind_view(lines: list[str]) -> tuple[list[tuple[int, SessionRecord]], list[_Rewind]]:
+    """Parse the transcript, drop conversation that /rewind discarded and
+    report each rewind that discarded something."""
     live: list[tuple[int, SessionRecord]] = []
+    rewinds: list[_Rewind] = []
     for index, line in enumerate(lines):
         record = SessionRecord.from_jsonl(line)
         if record is None:
@@ -302,8 +324,16 @@ def _live_records(lines: list[str]) -> list[tuple[int, SessionRecord]]:
             continue
         content = record.content if isinstance(record.content, dict) else {}
         target = str(content.get("user_text") or "")
+        target_id = str(content.get("message_id") or "")
         cut: int | None = None
-        if target:
+        if target_id:
+            # The id names the request exactly, even when the same text was sent twice.
+            for position in range(len(live) - 1, -1, -1):
+                candidate = live[position][1]
+                if candidate.type == RecordType.USER and candidate.message_id == target_id:
+                    cut = position
+                    break
+        if cut is None and target:
             for position in range(len(live) - 1, -1, -1):
                 candidate = live[position][1]
                 if candidate.type == RecordType.USER and str(
@@ -328,8 +358,10 @@ def _live_records(lines: list[str]) -> list[tuple[int, SessionRecord]]:
                 ),
                 len(live),
             )
+        if cut < len(live):
+            rewinds.append(_Rewind(live[cut][0], index, _utc(record.timestamp)))
         del live[cut:]
-    return live
+    return live, rewinds
 
 
 def _build_chunks(lines: list[str], offset: int) -> list[_Chunk]:
@@ -382,6 +414,9 @@ def _build_chunks(lines: list[str], offset: int) -> list[_Chunk]:
             end_line=end_line,
             user_times=[row[4] for row in body if row[3] for _text in row[2]],
             all_times=[row[4] for row in body for _text in row[2]],
+            user_lines=[row[0] for row in body if row[3] for _text in row[2]],
+            all_lines=[row[0] for row in body for _text in row[2]],
+            start_line=first_line,
         )
         for line_index, (ids, sessions) in usage.items():
             if first_line <= line_index < end_line:
@@ -411,7 +446,9 @@ def _accept_recap(payload: Any) -> str:
     recap = payload.get("summary") if isinstance(payload, dict) else None
     if not isinstance(recap, str) or not recap.strip():
         return ""
-    return redact_secrets(_clip(recap.strip(), RECAP_MAX_CHARS))
+    # "## " starts a recap section; a heading inside the recap must not split it.
+    recap = re.sub(r"(?m)^## ", "### ", recap.strip())
+    return redact_secrets(_clip(recap, RECAP_MAX_CHARS))
 
 
 def _forget_keywords(item: dict[str, Any]) -> list[str]:
@@ -427,8 +464,12 @@ def _accept_items(payload: Any, chunk: _Chunk, now: datetime) -> dict[str, list[
     raw_items = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(raw_items, list):
         return accepted
-    user_sources = list(zip((_normalize(text) for text in chunk.user_texts), chunk.user_times))
-    all_sources = list(zip((_normalize(text) for text in chunk.all_texts), chunk.all_times))
+    user_sources = list(
+        zip((_normalize(text) for text in chunk.user_texts), chunk.user_times, chunk.user_lines)
+    )
+    all_sources = list(
+        zip((_normalize(text) for text in chunk.all_texts), chunk.all_times, chunk.all_lines)
+    )
     for raw in raw_items[:MAX_ITEMS_PER_CHUNK]:
         if not isinstance(raw, dict):
             continue
@@ -449,17 +490,20 @@ def _accept_items(payload: Any, chunk: _Chunk, now: datetime) -> dict[str, list[
             continue
         from_user = scope == USER_SCOPE or item_type == FORGET_TYPE
         sources = user_sources if from_user else all_sources
-        said = [when for source, when in sources if normalized_quote in source]
+        said = [(when, line) for source, when, line in sources if normalized_quote in source]
         if not said:
             continue
+        latest, line = max(said)
         entry: dict[str, Any] = {
             "type": item_type,
             "content": redact_secrets(content.strip()),
             "quote": redact_secrets(quote.strip()),
         }
         # A repeated quote counts from its latest occurrence.
-        if max(said) <= now + FUTURE_TOLERANCE:
-            entry["said_at"] = max(said).isoformat()
+        if latest <= now + FUTURE_TOLERANCE:
+            entry["said_at"] = latest.isoformat()
+        # Transcript line of the quote, so a later /rewind can retract the item.
+        entry["line"] = line
         if item_type == FORGET_TYPE:
             entry["keywords"] = _forget_keywords(raw)
         accepted[scope].append(entry)
@@ -566,13 +610,14 @@ class MemoryPipeline:
         first_run = "initialized_at" not in state
         if first_run:
             state["initialized_at"] = self.now().isoformat()
-        if self.store.migrate_legacy(state) or first_run:
+        removed = self.store.apply_session_removals(state)
+        if self.store.migrate_legacy(state) or first_run or removed:
             self.store.save_state(state)
 
         now = self.now()
         candidates = []
         for meta in self.session_manager.list():
-            if meta.id == self.current_session_id:
+            if meta.id == self.current_session_id or not meta.interactive:
                 continue
             ended = meta.ended_at is not None and meta.ended_at >= meta.last_active
             if not ended and now - meta.last_active < self.idle:
@@ -582,16 +627,23 @@ class MemoryPipeline:
 
         since_consolidation = 0
         for meta in candidates:
+            if self.store.session_removed(meta.id):
+                continue
             transcript = self.session_manager.read_transcript_if_idle(meta.id)
             if transcript is None:
                 continue
             lines = _complete_lines(transcript)
-            progress = sessions.get(meta.id) or {}
+            progress = dict(sessions.get(meta.id) or {})
             offset = int(progress.get("lines", 0))
             if offset > len(lines) or progress.get("fingerprint") != _fingerprint(
                 lines[:offset]
             ):
+                # Rewritten transcript: old line numbers mean nothing any more.
                 offset = 0
+                progress = {}
+            if self._retract_rewound(meta.id, progress, _rewind_view(lines)[1], offset):
+                sessions[meta.id] = progress
+                self.store.save_state(state)
             if offset >= len(lines):
                 continue
             if first_run and now - meta.last_active > timedelta(days=FIRST_RUN_WINDOW_DAYS):
@@ -601,15 +653,32 @@ class MemoryPipeline:
 
             chunks = _build_chunks(lines, offset)
             if not chunks:
-                sessions[meta.id] = {"lines": len(lines), "fingerprint": _fingerprint(lines)}
+                progress.update(lines=len(lines), fingerprint=_fingerprint(lines))
+                sessions[meta.id] = progress
                 self.store.save_state(state)
                 continue
             day = meta.last_active.date().isoformat()
             for chunk in chunks:
                 accepted, recap = await self._extract(chunk)
+                if self.store.session_removed(meta.id):
+                    # Deleted while the model was answering: keep nothing of it.
+                    break
                 accepted = self._route_forgets(accepted)
                 if recap:
-                    self.store.append_session_summary(meta.id, f"## {day}\n{recap}")
+                    section = f"## {day}\n{recap}"
+                    self.store.append_session_summary(meta.id, section)
+                    recaps = list(progress.get("recaps") or [])
+                    recaps.append({"start": chunk.start_line, "end": chunk.end_line, "hash": section_hash(section)})
+                    progress["recaps"] = recaps[-MAX_TRACKED_RECAPS:]
+                extracted = list(progress.get("extracted") or [])
+                extracted.extend(
+                    {"line": item["line"], "scope": scope, "content": item["content"]}
+                    for scope, items in accepted.items()
+                    for item in items
+                    if item.get("type") != FORGET_TYPE and isinstance(item.get("line"), int)
+                )
+                if extracted:
+                    progress["extracted"] = extracted[-MAX_TRACKED_ITEMS:]
                 keywords = [
                     word
                     for items in accepted.values()
@@ -633,10 +702,8 @@ class MemoryPipeline:
                             },
                         )
                         result.accepted_items += len(items)
-                sessions[meta.id] = {
-                    "lines": chunk.end_line,
-                    "fingerprint": _fingerprint(lines[:chunk.end_line]),
-                }
+                progress.update(lines=chunk.end_line, fingerprint=_fingerprint(lines[:chunk.end_line]))
+                sessions[meta.id] = progress
                 self.store.save_state(state)
                 self.store.add_usage_event(
                     PROJECT_SCOPE,
@@ -658,9 +725,55 @@ class MemoryPipeline:
                     since_consolidation = 0
 
         await self._consolidate_all(result)
+        # Sessions deleted while this run held the state.
+        self.store.apply_session_removals(state)
         state["last_run_at"] = self.now().isoformat()
         state.pop("last_error", None)
         self.store.save_state(state)
+
+    def _retract_rewound(
+        self, session_id: str, progress: dict[str, Any], rewinds: list[_Rewind], offset: int
+    ) -> bool:
+        """Undo what was extracted from turns a later /rewind discarded.
+
+        Only rewinds recorded after the processed part (``offset``) that cut
+        into it matter; earlier ones were applied before extraction. Items
+        whose quote lies in the discarded turns become forget requests, and
+        recap sections of the chunks that overlap them are deleted.
+        """
+        cuts = [rewind for rewind in rewinds if rewind.marker_line >= offset and rewind.cut_line < offset]
+        if not cuts:
+            return False
+        cut_line = min(rewind.cut_line for rewind in cuts)
+        when = max(rewind.at for rewind in cuts)
+        extracted = list(progress.get("extracted") or [])
+        retracted = [item for item in extracted if int(item.get("line", -1)) >= cut_line]
+        for scope in SCOPES:
+            forgets = [
+                {
+                    "type": FORGET_TYPE,
+                    "content": f"用户回退（撤销）了这段对话，删除这条记忆：{item['content']}",
+                    "keywords": [],
+                    "said_at": when.isoformat(),
+                }
+                for item in retracted
+                if item.get("scope") == scope and item.get("content")
+            ]
+            if forgets:
+                self.store.add_pending(
+                    scope,
+                    {
+                        "source": {"kind": "rewind", "session_id": session_id},
+                        "created_at": self.now().isoformat(),
+                        "items": forgets,
+                    },
+                )
+        recaps = list(progress.get("recaps") or [])
+        dropped = {str(recap.get("hash")) for recap in recaps if int(recap.get("end", 0)) > cut_line}
+        self.store.remove_session_summary_sections(session_id, dropped)
+        progress["extracted"] = [item for item in extracted if item not in retracted]
+        progress["recaps"] = [recap for recap in recaps if str(recap.get("hash")) not in dropped]
+        return bool(retracted or dropped)
 
     def _route_forgets(self, accepted: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
         """Send a forget request to the scopes whose MEMORY.md mentions it.

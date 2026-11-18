@@ -799,6 +799,7 @@ async def test_rewind_command_writes_a_marker_into_the_transcript(env) -> None:
         async def rewind_conversation(self, conv, index):
             conv.history[:] = conv.history[:index]
 
+    rewound_id = conversation.history[2].message_id
     messages: list[str] = []
     ctx = SimpleNamespace(
         args="2 2", agent=_Agent(), conversation=conversation, session=session,
@@ -811,7 +812,7 @@ async def test_rewind_command_writes_a_marker_into_the_transcript(env) -> None:
     lines = (manager._sessions_dir / f"{session.session_id}.jsonl").read_text(encoding="utf-8").splitlines()
     marker = SessionRecord.from_jsonl(lines[-1])
     assert marker is not None and marker.type == RecordType.REWIND
-    assert marker.content == {"user_text": "要撤销的请求"}
+    assert marker.content == {"user_text": "要撤销的请求", "message_id": rewound_id}
 
 
 @pytest.mark.asyncio
@@ -1285,3 +1286,185 @@ async def test_entry_keeping_its_old_bad_date_does_not_block_consolidation(env) 
     result = await _pipeline(env, model).run()
 
     assert result.consolidated_scopes == [PROJECT_SCOPE]
+
+
+# ---------------------------------------------------------------------------
+# Rewind located by message id
+# ---------------------------------------------------------------------------
+
+
+async def _rewound_prompt(env: dict[str, Any], requests: list[str], target: int, *, wrong_id: bool = False) -> str:
+    manager: SessionManager = env["manager"]
+    session = manager.create()
+    messages = []
+    for index, text in enumerate(requests):
+        message = Message(role="user", content=text)
+        messages.append(message)
+        session.append(message)
+        session.append(Message(role="assistant", content=f"回答{index}：决定使用 Redis" if index == target else f"回答{index}"))
+    rewound = messages[target]
+    marker_id = "not-in-the-log" if wrong_id else rewound.message_id
+    session.append_record(make_rewind_marker(rewound.content, message_id=marker_id))
+    session.append(Message(role="user", content="换个思路"))
+    session.close()
+    model = _FakeModel([_extraction()])
+    await _pipeline(env, model).run()
+    return model.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_rewind_to_the_earlier_of_two_identical_requests_drops_both_turns(env) -> None:
+    prompt = await _rewound_prompt(env, ["继续", "继续"], target=0)
+
+    assert "Redis" not in prompt
+    assert "回答1" not in prompt
+    assert "换个思路" in prompt
+
+
+@pytest.mark.asyncio
+async def test_rewind_target_that_prefixes_a_later_request_is_located_by_id(env) -> None:
+    prompt = await _rewound_prompt(env, ["修复登录 bug", "修复登录 bug 并补测试"], target=0)
+
+    assert "Redis" not in prompt
+    assert "补测试" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_rewind_marker_with_unknown_id_falls_back_to_the_text(env) -> None:
+    prompt = await _rewound_prompt(env, ["先看看代码", "方案 A"], target=1, wrong_id=True)
+
+    assert "先看看代码" in prompt
+    assert "Redis" not in prompt
+
+
+# ---------------------------------------------------------------------------
+# Rewind into turns that were already extracted
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rewind_into_extracted_turns_retracts_their_memory_and_recap(env) -> None:
+    manager: SessionManager = env["manager"]
+    store: MemoryStore = env["store"]
+    session = manager.create()
+    session.append(Message(role="user", content="部署用 make ship"))
+    session.append(Message(role="assistant", content="好"))
+    request = Message(role="user", content="缓存方案用 Redis")
+    session.append(request)
+    session.append(Message(role="assistant", content="好"))
+    session_id = session.session_id
+    session.close()
+    first = _FakeModel(
+        [
+            json.dumps(
+                {
+                    "summary": "- 决定缓存用 Redis",
+                    "items": [_knowledge("部署用 make ship", "部署用 make ship"), _knowledge("缓存用 Redis", "缓存方案用 Redis")],
+                },
+                ensure_ascii=False,
+            ),
+            _consolidated("## 部署\n- 部署用 make ship\n## 缓存\n- 缓存用 Redis", "- make ship\n- Redis"),
+        ]
+    )
+    await _pipeline(env, first).run()
+    assert "Redis" in store.read_session_summary(session_id)
+
+    resumed = manager.resume(session_id)
+    assert resumed is not None
+    resumed.session.append_record(make_rewind_marker(request.content, message_id=request.message_id))
+    resumed.session.append(Message(role="user", content="改用进程内缓存"))
+    resumed.session.close()
+    seen: dict[str, Any] = {}
+
+    def consolidate(prompt: str) -> str:
+        seen["items"] = _candidates(prompt)
+        return _consolidated("## 部署\n- [p1] 部署用 make ship", "- make ship [p1]")
+
+    second = _FakeModel([_extraction(), consolidate])
+    await _pipeline(env, second).run()
+
+    forgets = [item for item in seen["items"] if item["type"] == "forget"]
+    assert [item["content"] for item in forgets if "缓存用 Redis" in item["content"]]
+    assert not any("make ship" in item["content"] for item in forgets)
+    assert "Redis" not in store.read_session_summary(session_id)
+    assert "Redis" not in store.read_file(PROJECT_SCOPE, "MEMORY.md")
+
+    # The retraction is done once: a later start has nothing to send.
+    await _pipeline(env, _FakeModel([])).run()
+
+
+# ---------------------------------------------------------------------------
+# Deleted sessions
+# ---------------------------------------------------------------------------
+
+
+async def _session_with_recap(env: dict[str, Any]) -> str:
+    session_id = _record_session(env["manager"], _messages(("user", "调试端口冲突，改用 5433"), ("assistant", "好")))
+    model = _FakeModel([json.dumps({"summary": "- 端口改用 5433", "items": []}, ensure_ascii=False)])
+    await _pipeline(env, model).run()
+    assert "5433" in env["store"].read_session_summary(session_id)
+    assert session_id in _state(env)["sessions"]
+    return session_id
+
+
+@pytest.mark.asyncio
+async def test_forgetting_a_deleted_session_removes_its_recap_and_progress(env) -> None:
+    session_id = await _session_with_recap(env)
+    store: MemoryStore = env["store"]
+
+    store.forget_session(session_id)
+
+    assert store.read_session_summary(session_id) == ""
+    assert session_id not in _state(env)["sessions"]
+
+
+@pytest.mark.asyncio
+async def test_session_deleted_while_the_pipeline_runs_is_cleaned_by_the_pipeline(env) -> None:
+    session_id = await _session_with_recap(env)
+    store: MemoryStore = env["store"]
+    lock = state_ownership_lock(store.state_path, timeout=0).acquire()
+    try:
+        store.forget_session(session_id)
+    finally:
+        lock.close()
+    # The pipeline held the state, so the removal waited.
+    assert "5433" in store.read_session_summary(session_id)
+
+    await _pipeline(env, _FakeModel([])).run()
+
+    assert store.read_session_summary(session_id) == ""
+    assert session_id not in _state(env)["sessions"]
+
+
+@pytest.mark.asyncio
+async def test_recap_written_after_the_session_was_deleted_is_removed(env) -> None:
+    store: MemoryStore = env["store"]
+    session_id = _record_session(env["manager"], _messages(("user", "调试端口冲突，改用 5433"), ("assistant", "好")))
+
+    def delete_during_extraction(prompt: str) -> str:
+        del prompt
+        store.forget_session(session_id)  # the pipeline holds the state lock
+        return json.dumps({"summary": "- 端口改用 5433", "items": []}, ensure_ascii=False)
+
+    result = await _pipeline(env, _FakeModel([delete_during_extraction])).run()
+
+    assert result.error is None
+    assert store.read_session_summary(session_id) == ""
+    assert session_id not in _state(env)["sessions"]
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_sessions_are_not_extracted(env) -> None:
+    # `mewcode -p` runs (scripts, evaluations, pane teammates) log their
+    # conversation, but nobody typed it: it must not become personal memory.
+    manager: SessionManager = env["manager"]
+    session = manager.create(interactive=False)
+    for message in _messages(("user", "我习惯用 pnpm 安装依赖"), ("assistant", "好的")):
+        session.append(message)
+    session.close()
+    model = _FakeModel([])
+
+    result = await _pipeline(env, model).run()
+
+    assert result.extracted_segments == 0
+    assert model.prompts == []
