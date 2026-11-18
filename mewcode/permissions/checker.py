@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,6 +18,7 @@ from mewcode.permissions.protected import (
 from mewcode.permissions.resources import AccessKind, is_sensitive_environment
 from mewcode.permissions.rules import RuleEngine, extract_content, extract_path_targets
 from mewcode.permissions.sandbox import PathSandbox
+from mewcode.permissions.unconfirmed import UnconfirmedOperations
 from mewcode.permissions.workspace_destructive import destructive_workspace_reason
 from mewcode.shell_analysis import (
     ShellDialect,
@@ -43,6 +45,28 @@ class Decision:
     persistence_allowed: bool = True
 
 
+DEFAULT_APPROVAL_TTL_SECONDS = 1800
+
+
+
+def _tool_resource_reads(tool: Any, arguments: dict[str, Any]) -> list[tuple[str, bool]]:
+    """``tool.read_resources(arguments)``: (path, contained) pairs, fail closed."""
+    reads = getattr(type(tool), "read_resources", None)
+    if not callable(reads):
+        return []
+    try:
+        result = tool.read_resources(arguments)
+    except Exception:
+        return [("<unresolved>", False)]
+    if not isinstance(result, list):
+        return [("<unresolved>", False)]
+    return [
+        (str(item[0]), item[1] is True)
+        if isinstance(item, tuple) and len(item) == 2
+        else ("<unresolved>", False)
+        for item in result
+    ]
+
 class PermissionChecker:
 
 
@@ -62,6 +86,11 @@ class PermissionChecker:
         self.detector = detector
         self.sandbox = sandbox
         self.rule_engine = rule_engine
+        # How long an approval request stays valid; set from configuration.
+        self.approval_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
+        # Side-effecting calls whose outcome is unknown; the runtime attaches
+        # the session's record. Repeating one needs a fresh approval.
+        self.unconfirmed_operations: UnconfirmedOperations | None = None
         self._mode = mode
         self.parent_checker = parent_checker
         self.mode_ceiling = mode_ceiling
@@ -259,6 +288,17 @@ class PermissionChecker:
             if not ok and not bypass_permissions:
                 return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}")
             sensitive_resource = sensitive_resource or self.sandbox.is_sensitive(target)
+        # Files a tool reads from its own resources (LoadSkill: a file of a
+        # loaded skill, which may live outside the workspace). Only paths inside
+        # that resource without links pass; sensitive files and Plan mode still
+        # follow the rules below.
+        for target, contained in _tool_resource_reads(tool, arguments):
+            if not contained:
+                return Decision(
+                    effect="deny",
+                    reason=f"路径不在技能目录内或经过符号链接: {target}",
+                )
+            sensitive_resource = sensitive_resource or self.sandbox.is_sensitive(target)
 
         shell_analysis = None
         if tool.name == "Bash":
@@ -446,10 +486,21 @@ class PermissionChecker:
             )
 
         if rule_result == "allow":
+            limit = self._rule_allow_limit(shell_analysis, execution_context)
+            if limit is None:
+                return Decision(
+                    effect="allow",
+                    reason="权限规则放行",
+                    execution_context=execution_context,
+                )
+            # An allow rule speaks for routine commands; destructive work and,
+            # without the OS sandbox, paths outside the workspace still need
+            # the user for this one run.
             return Decision(
-                effect="allow",
-                reason="权限规则放行",
+                effect="ask",
+                reason=f"需要用户确认：{limit}（权限规则不能放行这类操作）",
                 execution_context=execution_context,
+                persistence_allowed=False,
             )
 
         # Layer 4: AST 证明整个表达式只读后才能快速放行。
@@ -475,6 +526,7 @@ class PermissionChecker:
                     effect="ask",
                     reason=f"需要用户确认：{destructive}",
                     execution_context=execution_context,
+                    persistence_allowed=False,
                 )
             return Decision(
                 effect="allow",
@@ -494,11 +546,58 @@ class PermissionChecker:
             return Decision(effect="deny", reason=f"权限模式 {self.mode.value} 拒绝")
 
         # Layer 6: 触发人工确认（HITL）
+        destructive = (
+            destructive_workspace_reason(shell_analysis)
+            if shell_analysis is not None
+            else None
+        )
         return Decision(
             effect="ask",
-            reason="需要用户确认",
+            reason=f"需要用户确认：{destructive}" if destructive else "需要用户确认",
             execution_context=execution_context,
+            # Destructive operations are approved one run at a time.
+            persistence_allowed=destructive is None,
         )
+
+    def _rule_allow_limit(
+        self,
+        shell_analysis: Any,
+        execution_context: ToolExecutionContext | None,
+    ) -> str | None:
+        """Why an allow rule cannot decide this Shell command; None when it can."""
+        if shell_analysis is None:
+            return None
+        destructive = destructive_workspace_reason(shell_analysis)
+        if destructive is not None:
+            return destructive
+        if self._shell_runs_in_enforced_sandbox(execution_context):
+            return None
+        outside = self._argument_path_outside_workspace(shell_analysis)
+        if outside is not None:
+            return f"命令参数中的路径 {outside} 在工作区之外"
+        return None
+
+    def _argument_path_outside_workspace(self, shell_analysis: Any) -> str | None:
+        """The first path-like argument that resolves outside the workspace.
+
+        Shell analysis does not know which arguments a program writes, so every
+        word that looks like a path counts. Without the OS sandbox this is what
+        keeps a rule from reaching past the workspace.
+        """
+        ast_summary = getattr(shell_analysis, "ast", None)
+        for command in getattr(ast_summary, "commands", ()) if ast_summary else ():
+            for word in command.argv[1:]:
+                value = word.split("=", 1)[1] if word.startswith("-") and "=" in word else word
+                if not _looks_like_path(value):
+                    continue
+                ok, _reason = self.sandbox.check(value, self.shell_dialect.value)
+                if not ok:
+                    return value
+        for nested in getattr(shell_analysis, "nested_shells", ()):
+            outside = self._argument_path_outside_workspace(nested)
+            if outside is not None:
+                return outside
+        return None
 
 
     def _is_plan_file(self, target_path: str) -> bool:
@@ -636,7 +735,7 @@ class PermissionChecker:
         project_root: str | Path | None = None,
         mode: PermissionMode | None = None,
     ) -> PermissionChecker:
-        return PermissionChecker(
+        derived = PermissionChecker(
             detector=self.detector,
             sandbox=PathSandbox(str(project_root or self.sandbox.project_root)),
             rule_engine=self.rule_engine,
@@ -648,3 +747,17 @@ class PermissionChecker:
             parent_checker=self.parent_checker,
             mode_ceiling=self.mode_ceiling,
         )
+        # Child agents act on the same workspace: they share the approval
+        # lifetime and the record of unconfirmed operations.
+        derived.approval_ttl_seconds = self.approval_ttl_seconds
+        derived.unconfirmed_operations = self.unconfirmed_operations
+        return derived
+
+
+_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _looks_like_path(word: str) -> bool:
+    if not word or word.startswith("-") or _URL.match(word):
+        return False
+    return word.startswith(("/", "~", "..")) or "/" in word or "\\" in word

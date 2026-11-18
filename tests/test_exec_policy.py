@@ -259,8 +259,9 @@ prefix_rule(
             "bash -c 'mew --version'", ShellDialect.BASH
         )
 
+        # "Always allow" covers the approved command only, so the rule is exact.
         assert rule == PrefixRule(
-            ("bash", "-c", "mew --version"), "allow"
+            ("bash", "-c", "mew --version"), "allow", exact=True
         )
 
     def test_host_executable_accepts_exact_file_and_rejects_missing_name(
@@ -630,19 +631,20 @@ prefix_rule(pattern=["git", "push"], decision="forbidden")
     def test_allow_rules_still_only_authorize_one_static_command(
         self, tmp_path: Path
     ) -> None:
+        # A non-destructive command: allow rules no longer clear `git push`.
         rules_dir = tmp_path / ".mewcode" / "rules"
         write_rules(
             rules_dir,
             """
-prefix_rule(pattern=["git", "push"], decision="allow")
+prefix_rule(pattern=["git", "fetch"], decision="allow")
 prefix_rule(pattern=["git", "status"], decision="allow")
 """,
         )
         checker = make_checker(tmp_path, rules_dir)
 
-        single = checker.check(Bash(ShellDialect.BASH), {"command": "git push"})
+        single = checker.check(Bash(ShellDialect.BASH), {"command": "git fetch"})
         composite = checker.check(
-            Bash(ShellDialect.BASH), {"command": "git status && git push"}
+            Bash(ShellDialect.BASH), {"command": "git status && git fetch"}
         )
 
         assert single.effect == "allow"
@@ -651,19 +653,20 @@ prefix_rule(pattern=["git", "status"], decision="allow")
     def test_local_allow_keeps_precedence_over_project_forbidden(
         self, tmp_path: Path
     ) -> None:
+        # A non-destructive command: allow rules no longer clear `git push`.
         write_rules(
             tmp_path / ".mewcode" / "rules",
-            'prefix_rule(pattern=["git", "push"], decision="forbidden")\n',
+            'prefix_rule(pattern=["git", "fetch"], decision="forbidden")\n',
         )
         write_local_rules(
             tmp_path,
-            'prefix_rule(pattern=["git", "push"], decision="allow")\n',
+            'prefix_rule(pattern=["git", "fetch"], decision="allow")\n',
         )
         checker = make_layered_checker(tmp_path)
 
-        single = checker.check(Bash(ShellDialect.BASH), {"command": "git push"})
+        single = checker.check(Bash(ShellDialect.BASH), {"command": "git fetch"})
         composite = checker.check(
-            Bash(ShellDialect.BASH), {"command": "git status && git push"}
+            Bash(ShellDialect.BASH), {"command": "git status && git fetch"}
         )
 
         assert single.effect == "allow"

@@ -1379,13 +1379,18 @@ async def test_e2e_allow_always_persists_structured_shell_prefix(tmp_path: Path)
     assert long_token in persisted
     assert "Bash(" not in persisted
 
+    # "Always allow" covers the approved command exactly: appending arguments
+    # must ask again instead of inheriting the approval.
+    same_command = checker.check(Bash(ShellDialect.BASH), {"command": command})
     same_prefix = checker.check(
         Bash(ShellDialect.BASH), {"command": f"{command} --json"}
     )
     different_token = checker.check(
         Bash(ShellDialect.BASH), {"command": f"mew --version {long_token}suffix"}
     )
-    assert same_prefix.effect == "allow"
+    assert "exact = True" in persisted
+    assert same_command.effect == "allow"
+    assert same_prefix.effect == "ask"
     assert different_token.effect == "ask"
 
 @pytest.mark.asyncio

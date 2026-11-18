@@ -6,7 +6,7 @@ import json
 import os
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -110,6 +110,9 @@ class PrefixRule:
     pattern: tuple[str, ...]
     decision: ExecDecision
     host_executable: HostExecutable | None = None
+    # Match the whole command, not just its leading words. Rules saved from an
+    # "always allow" answer are exact: they cover the command the user saw.
+    exact: bool = False
 
     def matches(self, shell_ast: ShellAst | None) -> bool:
         argv = _single_static_command_argv(shell_ast)
@@ -118,6 +121,8 @@ class PrefixRule:
     def matches_argv(self, argv: tuple[str, ...]) -> bool:
         """Match the static leading words of one command the shell will run."""
         if len(argv) < len(self.pattern):
+            return False
+        if self.exact and len(argv) != len(self.pattern):
             return False
         if argv[1 : len(self.pattern)] != self.pattern[1:]:
             return False
@@ -269,15 +274,21 @@ def _strictest_restriction(effects: list[PolicyEffect | None]) -> PolicyEffect |
     return None
 
 
-def build_shell_prefix_rule(command: str, dialect: ShellDialect) -> PrefixRule | None:
-    """仅为单个、静态、无重定向的完整 Shell 命令创建前缀规则。"""
+def build_shell_prefix_rule(
+    command: str, dialect: ShellDialect, *, exact: bool = True
+) -> PrefixRule | None:
+    """仅为单个、静态、无重定向的完整 Shell 命令创建规则。
+
+    默认是精确规则：用户批准的是这条完整命令，追加参数（如 ``--force``）
+    或路径后不再匹配。
+    """
     from mewcode.shell_analysis import analyze_shell_command
 
     analysis = analyze_shell_command(command, dialect)
     argv = _single_static_command_argv(analysis.ast)
     if argv is None or not _nested_shells_have_static_structure(analysis):
         return None
-    return PrefixRule(pattern=argv, decision="allow")
+    return PrefixRule(pattern=argv, decision="allow", exact=exact)
 
 
 def _literal_string(node: ast.AST, field: str) -> str:
@@ -361,7 +372,9 @@ def parse_exec_policy(source: str) -> list[PrefixRule]:
             raise ValueError(".rules 只支持 prefix_rule(...) ")
         if call.args:
             raise ValueError("prefix_rule 只接受关键字参数")
-        keywords = _keyword_arguments(call, {"pattern", "decision", "host_executable"})
+        keywords = _keyword_arguments(
+            call, {"pattern", "decision", "host_executable", "exact"}
+        )
         pattern_node = keywords.get("pattern")
         decision_node = keywords.get("decision")
         if pattern_node is None or decision_node is None:
@@ -371,6 +384,15 @@ def parse_exec_policy(source: str) -> list[PrefixRule]:
             raise ValueError("decision 必须是 allow、prompt 或 forbidden")
         decision = cast(ExecDecision, decision_text)
         host_node = keywords.get("host_executable")
+        exact_node = keywords.get("exact")
+        exact = False
+        if exact_node is not None:
+            try:
+                exact = ast.literal_eval(exact_node)
+            except (ValueError, TypeError, SyntaxError) as exc:
+                raise ValueError("exact 必须是 True 或 False") from exc
+            if not isinstance(exact, bool):
+                raise ValueError("exact 必须是 True 或 False")
         rules.append(
             PrefixRule(
                 pattern=_literal_string_list(pattern_node, "pattern"),
@@ -378,6 +400,7 @@ def parse_exec_policy(source: str) -> list[PrefixRule]:
                 host_executable=(
                     _parse_host_executable(host_node) if host_node is not None else None
                 ),
+                exact=exact,
             )
         )
     return rules
@@ -512,6 +535,8 @@ def format_policy_rule(rule: PolicyRule) -> str:
     if isinstance(rule, Rule):
         return f"{rule.tool_name}({rule.pattern}) → {rule.effect}"
     prefix = json.dumps(list(rule.pattern), ensure_ascii=False)
+    if rule.exact:
+        prefix += "（精确）"
     host = ""
     if rule.host_executable is not None:
         host = f", host={rule.host_executable.name}"
@@ -526,6 +551,8 @@ def _serialize_prefix_rules(rules: list[PrefixRule]) -> str:
             f"    pattern = {json.dumps(list(rule.pattern), ensure_ascii=False)},",
             f"    decision = {json.dumps(rule.decision)},",
         ]
+        if rule.exact:
+            lines.append("    exact = True,")
         if rule.host_executable is not None:
             lines.extend(
                 [
@@ -598,7 +625,13 @@ class RuleEngine:
         if self._local_path:
             local_rules.extend(_load_rules_file(_effective_yaml_path(self._local_path)))
         if self._local_exec_path is not None:
-            local_rules.extend(_load_exec_rules_file(self._local_exec_path))
+            # auto.rules only holds "always allow" answers, which cover the
+            # approved command exactly; entries written before rules carried
+            # ``exact`` are read the same way.
+            local_rules.extend(
+                replace(rule, exact=True)
+                for rule in _load_exec_rules_file(self._local_exec_path)
+            )
         # More-specific project-local rules must win over shared project
         # rules.  ``auto.rules`` is excluded from the project tier and loaded
         # as part of the local tier below.
@@ -765,3 +798,8 @@ class RuleEngine:
                 except OSError:
                     return False
         return configured
+
+
+def escape_glob(value: str) -> str:
+    """``value`` as an fnmatch pattern that matches only ``value`` itself."""
+    return "".join(f"[{char}]" if char in "*?[" else char for char in value)
