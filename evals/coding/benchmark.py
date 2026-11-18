@@ -17,6 +17,8 @@ import sys
 import time
 import uuid
 
+from evals.session_logs import SESSION_LOG_NAME, collect_session_log
+
 
 DATASET = "SWE-bench/SWE-bench_Verified"
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -237,6 +239,9 @@ def event_metrics(path: Path) -> dict:
             metrics["run_end_present"] = True
             metrics["agent_status"] = event.get("status")
             metrics["usage"] = event.get("usage")
+            # Logs from version 2 on count sub-agents and list them per Agent.
+            if "usage_by_agent" in event:
+                metrics["usage_scope"] = "all_agents"
             for key in ("model_calls", "tool_calls", "tool_errors"):
                 metrics[key] = event.get(key, metrics[key])
     return metrics
@@ -268,8 +273,15 @@ def summarize(records: list[dict], *, planned_tasks: int | None = None) -> dict:
         "cleanup_errors": sum(bool(r.get("cleanup_error")) for r in records),
         "agent_seconds_median": statistics.median(durations) if durations else None,
         "cost": None,
-        "usage_scope": "main_agent_only",
+        "usage_scope": _combined_usage_scope(measured),
     }
+
+
+def _combined_usage_scope(records: list[dict]) -> str:
+    scopes = {r.get("usage_scope") or "main_agent_only" for r in records}
+    if not scopes:
+        return "main_agent_only"
+    return scopes.pop() if len(scopes) == 1 else "mixed"
 
 
 def check_runtime(providers: Path) -> dict:
@@ -311,7 +323,7 @@ def run_task(
     providers: Path,
     image: str,
     timeout: int,
-    max_calls: int,
+    max_calls: int | None,
 ) -> dict:
     directory = output / task["instance_id"]
     directory.mkdir()
@@ -340,8 +352,8 @@ def run_task(
                 name,
                 "--memory",
                 "4g",
-                "--cpus",
-                "2",
+                # No CPU limit: rootless Docker without the cpu cgroup
+                # controller rejects --cpus and the container never starts.
                 "--pids-limit",
                 "1024",
                 "--env",
@@ -360,9 +372,10 @@ def run_task(
                 "/root/.mewcode",
             )
             config = directory / "config.yaml"
-            config.write_text(
-                f"max_iterations: {max_calls}\nshell_dialect: bash\n", encoding="utf-8"
-            )
+            settings = "shell_dialect: bash\n"
+            if max_calls is not None:
+                settings = f"max_iterations: {max_calls}\n" + settings
+            config.write_text(settings, encoding="utf-8")
             for source, target in (
                 (providers, "/root/.mewcode/providers.yaml"),
                 (config, "/root/.mewcode/config.yaml"),
@@ -398,6 +411,22 @@ def run_task(
             tree = result.stdout.strip().splitlines()[-1]
             if not HEX_COMMIT.fullmatch(tree):
                 raise ValueError("could not establish baseline tree")
+            # MewCode drops BASH_ENV from tool environments, so the image's
+            # `conda activate testbed` in /root/.bashrc never reaches the
+            # agent's commands; pass the activated PATH explicitly instead.
+            result = docker(
+                "exec",
+                name,
+                "bash",
+                "-c",
+                'source /root/.bashrc >/dev/null 2>&1; printf %s "$PATH"',
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            task_path = result.stdout.strip()
+            if not task_path or "\n" in task_path:
+                raise ValueError("could not read the task environment PATH")
+            record["task_path"] = task_path
             # Read the problem as data and invoke the product's normal CLI.
             launch = (
                 "from pathlib import Path; import runpy,sys; "
@@ -415,6 +444,8 @@ def run_task(
                             "exec",
                             "-w",
                             "/testbed",
+                            "--env",
+                            "PATH=" + task_path,
                             name,
                             "/opt/mewcode-src/.venv/bin/python",
                             "-c",
@@ -431,30 +462,29 @@ def run_task(
                     )
                 except subprocess.TimeoutExpired:
                     record["status"] = "timeout"
-                    docker(
-                        "stop",
-                        "--time",
-                        "1",
-                        name,
-                        check=False,
-                    )
+                    # Stopping ends the agent and every command it started;
+                    # starting again only runs the idle entrypoint, so the
+                    # edits made before the deadline can still be exported.
+                    docker("stop", "--time", "1", name, check=False)
+                    docker("start", name)
             record["agent_seconds"] = round(time.monotonic() - agent_started, 3)
-            if record["status"] != "timeout":
-                result = docker(
-                    "exec",
-                    "-w",
-                    "/testbed",
-                    name,
-                    "bash",
-                    "-c",
-                    patch_script(tree),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                record["patch"] = result.stdout
+            result = docker(
+                "exec",
+                "-w",
+                "/testbed",
+                name,
+                "bash",
+                "-c",
+                patch_script(tree),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            record["patch"] = result.stdout
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             record["error"] = str(exc)
-            record["status"] = "environment_error"
+            # A failed export after a timeout is still a timeout.
+            if record["status"] != "timeout":
+                record["status"] = "environment_error"
         finally:
             # Copy even partial logs from stopped containers, then remove the entire
             # container so timeout/cancellation cannot leave an agent running.
@@ -465,6 +495,15 @@ def run_task(
                     str(directory / "events.jsonl"),
                     check=False,
                 )
+                # The conversation itself (what was said) lives in the
+                # workspace and would be removed with the container.
+                sessions = directory / "sessions"
+                docker(
+                    "cp", f"{name}:/testbed/.mewcode/sessions", str(sessions), check=False
+                )
+                if collect_session_log(sessions, directory / SESSION_LOG_NAME):
+                    record["session_log"] = SESSION_LOG_NAME
+                shutil.rmtree(sessions, ignore_errors=True)
             except (OSError, subprocess.SubprocessError) as exc:
                 record["log_collection_error"] = str(exc)
             finally:
@@ -500,7 +539,7 @@ def run(
     split: str,
     providers: Path,
     timeout: int,
-    max_calls: int,
+    max_calls: int | None,
 ) -> dict:
     manifest = load_manifest(prepared)
     tasks = list(selected(manifest, split))
@@ -521,8 +560,12 @@ def run(
             "permission_mode": "bypassPermissions",
             "isolation": "disposable Docker container",
             "memory": "4g",
-            "cpus": 2,
-            "usage_scope": "main_agent_only",
+            "cpus": None,
+            "cpu_limit": "not limited (rootless Docker has no cpu cgroup controller)",
+            # A timeout stops the container and still exports its patch.
+            "patch_on_timeout": True,
+            # Event logs from this build count sub-agents too.
+            "usage_scope": "all_agents",
         },
     )
     records = []
@@ -621,8 +664,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     running.add_argument("--output", type=Path, required=True)
     running.add_argument("--providers", type=Path)
-    running.add_argument("--timeout", type=int, default=600)
-    running.add_argument("--max-model-calls", type=int, default=50)
+    running.add_argument(
+        "--timeout",
+        type=int,
+        default=3600,
+        help="outer per-task fuse in seconds; the patch is still exported",
+    )
+    running.add_argument(
+        "--max-model-calls",
+        type=int,
+        default=None,
+        help="optional model-call cap per task (default: no cap)",
+    )
     grading = commands.add_parser("grade", help="preview the official grading command")
     grading.add_argument("--predictions", type=Path, required=True)
     grading.add_argument(
@@ -712,7 +765,9 @@ def main(argv=None) -> int:
         if not tasks:
             raise ValueError("selected split contains no tasks")
         if args.command == "run":
-            if args.timeout < 1 or args.max_model_calls < 1:
+            if args.timeout < 1 or (
+                args.max_model_calls is not None and args.max_model_calls < 1
+            ):
                 raise ValueError("timeout and model-call budget must be positive")
             if not args.execute:
                 print(

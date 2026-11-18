@@ -325,6 +325,10 @@ def test_container_execution_exports_results_and_cleans_up(
             if mode == "setup_error":
                 raise subprocess.CalledProcessError(1, command)
             return subprocess.CompletedProcess(command, 0, stdout="c" * 40 + "\n")
+        if command[1] == "exec" and "source /root/.bashrc" in command[-1]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="/opt/miniconda3/envs/testbed/bin:/usr/bin"
+            )
         if command[1] == "exec" and "git diff --binary" in command[-1]:
             return subprocess.CompletedProcess(
                 command, 0, stdout="diff --git a/a.py b/a.py\n"
@@ -360,9 +364,23 @@ def test_container_execution_exports_results_and_cleans_up(
     )
     assert record["status"] == status
     assert any(command[1:3] == ["rm", "-f"] for command in commands)
+    run = next(c for c in commands if c[1] == "run")
+    assert "--cpus" not in run
+    assert ["--memory", "4g"] == run[run.index("--memory") : run.index("--memory") + 2]
+    launch = next(c for c in commands if "runpy.run_module" in c[-1]) if mode != "setup_error" else None
+    if launch is not None:
+        assert launch[launch.index("--env") + 1] == (
+            "PATH=/opt/miniconda3/envs/testbed/bin:/usr/bin"
+        )
     if mode == "timeout":
-        assert any(command[1] == "stop" for command in commands)
-        assert record["patch"] == ""
+        stop = next(i for i, c in enumerate(commands) if c[1] == "stop")
+        start = next(i for i, c in enumerate(commands) if c[1] == "start")
+        export = next(
+            i for i, c in enumerate(commands) if "git diff --binary" in c[-1]
+        )
+        assert stop < start < export
+        # Edits made before the deadline are still graded.
+        assert record["patch"].startswith("diff --git")
     if mode == "success":
         assert record["patch"].startswith("diff --git")
     if mode == "truncated_log":
@@ -421,6 +439,8 @@ def test_container_baseline_preserves_tracked_ignored_files(
                 capture_output=True,
                 check=True,
             )
+        if command[1] == "exec" and "source /root/.bashrc" in command[-1]:
+            return subprocess.CompletedProcess(command, 0, stdout="/usr/bin")
         if "runpy.run_module('mewcode',run_name='__main__')" in command[-1]:
             (repository / filename).write_text("value = 2\n")
         if command[1] == "exec" and "git diff --binary" in command[-1]:
@@ -538,3 +558,102 @@ def test_batch_cancellation_retains_record_and_remaining_count(
     assert summary["unattempted_tasks"] == 1
     assert summary["run_complete"] is False
     assert len((output / "predictions.jsonl").read_text().splitlines()) == 1
+
+
+def test_container_session_log_is_collected_before_removal(prepared, tmp_path, monkeypatch):
+    task = bench.load_manifest(prepared)["tasks"][0]
+    output = tmp_path / "run"
+    output.mkdir()
+    providers = tmp_path / "providers.yaml"
+    providers.write_text("fixture, never read by a real model")
+    order = []
+
+    def fake_docker(command, **kwargs):
+        if command[1] == "exec" and "git write-tree" in command[-1]:
+            return subprocess.CompletedProcess(command, 0, stdout="c" * 40 + "\n")
+        if command[1] == "cp" and command[2].endswith(":/testbed/.mewcode/sessions"):
+            order.append("sessions")
+            target = Path(command[3])
+            target.mkdir()
+            (target / "session_x.meta").write_text("{}")
+            (target / "session_x.jsonl").write_text('{"type": "user", "content": "fix it"}\n')
+        elif command[1] == "cp":
+            Path(command[3]).write_text(json.dumps({"type": "run_end", "status": "ok"}) + "\n")
+        elif command[1] == "rm":
+            order.append("rm")
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    record = bench.run_task(
+        task, prepared, output, providers=providers, image="fixture", timeout=10, max_calls=3
+    )
+
+    directory = output / task["instance_id"]
+    assert order == ["sessions", "rm"]
+    assert record["session_log"] == "session.jsonl"
+    assert "fix it" in (directory / "session.jsonl").read_text()
+    assert not (directory / "sessions").exists()
+
+
+def _minimal_docker(commands, *, restart_fails=False):
+    def fake_docker(command, **kwargs):
+        commands.append(command)
+        if command[1] == "start" and restart_fails:
+            raise subprocess.CalledProcessError(1, command)
+        if "runpy.run_module('mewcode',run_name='__main__')" in command[-1]:
+            if restart_fails:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 0)
+        if command[1] == "exec" and "git write-tree" in command[-1]:
+            return subprocess.CompletedProcess(command, 0, stdout="c" * 40 + "\n")
+        if command[1] == "exec" and "source /root/.bashrc" in command[-1]:
+            return subprocess.CompletedProcess(command, 0, stdout="/testbed/bin")
+        if command[1] == "cp" and command[2].endswith(":/tmp/mewcode-events.jsonl"):
+            Path(command[3]).write_text('{"type":"run_end","status":"ok"}\n')
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    return fake_docker
+
+
+@pytest.mark.parametrize(
+    "max_calls,expected",
+    [(None, "shell_dialect: bash\n"), (7, "max_iterations: 7\nshell_dialect: bash\n")],
+)
+def test_model_calls_are_uncapped_unless_requested(
+    prepared, tmp_path, monkeypatch, max_calls, expected
+):
+    task = bench.load_manifest(prepared)["tasks"][0]
+    output = tmp_path / "run"
+    output.mkdir()
+    monkeypatch.setattr(bench.subprocess, "run", _minimal_docker([]))
+    bench.run_task(
+        task, prepared, output, providers=tmp_path / "p", image="fixture",
+        timeout=10, max_calls=max_calls,
+    )
+    config = output / task["instance_id"] / "config.yaml"
+    assert config.read_text() == expected
+
+
+def test_failed_restart_after_timeout_is_still_a_timeout(prepared, tmp_path, monkeypatch):
+    task = bench.load_manifest(prepared)["tasks"][0]
+    output = tmp_path / "run"
+    output.mkdir()
+    commands = []
+    monkeypatch.setattr(
+        bench.subprocess, "run", _minimal_docker(commands, restart_fails=True)
+    )
+    record = bench.run_task(
+        task, prepared, output, providers=tmp_path / "p", image="fixture",
+        timeout=10, max_calls=None,
+    )
+    assert record["status"] == "timeout"
+    assert record["patch"] == ""
+    assert any(command[1:3] == ["rm", "-f"] for command in commands)
+
+
+def test_run_defaults_are_an_hour_fuse_and_no_call_cap() -> None:
+    args = bench._build_parser().parse_args(
+        ["run", "--prepared", "x", "--output", "y"]
+    )
+    assert args.timeout == 3600
+    assert args.max_model_calls is None

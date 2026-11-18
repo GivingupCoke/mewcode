@@ -87,7 +87,8 @@ def parse_events(path: Path) -> dict[str, Any]:
             }
         elif kind == "permission_request":
             info["permission_requests"].append(
-                {"tool": event["tool_name"], "auto_response": event["auto_response"]}
+                # Interactive traces carry the user's answer as permission_response.
+                {"tool": event["tool_name"], "auto_response": event.get("auto_response")}
             )
         elif kind == "run_end":
             info["usage"] = event.get("usage", {})

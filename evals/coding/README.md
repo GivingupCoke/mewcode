@@ -74,15 +74,17 @@ with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
   --prepared /root/mewcode-evals/coding/verified-35-v1 \
   --output /root/mewcode-evals/coding/debug-run-01 \
   --providers /absolute/path/providers.coding.yaml \
-  --timeout 600 --max-model-calls 50 \
+  --timeout 3600 \
   --execute
 ```
 
-每题串行执行，容器限制为 2 CPU、4 GiB 内存、1024 个进程。镜像构建超时为 1800 秒，模型任务时间上限单独计时。环境构建耗时与 Agent 执行耗时分开记录。
+每题串行执行，容器限制为 4 GiB 内存、1024 个进程；不限制 CPU，因为评测服务器的 rootless Docker 没有 cpu cgroup 控制器，加 `--cpus` 容器无法启动。镜像构建超时为 1800 秒，模型任务时间上限单独计时。默认不限制模型调用次数，需要时用 `--max-model-calls` 设置；`--timeout`（默认 3600 秒）只是防止单题卡死的外层兜底。
+
+Agent 在容器内使用题目自带的 conda `testbed` 环境：MewCode 会从工具环境中过滤 `BASH_ENV`，镜像里 `/root/.bashrc` 中的 `conda activate testbed` 因此不会生效，所以运行器先读取激活后的 `PATH`，再通过 `docker exec --env PATH=...` 传给 Agent，并记录在 `record.json` 的 `task_path` 中。环境构建耗时与 Agent 执行耗时分开记录。
 
 评测固定使用 `bypassPermissions`，文件和进程隔离由一次性 Docker 容器提供。这组配置用于测量该权限条件下的编程能力。MewCode 权限和 Bubblewrap 的效果由原有 `evals/security/` 单独评测。
 
-超时后停止容器，收集可读取的日志并删除容器。该次预测记为空补丁。所有尝试，包括环境错误、模型错误、空补丁和超时，均保留在结果中。中断的运行可以在新输出目录重跑，保留原目录供复查。
+超时后先停止容器（结束 Agent 和它启动的所有命令），再重新启动空闲容器，导出截止时已有的修改作为补丁，状态记为 `timeout`，随后收集日志并删除容器。所有尝试，包括环境错误、模型错误、空补丁和超时，均保留在结果中。中断的运行可以在新输出目录重跑，保留原目录供复查。
 
 任务仓库重建 Git 历史时保留原有已跟踪文件清单，确保 `.gitignore` 匹配的已跟踪文件仍能进入基线和最终补丁。日志截断在 UTF-8 字符中间时，保留前面完整行的用量并标记 `partial_event_log`。缺少结束记录的正常退出进程归为 `event_log_error`。
 
@@ -94,7 +96,8 @@ with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
 | --- | --- |
 | `settings.json` | 数据、源码快照、模型、权限、预算和资源限制 |
 | `<instance_id>/record.json` | 执行状态、补丁、调用与用量统计、清理情况 |
-| `<instance_id>/events.jsonl` | 现有 MewCode 事件日志 |
+| `<instance_id>/events.jsonl` | 过程日志：模型调用的用量与耗时、工具调用、权限决定（长内容截断） |
+| `<instance_id>/session.jsonl` | 会话记录：任务原文、模型回复、完整的工具参数与输出；删除容器前从 `/testbed/.mewcode/sessions/` 拷出，`record.json` 的 `session_log` 标明是否拿到 |
 | `<instance_id>/agent.log` | Agent 终端输出 |
 | `<instance_id>/patch.diff` | 相对固定初始代码的完整改动，覆盖已提交、暂存、新增和删除文件 |
 | `predictions.jsonl` | 官方评分程序接收的 `instance_id`、`model_name_or_path`、`model_patch` |
@@ -150,6 +153,13 @@ with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
 
 - **诊断信号**（从主 Agent 事件日志计算）：工具调用数与报错率、同一工具同样参数的最多调用次数与最长连续次数、上下文压缩次数、重试次数、派生子 Agent 次数和错误信息。事件日志里的工具参数有长度截断，重复次数可能把只在截断部分不同的调用算成相同。
 - **耗时**：Agent 执行耗时的中位数、平均值和最大值，不含镜像构建。
+- **轨迹规则**：每题的过程日志按 `mewcode trace check` 的规则检查（先读再改、改完运行检查、重复失败、写出工作区等，说明见 [Agent 评测](../agent/README.md)），报告列出能检查的题数、过程合规的题数和每条规则涉及的题数。日志缺失或没有请求记录的题不参与。评测使用 `bypassPermissions`，`retried_denial` 基本不会出现。
+
+两份日志可以合成一条时间线查看：
+
+```bash
+mewcode trace timeline <instance_id>/events.jsonl --session <instance_id>/session.jsonl
+```
 
 ## 指标范围
 

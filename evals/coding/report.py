@@ -17,6 +17,8 @@ from pathlib import Path
 import statistics
 from typing import Any
 
+from mewcode.trace_analysis import check_trace, load_trace
+
 # Tools whose model calls run outside the main agent and are not in its event log.
 SUBAGENT_TOOLS = frozenset({"Agent", "TeamCreate"})
 MODEL_CALL_LIMIT_MARKER = "maximum iterations"
@@ -117,6 +119,8 @@ def diagnose_events(path: Path) -> dict[str, Any]:
         "compactions": 0,
         "retries": 0,
         "errors": [],
+        # Why the agent stopped itself: model_calls, loop, time or tokens.
+        "stop_reasons": [],
     }
     if not path.exists():
         return diagnostics
@@ -147,6 +151,8 @@ def diagnose_events(path: Path) -> dict[str, Any]:
             diagnostics["compactions"] += 1
         elif kind == "retry":
             diagnostics["retries"] += 1
+        elif kind == "stuck_report" and event.get("reason"):
+            diagnostics["stop_reasons"].append(str(event["reason"]))
         elif kind == "error" and event.get("message"):
             diagnostics["errors"].append(str(event["message"])[:MAX_ERROR_CHARS])
         elif kind == "run_end" and event.get("error"):
@@ -160,6 +166,19 @@ def diagnose_events(path: Path) -> dict[str, Any]:
         diagnostics["max_identical_tool_calls"] = count
         diagnostics["most_repeated_tool"] = name
     return diagnostics
+
+
+def trajectory_violations(path: Path) -> list[str] | None:
+    """Trajectory rules the attempt broke (see ``mewcode trace check``).
+
+    None when the log is missing or has no request, so it cannot be judged.
+    """
+    if not path.is_file():
+        return None
+    trace = load_trace(path.read_text(encoding="utf-8", errors="replace").splitlines())
+    if not trace.requests:
+        return None
+    return sorted({violation.rule for violation in check_trace(trace)})
 
 
 def official_result(
@@ -204,6 +223,9 @@ def classify(
     status = record.get("status")
     if status in {"environment_error", "event_log_error", "cancelled", "timeout"}:
         return str(status)
+    # The cap ends the run with a stop report; older builds raised an error.
+    if "model_calls" in (diagnostics.get("stop_reasons") or []):
+        return "model_call_limit"
     if status == "agent_error":
         errors = diagnostics.get("errors") or []
         if any(MODEL_CALL_LIMIT_MARKER in error for error in errors):
@@ -262,6 +284,7 @@ def build_report(
         )
         category = classify(record, official, diagnostics)
         usage = record.get("usage") if record else None
+        trajectory = trajectory_violations(run_dir / instance_id / "events.jsonl")
         tasks.append(
             {
                 "instance_id": instance_id,
@@ -274,11 +297,18 @@ def build_report(
                     official and _failures(official, "PASS_TO_PASS")
                 ),
                 "usage": usage,
+                "usage_scope": _usage_scope(record),
+                # Logs before version 2 did not count sub-agents.
                 "usage_complete": usage is not None
-                and diagnostics["subagent_calls"] == 0
+                and (
+                    _usage_scope(record) == "all_agents"
+                    or diagnostics["subagent_calls"] == 0
+                )
                 and not diagnostics["partial_event_log"]
                 and not (record or {}).get("partial_event_log"),
                 "cost_usd": cost_of(usage, prices),
+                "trajectory_violations": trajectory,
+                "session_log": bool(record and record.get("session_log")),
                 **{
                     key: diagnostics[key]
                     for key in (
@@ -326,9 +356,18 @@ def _summarize(tasks: list[dict], prices: Prices | None) -> dict[str, Any]:
         if row["patch_chars"]
         and row["category"] not in {"environment_error", "event_log_error", "cancelled"}
     ]
+    checked = [row for row in tasks if row.get("trajectory_violations") is not None]
+    trajectory = Counter(
+        rule for row in checked for rule in row["trajectory_violations"]
+    )
     return {
         "planned_tasks": planned,
         "resolved": resolved,
+        "trajectory": {
+            "checked_tasks": len(checked),
+            "clean_tasks": sum(1 for row in checked if not row["trajectory_violations"]),
+            "violations": dict(trajectory.most_common()),
+        },
         "success_rate": resolved / planned if planned else None,
         "categories": dict(categories),
         "non_agent_failures": sum(
@@ -364,9 +403,20 @@ def _summarize(tasks: list[dict], prices: Prices | None) -> dict[str, Any]:
                 row["usage"] is not None and not row["usage_complete"] for row in tasks
             ),
             "prices_per_million": prices.per_million() if prices else None,
-            "scope": "main_agent_only",
+            "scope": _combined_scope(tasks),
         },
     }
+
+
+def _usage_scope(record: dict | None) -> str:
+    return str((record or {}).get("usage_scope") or "main_agent_only")
+
+
+def _combined_scope(tasks: list[dict]) -> str:
+    scopes = {row["usage_scope"] for row in tasks if row.get("usage") is not None}
+    if not scopes:
+        return "main_agent_only"
+    return scopes.pop() if len(scopes) == 1 else "mixed"
 
 
 def _percent(value: float | None) -> str:
@@ -424,6 +474,18 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"费用只含主 Agent；{cost['tasks_usage_incomplete']} 道题派生了子 Agent "
         "或日志不完整，其用量偏低。"
     )
+    trajectory = summary["trajectory"]
+    lines += [
+        "",
+        "## 轨迹规则",
+        "",
+        f"能检查的题 {trajectory['checked_tasks']} 道，过程合规 {trajectory['clean_tasks']} 道。"
+        "规则与 `mewcode trace check` 相同；评测使用 bypassPermissions，"
+        "`retried_denial` 基本不会出现。",
+    ]
+    if trajectory["violations"]:
+        lines += ["", "| 规则 | 题数 |", "|---|---|"]
+        lines += [f"| `{rule}` | {count} |" for rule, count in trajectory["violations"].items()]
     lines += ["", "## 结果分类", "", "| 分类 | 题数 |", "|---|---|"]
     for name, label in CATEGORY_LABELS.items():
         count = summary["categories"].get(name, 0)
@@ -433,15 +495,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "## 每题明细",
         "",
-        "| 题目 | 分类 | 耗时 | 工具调用/报错 | 最多重复 | 子 Agent | 费用 |",
-        "|---|---|---|---|---|---|---|",
+        "| 题目 | 分类 | 耗时 | 工具调用/报错 | 最多重复 | 子 Agent | 费用 | 违反的轨迹规则 |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for row in report["tasks"]:
+        rules = row.get("trajectory_violations")
+        rule_text = "—" if rules is None else ("无" if not rules else "、".join(rules))
         lines.append(
             f"| {row['instance_id']} | {CATEGORY_LABELS[row['category']]} | "
             f"{_seconds(row['agent_seconds'])} | {row['tool_calls']}/{row['tool_errors']} | "
             f"{row['max_identical_tool_calls']} | {row['subagent_calls']} | "
-            f"{_money(row['cost_usd'])} |"
+            f"{_money(row['cost_usd'])} | {rule_text} |"
         )
     return "\n".join(lines) + "\n"
 

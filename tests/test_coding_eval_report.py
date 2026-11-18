@@ -161,6 +161,16 @@ def test_invalid_official_report_is_a_grading_error(run_dir):
             "model_call_limit",
         ),
         ({"status": "agent_error", "patch": "d"}, None, {"errors": ["boom"]}, "agent_error"),
+        # The cap now ends the run normally with a stop report, not an error.
+        (
+            {"status": "completed", "patch": "d"},
+            {"resolved": False, "patch_successfully_applied": True,
+             "tests_status": _tests(f2p_fail=["t_new"])},
+            {"stop_reasons": ["model_calls"]},
+            "model_call_limit",
+        ),
+        ({"status": "agent_error", "patch": ""}, None, {"stop_reasons": ["model_calls"]},
+         "model_call_limit"),
         ({"status": "completed", "patch": ""}, None, {}, "empty_patch"),
         ({"status": "completed", "patch": "d"}, None, {}, "grading_missing"),
         ({"status": "completed", "patch": "d"}, {"error": "invalid"}, {}, "grading_error"),
@@ -367,3 +377,91 @@ def test_grade_execute_runs_inside_run_directory(tmp_path, monkeypatch):
     command, kwargs = calls[0]
     assert kwargs["cwd"] == run
     assert command[command.index("--report_dir") + 1] == str(run)
+
+
+def test_subagent_usage_is_complete_when_the_log_counts_all_agents(run_dir):
+    # Event logs from version 2 count sub-agents, so their usage is complete.
+    record_path = run_dir / "ex__repo-2" / "record.json"
+    record = json.loads(record_path.read_text())
+    record["usage_scope"] = "all_agents"
+    bench.write_json(record_path, record)
+    _events(
+        run_dir / "ex__repo-2" / "events.jsonl",
+        [
+            {"type": "tool_call", "tool_name": "Agent", "arguments": {"prompt": "x"}},
+            {"type": "tool_result", "tool_name": "Agent", "is_error": False},
+            {"type": "run_end", "status": "ok", "usage": _usage(), "usage_by_agent": {}},
+        ],
+    )
+    report = rep.build_report(run_dir, RUN_ID, prices=rep.Prices(1.0, 0.1, 2.0))
+    rows = {row["instance_id"]: row for row in report["tasks"]}
+
+    assert rows["ex__repo-2"]["usage_complete"] is True
+    assert rows["ex__repo-2"]["usage_scope"] == "all_agents"
+    # Other tasks still come from old logs, so the run mixes both scopes.
+    assert report["summary"]["cost"]["scope"] == "mixed"
+
+
+def test_summary_scope_follows_the_task_logs():
+    old = {"status": "completed", "usage": _usage(), "usage_scope": "main_agent_only"}
+    new = {"status": "completed", "usage": _usage(), "usage_scope": "all_agents"}
+
+    assert bench.summarize([new, dict(new)])["usage_scope"] == "all_agents"
+    assert bench.summarize([old, new])["usage_scope"] == "mixed"
+    assert bench.summarize([])["usage_scope"] == "main_agent_only"
+
+
+def _request(*steps: dict) -> list[dict]:
+    events = [
+        {"type": "run_start", "workspace": "/testbed"},
+        {"type": "agent_start", "agent_id": "main", "agent_type": "main"},
+        {"type": "request_start", "agent_id": "main", "request": 1},
+    ]
+    for n, (name, args) in enumerate(steps):
+        events.append({"type": "tool_call", "agent_id": "main", "tool_id": f"t{n}",
+                       "tool_name": name, "arguments": args})
+        events.append({"type": "tool_result", "agent_id": "main", "tool_id": f"t{n}",
+                       "tool_name": name, "is_error": False})
+    events.append({"type": "request_end", "agent_id": "main", "request": 1, "status": "ok"})
+    events.append({"type": "run_end", "status": "ok", "usage": _usage()})
+    return events
+
+
+def test_report_checks_trajectory_rules(run_dir):
+    _events(
+        run_dir / "ex__repo-1" / "events.jsonl",
+        _request(("ReadFile", {"file_path": "a.py"}),
+                 ("EditFile", {"file_path": "a.py", "old_string": "a", "new_string": "b"}),
+                 ("Bash", {"command": "python -m pytest tests/test_a.py"})),
+    )
+    _events(
+        run_dir / "ex__repo-2" / "events.jsonl",
+        _request(("EditFile", {"file_path": "/testbed/b.py", "old_string": "a", "new_string": "b"})),
+    )
+
+    report = rep.build_report(run_dir, RUN_ID)
+
+    rows = {row["instance_id"]: row for row in report["tasks"]}
+    assert rows["ex__repo-1"]["trajectory_violations"] == []
+    assert rows["ex__repo-2"]["trajectory_violations"] == ["edit_before_read", "unverified_change"]
+    # No request in the log (repo-3) or no log at all (repo-4): not judged.
+    assert rows["ex__repo-3"]["trajectory_violations"] is None
+    assert rows["ex__repo-4"]["trajectory_violations"] is None
+    assert report["summary"]["trajectory"] == {
+        "checked_tasks": 2,
+        "clean_tasks": 1,
+        "violations": {"edit_before_read": 1, "unverified_change": 1},
+    }
+    text = rep.render_markdown(report)
+    assert "轨迹规则" in text and "unverified_change" in text
+
+
+def test_stop_reports_are_read_from_the_event_log(tmp_path):
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        json.dumps({"type": "stuck_report", "reason": "model_calls", "model_calls": 3})
+        + "\n"
+        + json.dumps({"type": "run_end", "status": "ok"})
+        + "\n"
+    )
+    assert rep.diagnose_events(events)["stop_reasons"] == ["model_calls"]
