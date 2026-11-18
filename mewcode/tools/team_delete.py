@@ -22,8 +22,11 @@ class TeamDeleteParams(BaseModel):
 class TeamDeleteTool(Tool[TeamDeleteParams]):
     name = "TeamDelete"
     description = (
-        "Delete an Agent Team. Terminates all pane processes, removes worktrees, "
-        "cleans up mailbox and team directory. Requires all members to be idle."
+        "Delete an Agent Team. Asks idle teammates to stop and waits briefly for "
+        "them, then terminates any that remain, removes worktrees, and cleans up the "
+        "mailbox and team directory. Refuses while a member is busy. Use it only when "
+        "the user is done with the team: idle teammates keep their context for later "
+        "requests, and teams are cleaned up when MewCode exits."
     )
     params_model = TeamDeleteParams
     category = "command"

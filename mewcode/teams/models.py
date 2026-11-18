@@ -54,6 +54,9 @@ class TeammateInfo:
     state: TeammateState = TeammateState.STARTING
     is_active: bool | None = None
     session_id: str = ""
+    # Where an in-process teammate's history lives, so the team can delete it.
+    checkpoint_path: str = ""
+    session_dir: str = ""
     backend_handle: str = ""
     current_turn_id: str = ""
     last_heartbeat: float | None = None
@@ -95,6 +98,8 @@ class TeammateInfo:
             "state": self.state.value,
             "is_active": self.is_active,
             "session_id": self.session_id,
+            "checkpoint_path": self.checkpoint_path,
+            "session_dir": self.session_dir,
             "backend_handle": self.backend_handle,
             "current_turn_id": self.current_turn_id,
             "last_heartbeat": self.last_heartbeat,

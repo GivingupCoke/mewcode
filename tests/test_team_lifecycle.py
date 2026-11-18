@@ -341,6 +341,8 @@ async def test_team_delete_fails_when_pane_cannot_be_terminated(
         )
         manager.register_member(team.name, member)
         manager.register_pane_id(member.agent_id, "%12")
+        # No child answers the shutdown request, so deletion falls back to kill.
+        manager.shutdown_grace_s = 0.01
 
         with (
             patch.object(manager, "_kill_pane", return_value=False),

@@ -18,6 +18,13 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 _READ_CURRENT = object()
+# Another agent (a teammate, a sub-agent or the lead) changed this file in a
+# turn that has not ended; /rewind could not tell whose version to restore.
+_BUSY_FILE_MESSAGE = (
+    "file is being modified by another active request: another agent changed it "
+    "in a turn that has not finished yet. Work on other files first, or finish "
+    "this turn and report it; the file is free again once that agent's turn ends."
+)
 
 
 class RequestHistoryMixin:
@@ -99,7 +106,7 @@ class RequestHistoryMixin:
         resolved = self._safe_target_path(str(Path(path).resolve()))
         for _, other in self._all_snapshots():
             if other is not snap and resolved in other.backups and self._request_active(other) and (other.after or other.pending_paths):
-                raise RuntimeError("file is being modified by another active request")
+                raise RuntimeError(_BUSY_FILE_MESSAGE)
         if resolved not in snap.backups:
             version = self._backup_sequence + 1
             if preimage is _READ_CURRENT:
@@ -278,7 +285,7 @@ class RequestHistoryMixin:
     def _check_request_conflicts(self, entries, affected):
         if any(self._request_active(snap) and affected.intersection(snap.backups)
                for _, snap in self._all_snapshots()):
-            raise RuntimeError("file is being modified by another active request")
+            raise RuntimeError(_BUSY_FILE_MESSAGE)
         expected = {}
         for _, snap in entries:
             if snap.pending_paths.intersection(affected):

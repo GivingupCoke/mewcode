@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from mewcode.tools.file_state_cache import FileStateCache
 
 ALL_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
+    "GoalGet", "GoalUpdate",
     # The checklist belongs to the main session; a sub-agent must not overwrite it.
     "TodoWrite",
     "TaskOutput",
@@ -24,9 +25,19 @@ ALL_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
     "AskUserQuestion",
     "TaskStop",
     "Workflow",
+    # The lead's task board and messaging tools act as "lead"; teammates get
+    # their own copies bound to their name in build_teammate_tools.
+    "TaskCreate",
+    "TaskList",
+    "TaskGet",
+    "TaskUpdate",
+    "SendMessage",
+    "TeamReview",
+    "TeamGoal",
 })
 
 CUSTOM_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
+    "GoalGet", "GoalUpdate",
     "TaskOutput",
     "ExitPlanMode",
     "EnterPlanMode",
@@ -34,6 +45,13 @@ CUSTOM_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
     "AskUserQuestion",
     "TaskStop",
     "Workflow",
+    "TaskCreate",
+    "TaskList",
+    "TaskGet",
+    "TaskUpdate",
+    "SendMessage",
+    "TeamReview",
+    "TeamGoal",
 })
 
 ASYNC_AGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({
@@ -57,6 +75,7 @@ ASYNC_AGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({
 })
 
 TEAMMATE_COORDINATION_TOOLS: frozenset[str] = frozenset({
+    "TaskClaim",
     "TaskCreate",
     "TaskGet",
     "TaskList",
@@ -73,13 +92,34 @@ IN_PROCESS_TEAMMATE_ALLOWED_TOOLS: frozenset[str] = (
 )
 
 COORDINATOR_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset({
+    "GoalGet", "GoalUpdate",
     "Agent",
     "TaskStop",
     "SendMessage",
+    "TaskCreate",
+    "TaskList",
+    "TaskGet",
+    "TaskUpdate",
+    "TeamReview",
+    "TeamGoal",
     "SyntheticOutput",
     "TeamCreate",
     "TeamDelete",
 })
+
+
+# A Bash command still running after its yield is read and stopped with these;
+# an agent allowed Bash gets them unless it disallows them by name.
+BASH_COMPANION_TOOLS: tuple[str, ...] = ("ProcessOutput", "ProcessStop")
+
+
+def _allowed_with_companions(
+    allowed: set[str], disallowed: list[str] | None
+) -> set[str]:
+    if "Bash" not in allowed:
+        return allowed
+    blocked = set(disallowed or ())
+    return allowed | {name for name in BASH_COMPANION_TOOLS if name not in blocked}
 
 
 def get_file_state_cache(registry: ToolRegistry) -> FileStateCache | None:
@@ -177,7 +217,9 @@ def resolve_agent_tools(
             all_tools.pop(name, None)
 
     if definition.tools:
-        allowed_set = set(definition.tools)
+        allowed_set = _allowed_with_companions(
+            set(definition.tools), definition.disallowed_tools
+        )
         all_tools = {
             name: tool
             for name, tool in all_tools.items()
@@ -201,6 +243,7 @@ def build_teammate_tools(
 ) -> ToolRegistry:
     from mewcode.teams.models import BackendType
     from mewcode.tools.send_message import SendMessageTool
+    from mewcode.tools.task_claim import TaskClaimTool
     from mewcode.tools.task_create import TaskCreateTool
     from mewcode.tools.task_get import TaskGetTool
     from mewcode.tools.task_list import TaskListTool
@@ -224,7 +267,9 @@ def build_teammate_tools(
             for name in definition.disallowed_tools:
                 filtered.pop(name, None)
         if definition.tools:
-            allowed_set = set(definition.tools) | TEAMMATE_COORDINATION_TOOLS
+            allowed_set = _allowed_with_companions(
+                set(definition.tools), definition.disallowed_tools
+            ) | TEAMMATE_COORDINATION_TOOLS
             filtered = {
                 name: tool
                 for name, tool in filtered.items()
@@ -235,7 +280,8 @@ def build_teammate_tools(
         TaskCreateTool(team_manager, team_name, agent_name),
         TaskGetTool(team_manager, team_name),
         TaskListTool(team_manager, team_name),
-        TaskUpdateTool(team_manager, team_name),
+        TaskUpdateTool(team_manager, team_name, agent_name),
+        TaskClaimTool(team_manager, team_name, agent_name),
         SendMessageTool(team_manager, team_name, agent_id, agent_name),
     ]
 

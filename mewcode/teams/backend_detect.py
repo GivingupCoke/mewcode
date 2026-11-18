@@ -30,8 +30,12 @@ def detect_backend(
     teammate_mode: str = "",
     is_interactive: bool = True,
 ) -> BackendType:
-    """Select the configured backend, or detect a pane in an interactive shell."""
-    if teammate_mode == "in-process" or not is_interactive:
+    """Teammates run in-process unless ``teammate_mode: tmux`` asks for panes.
+
+    In-process teammates share the lead's project directory; pane teammates
+    are separate processes in their own worktrees, so they are opt-in.
+    """
+    if teammate_mode != "tmux" or not is_interactive:
         return BackendType.IN_PROCESS
     return detect_pane_backend(teammate_mode, is_interactive)
 

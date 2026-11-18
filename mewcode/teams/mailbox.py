@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 import shutil
@@ -9,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from mewcode.runtime.tool_journal import derived_id
 from mewcode.path_security import (
     absolute_path,
     ensure_no_link_components,
@@ -31,6 +33,10 @@ class MailboxMessage:
     message_type: str = "text"  # text | shutdown_request | shutdown_response
     timestamp: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Set when the message is one effect of an idempotent operation; its id is
+    # then derived from the operation's key, and the mailbox keeps a record of
+    # its delivery after it is consumed (see Mailbox.delivered).
+    operation_key: str = ""
 
 
     def to_dict(self) -> dict[str, Any]:
@@ -43,23 +49,54 @@ class MailboxMessage:
         return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 
+# Per-recipient directory of delivery records for consumed operation messages.
+_DELIVERED_DIR = ".delivered"
+_OPERATION_MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def operation_message_id(operation_key: str, *parts: str) -> str:
+    """The id of one message an operation sends (one per purpose and recipient).
+
+    Repeating the operation gives the same ids, so its messages are not
+    delivered twice.
+    """
+    return derived_id(operation_key, "mailbox", *parts)
+
+
+def _is_operation_message(message: MailboxMessage) -> bool:
+    return bool(message.operation_key) and bool(
+        _OPERATION_MESSAGE_ID.fullmatch(message.id)
+    )
+
+
 class MailboxBatch(list[MailboxMessage]):
     """Claimed messages stay recoverable until the handler confirms success."""
 
     def __init__(self, root: Path) -> None:
         super().__init__()
         self._root = root
-        self._claimed: list[tuple[Path, Path]] = []
+        # (original, claimed, id of an operation message or None)
+        self._claimed: list[tuple[Path, Path, str | None]] = []
 
     def acknowledge(self) -> None:
         while self._claimed:
-            _, claimed = self._claimed[0]
+            original, claimed, operation_message = self._claimed[0]
+            if operation_message is not None:
+                # Recorded before the message disappears, so a sender that
+                # recovers after a crash can still prove the delivery. If the
+                # record cannot be written the claimed file stays: it is the
+                # proof instead.
+                record_dir = original.parent / _DELIVERED_DIR
+                ensure_secure_directory(record_dir, root=self._root)
+                secure_atomic_write_text(
+                    record_dir / operation_message, "", root=self._root
+                )
             secure_unlink(claimed, root=self._root)
             self._claimed.pop(0)
 
     def retry(self) -> None:
         while self._claimed:
-            original, claimed = self._claimed[0]
+            original, claimed, _ = self._claimed[0]
             secure_move(claimed, original, root=self._root, exclusive=True)
             self._claimed.pop(0)
 
@@ -91,9 +128,16 @@ class Mailbox:
         return self._base_dir / agent_id
 
 
-    def write(self, agent_id: str, message: MailboxMessage) -> None:
+    def write(self, agent_id: str, message: MailboxMessage) -> bool:
+        """Deliver *message*; False when this operation message already was.
+
+        A message with an ``operation_key`` is delivered at most once per
+        recipient: repeating the operation finds the earlier delivery.
+        """
         d = self._agent_dir(agent_id)
         ensure_secure_directory(d, root=self._root)
+        if _is_operation_message(message) and self.delivered(agent_id, message.id):
+            return False
         filename = f"{message.timestamp:.6f}_{message.id}.json"
         destination = d / filename
         secure_atomic_write_text(
@@ -102,6 +146,35 @@ class Mailbox:
             root=self._root,
             overwrite=False,
         )
+        return True
+
+    def delivered(self, agent_id: str, message_id: str) -> bool | None:
+        """Whether an operation message with *message_id* reached *agent_id*.
+
+        True while it waits, while a consumer holds it, and after it was
+        consumed (its delivery record). False when none of these exist. None
+        when the recipient has no mailbox directory, which also follows a
+        cleanup, so absence proves nothing.
+        """
+        if not _OPERATION_MESSAGE_ID.fullmatch(message_id):
+            raise ValueError("not an operation message id")
+        d = self._agent_dir(agent_id)
+        try:
+            ensure_no_link_components(d, root=self._root, allow_missing=False)
+        except FileNotFoundError:
+            return None
+        suffix = f"_{message_id}.json"
+        if any(f.name.endswith(suffix) for f in d.iterdir() if f.is_file()):
+            return True
+        processing = d / ".processing"
+        if processing.is_dir() and not is_link_like(processing):
+            for consumer in processing.iterdir():
+                if consumer.is_dir() and not is_link_like(consumer) and any(
+                    f.name.endswith(suffix) for f in consumer.iterdir()
+                ):
+                    return True
+        record = d / _DELIVERED_DIR / message_id
+        return record.is_file() and not is_link_like(record)
 
     def read(self, agent_id: str) -> list[MailboxMessage]:
         d = self._agent_dir(agent_id)
@@ -146,7 +219,9 @@ class Mailbox:
                     secure_move(claimed, f, root=self._root, exclusive=True)
                     continue
                 messages.append(message)
-                messages._claimed.append((f, claimed))
+                messages._claimed.append(
+                    (f, claimed, message.id if _is_operation_message(message) else None)
+                )
         except BaseException:
             messages.retry()
             raise
@@ -191,9 +266,15 @@ def create_message(
     summary: str = "",
     message_type: str = "text",
     metadata: dict[str, Any] | None = None,
+    *,
+    message_id: str | None = None,
+    operation_key: str = "",
 ) -> MailboxMessage:
+    """A new message; an operation message passes its derived id and key."""
+    if operation_key and not (message_id and _OPERATION_MESSAGE_ID.fullmatch(message_id)):
+        raise ValueError("an operation message needs a derived 32-hex id")
     return MailboxMessage(
-        id=uuid.uuid4().hex,
+        id=message_id or uuid.uuid4().hex,
         from_agent=from_agent,
         to_agent=to_agent,
         content=content,
@@ -201,4 +282,5 @@ def create_message(
         message_type=message_type,
         timestamp=time.time(),
         metadata=metadata or {},
+        operation_key=operation_key,
     )

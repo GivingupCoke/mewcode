@@ -99,17 +99,17 @@ def _prepare(
     return launch, manager, worktree, team_dir
 
 
-def test_empty_mode_auto_selects_tmux_for_interactive_session() -> None:
+def test_tmux_mode_selects_tmux_for_interactive_session() -> None:
     with patch.dict(os.environ, {"TMUX": "/tmp/tmux,1,0"}, clear=True):
-        assert detect_backend("", is_interactive=True) is BackendType.TMUX
+        assert detect_backend("tmux", is_interactive=True) is BackendType.TMUX
 
 
-def test_empty_mode_auto_selects_iterm2_when_available() -> None:
+def test_tmux_mode_uses_iterm2_panes_inside_iterm2() -> None:
     with (
         patch.dict(os.environ, {"TERM_PROGRAM": "iTerm.app"}, clear=True),
         patch("mewcode.teams.backend_detect.shutil.which", return_value="/usr/bin/it2"),
     ):
-        assert detect_backend("", is_interactive=True) is BackendType.ITERM2
+        assert detect_backend("tmux", is_interactive=True) is BackendType.ITERM2
 
 
 def test_in_process_and_noninteractive_modes_never_select_a_pane() -> None:
@@ -118,13 +118,13 @@ def test_in_process_and_noninteractive_modes_never_select_a_pane() -> None:
         assert detect_backend("", is_interactive=False) is BackendType.IN_PROCESS
 
 
-def test_empty_interactive_mode_fails_when_no_pane_backend_exists() -> None:
+def test_tmux_mode_fails_when_no_pane_backend_exists() -> None:
     with (
         patch.dict(os.environ, {}, clear=True),
         patch("mewcode.teams.backend_detect.shutil.which", return_value=None),
         pytest.raises(BackendDetectionError),
     ):
-        detect_backend("", is_interactive=True)
+        detect_backend("tmux", is_interactive=True)
 
 
 def test_non_bypass_pane_launch_uses_host_controller_and_required_tool_sandbox(
