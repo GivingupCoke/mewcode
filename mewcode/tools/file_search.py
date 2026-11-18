@@ -35,7 +35,7 @@ from mewcode.tools.base import SKIP_DIRS
 
 
 _MEWCODE_DIR = ".mewcode"
-_MEWCODE_STATE_DIRS = frozenset({"file-history", "sessions", "session"})
+_MEWCODE_STATE_DIRS = frozenset({"file-history", "sessions", "session", "traces"})
 _MEWCODE_STATE_FILES = frozenset({"history", "debug.log"})
 _MEWCODE_STATE_PREFIXES = ("langgraph-checkpoints.sqlite",)
 
@@ -360,3 +360,46 @@ def ignored_note(stats: WalkStats) -> str:
         f" ({stats.ignored} paths ignored by .gitignore were skipped; "
         "pass that directory as path to search it.)"
     )
+
+
+DEFAULT_HEAD_LIMIT = 100
+MAX_HEAD_LIMIT = 1_000
+# Kept below the spill limit (``context.manager.SINGLE_RESULT_CHAR_LIMIT``)
+# like ReadFile, so a search result always reaches the model.
+MAX_OUTPUT_CHARS = 40_000
+
+
+class BoundedOutput:
+    """Result lines that stop at ``MAX_OUTPUT_CHARS`` and end with a note on
+    how many entries were left out. ``narrow`` names what to narrow, e.g.
+    "pattern or path"."""
+
+    def __init__(self, narrow: str) -> None:
+        self.narrow = narrow
+        self.lines: list[str] = []
+        self.size = 0
+        self.full = False
+
+    def add(self, line: str) -> bool:
+        if self.full or (self.lines and self.size + len(line) + 1 > MAX_OUTPUT_CHARS):
+            self.full = True
+            return False
+        self.lines.append(line)
+        self.size += len(line) + 1
+        return True
+
+    def finish(self, remaining: int, unit: str) -> str:
+        while self.lines and self.lines[-1] == "--":
+            self.lines.pop()
+        if remaining > 0:
+            if self.full:
+                self.lines.append(
+                    f"[Output limit reached; {remaining} more {unit} not shown. "
+                    f"Narrow the {self.narrow}.]"
+                )
+            else:
+                self.lines.append(
+                    f"[{remaining} more {unit} not shown. Narrow the {self.narrow}, "
+                    "or raise head_limit.]"
+                )
+        return "\n".join(self.lines)

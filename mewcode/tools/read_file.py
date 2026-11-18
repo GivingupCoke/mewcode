@@ -18,16 +18,58 @@ if TYPE_CHECKING:
 _INHERIT_FILE_WORKER = object()
 _INHERIT_FILE_CACHE = object()
 
+# Longer lines (minified code, data files) are cut and marked.
+MAX_LINE_CHARS = 2_000
+# Kept below the spill limit (``context.manager.SINGLE_RESULT_CHAR_LIMIT``):
+# a read always reaches the model, so reading a spilled result back works.
+MAX_READ_CHARS = 40_000
+
 
 class Params(BaseModel):
     file_path: str = Field(description="Absolute or relative path to the file to read")
-    offset: int = Field(default=0, description="Line offset to start reading from (0-based)")
-    limit: int = Field(default=2000, description="Maximum number of lines to read")
+    offset: int = Field(default=0, ge=0, description="Line offset to start reading from (0-based)")
+    limit: int = Field(default=2000, ge=1, description="Maximum number of lines to read")
+
+
+def format_lines(lines: list[str], offset: int, limit: int) -> str:
+    """Numbered lines from ``offset``, within the size limit, with a note on
+    which lines were shown whenever the read did not cover the whole file."""
+    total = len(lines)
+    if offset > 0 and offset >= total:
+        return f"[The file has {total} lines; offset={offset} is past the end.]"
+    rows: list[str] = []
+    size = 0
+    end = offset
+    for index in range(offset, min(total, offset + limit)):
+        line = lines[index]
+        if len(line) > MAX_LINE_CHARS:
+            line = (
+                f"{line[:MAX_LINE_CHARS]} … [line truncated, "
+                f"{len(line) - MAX_LINE_CHARS} more characters]"
+            )
+        row = f"{index + 1}\t{line}"
+        if rows and size + len(row) + 1 > MAX_READ_CHARS:
+            break
+        rows.append(row)
+        size += len(row) + 1
+        end = index + 1
+    text = "\n".join(rows)
+    if offset == 0 and end == total:
+        return text
+    if end < total:
+        note = f"[Showing lines {offset + 1}-{end} of {total}. Use offset={end} to read more.]"
+    else:
+        note = f"[Showing lines {offset + 1}-{end} of {total} (end of file).]"
+    return f"{text}\n\n{note}"
 
 
 class ReadFile(Tool[Params]):
     name = "ReadFile"
-    description = "Read a file and return its contents with line numbers."
+    description = (
+        "Read a file and return its contents with line numbers. A read stops at "
+        f"{MAX_READ_CHARS} characters; when it does not reach the end, a final "
+        "note gives the lines shown and the offset to continue from."
+    )
     params_model = Params
     category = "read"
     is_concurrency_safe = True
@@ -99,7 +141,4 @@ class ReadFile(Tool[Params]):
         if self._state_cache:
             self._state_cache.record(resolved, snapshot.version)
 
-        lines = text.splitlines()
-        selected = lines[params.offset : params.offset + params.limit]
-        numbered = [f"{i + params.offset + 1}\t{line}" for i, line in enumerate(selected)]
-        return ToolResult(output="\n".join(numbered))
+        return ToolResult(output=format_lines(text.splitlines(), params.offset, params.limit))

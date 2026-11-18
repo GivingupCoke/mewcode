@@ -6,7 +6,15 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
-from mewcode.tools.file_search import WalkStats, glob_regex, ignored_note, walk_files
+from mewcode.tools.file_search import (
+    DEFAULT_HEAD_LIMIT,
+    MAX_HEAD_LIMIT,
+    BoundedOutput,
+    WalkStats,
+    glob_regex,
+    ignored_note,
+    walk_files,
+)
 
 if TYPE_CHECKING:
     from mewcode.file_worker import FileWorkerClient
@@ -15,13 +23,20 @@ if TYPE_CHECKING:
 class Params(BaseModel):
     pattern: str = Field(description="Glob pattern to match (e.g. '**/*.py' or '**/*.{py,md}')")
     path: str = Field(default=".", description="Base directory to search from")
+    head_limit: int = Field(
+        default=DEFAULT_HEAD_LIMIT,
+        ge=1,
+        le=MAX_HEAD_LIMIT,
+        description="Maximum number of paths to return",
+    )
 
 
 class Glob(Tool[Params]):
     name = "Glob"
     description = (
-        "Find files matching a glob pattern, returning relative paths. "
-        "Files ignored by .gitignore are skipped unless path names an ignored directory."
+        "Find files matching a glob pattern, returning relative paths sorted by "
+        "path. Results stop at head_limit and say how many more there are. Files "
+        "ignored by .gitignore are skipped unless path names an ignored directory."
     )
     params_model = Params
     category = "read"
@@ -62,4 +77,10 @@ class Glob(Tool[Params]):
 
         if not matches:
             return ToolResult(output="No files matched the pattern." + ignored_note(stats))
-        return ToolResult(output="\n".join(matches))
+        output = BoundedOutput("pattern or path")
+        shown = 0
+        for relative in matches[: params.head_limit]:
+            if not output.add(relative):
+                break
+            shown += 1
+        return ToolResult(output=output.finish(len(matches) - shown, "files"))

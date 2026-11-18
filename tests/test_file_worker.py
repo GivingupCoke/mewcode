@@ -168,7 +168,7 @@ async def test_registry_routes_all_file_tools_through_one_long_lived_worker(
             GlobParams(pattern="*.txt"), context
         )
         grep = await registry.get("Grep").execute_authorized(  # type: ignore[union-attr]
-            GrepParams(pattern="gamma", include="*.txt"), context
+            GrepParams(pattern="gamma", include="*.txt", output_mode="content"), context
         )
 
         assert not write.is_error
@@ -1409,7 +1409,7 @@ def test_grep_regex_is_not_validated_as_a_path(tmp_path: Path, pattern: str) -> 
     )
 
     assert result["is_error"] is False
-    assert result["output"].startswith("app.js:")
+    assert result["output"] == "app.js"
 
 
 @pytest.mark.parametrize(
