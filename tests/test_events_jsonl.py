@@ -244,12 +244,24 @@ def test_cli_accepts_events_jsonl_without_prompt(
         sys, "argv", ["mewcode", "-C", str(tmp_path), "--events-jsonl", "run.jsonl"]
     )
 
+    def no_sandbox(*args, **kwargs):
+        # Stop the launch at the sandbox on every machine. Where a sandbox
+        # works, the launch would otherwise reach the interactive terminal
+        # and wait for input forever.
+        from mewcode.sandbox import SandboxUnavailableError
+
+        raise SandboxUnavailableError("no sandbox in this test")
+
+    monkeypatch.setattr(entrypoint, "_initialize_sandbox", no_sandbox)
+
     with pytest.raises(SystemExit) as exited:
         entrypoint.main()
 
-    # The launch stops later (no terminal or sandbox here), not at argument parsing.
-    assert exited.value.code != 2
-    assert "requires -p" not in capsys.readouterr().err
+    # The launch stops later, at the sandbox, not at argument parsing.
+    err = capsys.readouterr().err
+    assert exited.value.code == 1
+    assert "no sandbox in this test" in err
+    assert "requires -p" not in err
 
 
 def test_cli_writes_events_relative_to_launch_directory(

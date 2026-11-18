@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 import platform
 import shutil
 import subprocess
@@ -26,6 +28,13 @@ _SYSTEM_RUNTIME_PATHS = (
     Path("/etc/localtime"),
     Path("/etc/ssl/certs"),
 )
+
+
+# Per-user data directories that hold more than a Python installation.
+_SHARED_HOME_DIRECTORIES = (".local", ".config")
+_MAX_LINK_HOPS = 40
+
+log = logging.getLogger(__name__)
 
 
 _SELF_TEST_SCRIPT = "test -c /dev/null && : >/dev/null"
@@ -223,9 +232,15 @@ class BubblewrapBackend(SandboxBackend):
         additional_writable_paths = _validate_additional_writable_paths(policy)
 
         # 从空文件系统开始，只暴露运行时和本次任务明确需要的路径。
-        for path in _runtime_paths():
+        runtime_paths = _runtime_paths()
+        for path in runtime_paths:
             value = str(path)
             command.extend(("--ro-bind", value, value))
+        # Recreate the symlinks from sys.executable to the real interpreter
+        # that no runtime mount already shows, so the sandboxed Python starts
+        # and resolves the same prefix as on the host.
+        for link, target in _interpreter_links(runtime_paths):
+            command.extend(("--symlink", target, str(link)))
         command.extend(_proc_args(fresh=self._mount_fresh_proc))
         command.extend(("--dev", "/dev"))
         command.extend(("--tmpfs", "/tmp"))
@@ -365,15 +380,83 @@ def _is_proc_mount_failure(detail: str) -> bool:
 
 
 def _runtime_paths() -> tuple[Path, ...]:
-    """Return host runtime roots that are required to start sandboxed commands."""
+    """Return host runtime roots that are required to start sandboxed commands.
+
+    Besides the system directories this is the running Python: its virtual
+    environment (``sys.prefix``) and the real installation behind it
+    (``sys.base_prefix``), which uv, pyenv and conda place outside /usr. An
+    installation that would expose the home directory is left out; the
+    sandboxed Python then fails to start instead of seeing the whole home.
+    """
     package_root = Path(__file__).resolve().parents[1]
-    candidates = (*_SYSTEM_RUNTIME_PATHS, Path(sys.prefix), package_root)
+    interpreter_roots = [
+        root
+        for root in (Path(sys.prefix), Path(os.path.realpath(sys.base_prefix)))
+        if _may_mount_interpreter_root(root)
+    ]
+    candidates = (*_SYSTEM_RUNTIME_PATHS, *interpreter_roots, package_root)
     selected: list[Path] = []
     for path in candidates:
         if not path.exists() or path in selected:
             continue
         selected.append(path)
     return tuple(selected)
+
+
+def _may_mount_interpreter_root(root: Path) -> bool:
+    resolved = Path(os.path.realpath(root))
+    if resolved == Path(resolved.anchor):
+        reason = "it is the filesystem root"
+    else:
+        try:
+            home = Path(os.path.realpath(Path.home()))
+        except (RuntimeError, KeyError):
+            return True
+        if home == resolved or home.is_relative_to(resolved):
+            reason = "it contains the home directory"
+        elif any(resolved == home / name for name in _SHARED_HOME_DIRECTORIES):
+            reason = "it holds other per-user data"
+        else:
+            return True
+    log.warning(
+        "Not mounting the Python installation %s into the sandbox: %s; "
+        "sandboxed Python processes cannot start",
+        root,
+        reason,
+    )
+    return False
+
+
+def _interpreter_links(mounted: Sequence[Path]) -> tuple[tuple[Path, str], ...]:
+    """Symlinks between ``sys.executable`` and the real interpreter.
+
+    Each hop is followed one symlinked path component at a time. Links inside
+    a mounted root are already visible there and are skipped; the others are
+    returned as ``(link, target)`` with the target exactly as on the host.
+    """
+    links: list[tuple[Path, str]] = []
+    path = Path(os.path.abspath(sys.executable))
+    for _ in range(_MAX_LINK_HOPS):
+        hop = _first_symlink(path)
+        if hop is None:
+            break
+        link, rest = hop
+        target = os.readlink(link)
+        if not any(link == root or link.is_relative_to(root) for root in mounted):
+            links.append((link, target))
+        path = Path(os.path.normpath(os.path.join(link.parent, target, *rest)))
+    return tuple(links)
+
+
+def _first_symlink(path: Path) -> tuple[Path, tuple[str, ...]] | None:
+    """The first symlinked component of ``path`` and the parts after it."""
+    current = Path(path.anchor)
+    parts = path.parts[1:]
+    for index, part in enumerate(parts):
+        current = current / part
+        if current.is_symlink():
+            return current, parts[index + 1:]
+    return None
 
 
 def _is_inside_any(path: Path, roots: Sequence[Path]) -> bool:

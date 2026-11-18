@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -207,7 +208,9 @@ async def test_a_check_still_running_is_unconfirmed_until_its_exit_code_arrives(
 
 
 @pytest.mark.asyncio
-async def test_the_agent_links_process_output_to_the_original_command(tmp_path: Path) -> None:
+async def test_the_agent_links_process_output_to_the_original_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from langgraph.checkpoint.memory import InMemorySaver
 
     from mewcode.conversation import ConversationManager
@@ -216,6 +219,11 @@ async def test_the_agent_links_process_output_to_the_original_command(tmp_path: 
 
     registry = create_default_registry(shell_dialect="bash")
     check = "sleep 2 && python -m compileall -q ."
+    # Many systems only have python3 on PATH; the running interpreter's
+    # directory always has python (a virtual environment's bin does).
+    monkeypatch.setenv(
+        "PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
 
     class Script:
         def __init__(self) -> None:

@@ -94,6 +94,8 @@ sandbox:
 
 开启后，只有在新 `/proc` 挂载失败时才改为只读复用容器现有的 `/proc`，启动时会打印警告。文件写入范围和断网限制不变，其他进程的 `/proc/<pid>/root`、`environ` 等仍受内核跨命名空间检查保护；但沙箱内命令可以看到容器内的其他进程及其启动参数。该项只能在用户配置中开启，项目配置只能关闭它。
 
+沙箱内的 Python 进程（文件读写进程、Hook、用 Python 启动的 MCP 服务器等）使用运行 MewCode 的那个 Python。uv、pyenv、conda 等把 Python 装在 `/usr` 以外时也能使用：MewCode 只读挂载虚拟环境和它背后的真实安装目录（`sys.base_prefix`），并在沙箱内原样重建从 `sys.executable` 到真实解释器之间的软链接。安装目录是主目录本身、主目录的上级目录、`~/.local` 或 `~/.config` 时不会挂载，以免把整个主目录暴露给沙箱，此时沙箱内的 Python 无法启动，日志中会有警告；请改用装在独立目录中的 Python（例如 uv 默认的 `~/.local/share/uv/python/...`）。conda 的安装目录会整体只读可见，包括其中的其他环境。
+
 输入 `/permissions` 打开权限模式选择面板，提供 Default、Accept Edits、Plan、Auto、Full Access 和 Custom；打开时选中当前模式，`↑↓` 选择、`Enter` 确认、`Esc` 取消。移动光标不会修改权限，确认时仍检查父 Agent 权限上限、系统沙箱与规则变化；失败时保留原模式并显示原因。Auto 对应 `dontAsk`，自动执行但保留路径、敏感资源和沙箱检查；Full Access 对应 `bypassPermissions`，跳过权限规则与沙箱限制。
 
 系统沙箱强制生效时，Default 和 Accept Edits 下的 Shell 命令默认直接在沙箱内执行，不再逐条确认：沙箱断网、只挂载运行时目录和工作区，`.mewcode/`、`.git/config`、`.git/hooks/` 只读且 `.git` 不能被替换。以下情况仍会拒绝或确认：灾难命令、能静态确定的工作区外路径、敏感文件与敏感环境变量、权限规则要求、独立后台进程，以及工作区内可能丢失未提交工作的操作（`rm -r/-f`、`find -delete`、`git reset --hard`、`git clean`、`git checkout -- <路径>`、`git restore`、`git push`、`git branch -D`、`git stash drop/clear`）和无法解析或运行时才确定要执行什么的命令。沙箱未强制生效（含原生 Windows）时仍只自动放行能证明只读的命令。
