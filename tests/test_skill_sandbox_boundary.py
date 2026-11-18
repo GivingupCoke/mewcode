@@ -67,10 +67,11 @@ async def test_skill_worker_cannot_be_shadowed_from_project_cwd(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skills_dir", [".mewcode/skills", ".agents/skills"])
 async def test_project_skill_loading_does_not_import_python_in_agent_process(
-    tmp_path: Path,
+    tmp_path: Path, skills_dir: str
 ) -> None:
-    skill_dir = tmp_path / ".mewcode" / "skills" / "demo"
+    skill_dir = tmp_path / skills_dir / "demo"
     refs = skill_dir / "references"
     refs.mkdir(parents=True)
     marker = tmp_path / "imported"

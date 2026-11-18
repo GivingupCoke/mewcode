@@ -325,6 +325,22 @@ class SandboxManager:
             home / ".npmrc",
             home / ".pypirc",
         )
+        # Project skills in the shared ``.agents/skills`` location are loaded by
+        # later sessions like ``.mewcode/skills``. Only an existing directory is
+        # protected: Bubblewrap would otherwise create an empty mount point in
+        # every project. ``.agents`` itself stays writable (it also holds notes)
+        # but is bound onto itself like ``.git``: a mount point cannot be
+        # renamed, so the protected tree cannot be moved aside and recreated.
+        shared_agents = workspace / ".agents"
+        shared_skills = shared_agents / "skills"
+        shared_skill_directories: tuple[Path, ...] = ()
+        if (
+            shared_skills.is_dir()
+            and not shared_skills.is_symlink()
+            and not shared_agents.is_symlink()
+        ):
+            shared_skill_directories = (shared_skills,)
+            git_writable_paths = (*git_writable_paths, shared_agents)
         return SandboxPolicy(
             workspace_roots=(workspace,),
             session_tmp=self._session_tmp.resolve(strict=False),
@@ -332,6 +348,7 @@ class SandboxManager:
             protected_directories=(
                 mewcode_dir.resolve(strict=False),
                 user_mewcode_dir.resolve(strict=False),
+                *(path.resolve(strict=False) for path in shared_skill_directories),
                 *(path.resolve(strict=False) for path in git_protected_directories),
             ),
             deny_read=tuple(path.resolve(strict=False) for path in deny_read),

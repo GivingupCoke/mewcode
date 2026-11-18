@@ -142,3 +142,49 @@ async def test_live_bubblewrap_can_write_project_instruction_files(
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert agents_path.read_text(encoding="utf-8") == "updated\n"
     assert mewcode_path.read_text(encoding="utf-8") == "updated\n"
+
+
+def _workspace_write_policy(workspace: Path):
+    manager = SandboxManager(
+        workspace,
+        SandboxConfig(enabled=True, required=True),
+        backend=_StubBackend(),
+    )
+    try:
+        manager.initialize()
+        return manager.policy_for(PermissionMode.ACCEPT_EDITS)
+    finally:
+        manager.close()
+
+
+def test_existing_shared_skills_directory_is_readonly_in_the_sandbox(
+    tmp_path: Path,
+) -> None:
+    # Skills in .agents/skills are loaded by later sessions, like .mewcode/skills.
+    skills = tmp_path / ".agents" / "skills"
+    skills.mkdir(parents=True)
+    notes = tmp_path / ".agents" / "notes"
+    notes.mkdir()
+
+    policy = _workspace_write_policy(tmp_path)
+
+    assert skills.resolve() in policy.protected_directories
+    assert not any(
+        notes.resolve().is_relative_to(protected)
+        for protected in policy.protected_directories
+    )
+    # Bound onto itself so it cannot be renamed and recreated around the
+    # read-only skills tree; it stays writable for notes.
+    assert (tmp_path / ".agents").resolve() in policy.writable_roots
+
+
+def test_missing_shared_skills_directory_is_not_turned_into_a_mount_point(
+    tmp_path: Path,
+) -> None:
+    policy = _workspace_write_policy(tmp_path)
+
+    assert not any(
+        path.is_relative_to((tmp_path / ".agents").resolve())
+        for path in policy.protected_directories
+    )
+    assert not (tmp_path / ".agents").exists()

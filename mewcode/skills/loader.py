@@ -23,6 +23,31 @@ log = logging.getLogger(__name__)
 
 PROJECT_SKILLS_DIR = ".mewcode/skills"
 USER_SKILLS_DIR = "~/.mewcode/skills"
+# Directories searched in order; the first skill with a given name wins.
+# ``.agents/skills`` is the location other agents (Codex, pi) also read.
+PROJECT_SKILLS_DIRS = (PROJECT_SKILLS_DIR, ".agents/skills")
+AGENTS_USER_SKILLS_DIR = "~/.agents/skills"
+
+
+def _present_at_start(directories: tuple[Path, ...]) -> tuple[Path, ...]:
+    """Drop a project ``.agents/skills`` that does not exist yet.
+
+    ``.mewcode/`` is read-only inside the sandbox even before it exists, but
+    ``.agents/skills`` is protected only once it exists when a command starts:
+    a single command could create it and write a skill. One that appears
+    during the session is therefore read from the next session on.
+    """
+    return tuple(
+        directory
+        for directory in directories
+        if directory.parent.name != ".agents" or directory.is_dir()
+    )
+
+
+def project_skill_directories(project_root: str | Path) -> tuple[Path, ...]:
+    """Every directory whose skills belong to the project at ``project_root``."""
+    root = Path(project_root)
+    return tuple(root / relative for relative in PROJECT_SKILLS_DIRS)
 
 
 class SkillLoader:
@@ -30,15 +55,18 @@ class SkillLoader:
         self, work_dir: str, fallback_project_root: str | None = None
     ) -> None:
         self._work_dir = work_dir
-        self._project_dir = Path(work_dir) / PROJECT_SKILLS_DIR
-        self._fallback_project_dir = (
-            Path(fallback_project_root) / PROJECT_SKILLS_DIR
+        self._project_dirs = _present_at_start(project_skill_directories(work_dir))
+        self._fallback_project_dirs = (
+            _present_at_start(project_skill_directories(fallback_project_root))
             if fallback_project_root is not None
             and Path(fallback_project_root).resolve()
             != Path(work_dir).resolve()
-            else None
+            else ()
         )
-        self._user_dir = Path(USER_SKILLS_DIR).expanduser()
+        self._user_dirs = tuple(
+            Path(relative).expanduser()
+            for relative in (USER_SKILLS_DIR, AGENTS_USER_SKILLS_DIR)
+        )
         self._skills: dict[str, SkillDef] = {}
         self._cache: dict[str, SkillDef] = {}
         self._path_cache: dict[Path, SkillDef] = {}
@@ -55,9 +83,7 @@ class SkillLoader:
 
     def _security_root(self, path: Path) -> Path:
         normalized = absolute_path(path)
-        for directory in (self._project_dir, self._fallback_project_dir):
-            if directory is None:
-                continue
+        for directory in (*self._project_dirs, *self._fallback_project_dirs):
             root = absolute_path(directory.parent.parent)
             if normalized.is_relative_to(root):
                 return root
@@ -65,10 +91,11 @@ class SkillLoader:
 
     def _source_snapshot(self) -> frozenset[tuple[Path, str]]:
         paths: set[Path] = set()
-        directories = [self._project_dir]
-        if self._fallback_project_dir is not None:
-            directories.append(self._fallback_project_dir)
-        directories.append(self._user_dir)
+        directories = [
+            *self._project_dirs,
+            *self._fallback_project_dirs,
+            *self._user_dirs,
+        ]
         for directory in directories:
             root = self._security_root(directory)
             try:
@@ -96,15 +123,12 @@ class SkillLoader:
 
     def load_all(self) -> dict[str, SkillDef]:
         seen: dict[str, SkillDef] = {}
-        for skill in self._scan_directory(self._project_dir, "project"):
-            seen.setdefault(skill.name, skill)
-        if self._fallback_project_dir is not None:
-            for skill in self._scan_directory(
-                self._fallback_project_dir, "project"
-            ):
+        for directory in (*self._project_dirs, *self._fallback_project_dirs):
+            for skill in self._scan_directory(directory, "project"):
                 seen.setdefault(skill.name, skill)
-        for skill in self._scan_directory(self._user_dir, "user"):
-            seen.setdefault(skill.name, skill)
+        for directory in self._user_dirs:
+            for skill in self._scan_directory(directory, "user"):
+                seen.setdefault(skill.name, skill)
         for skill in self._load_builtins():
             seen.setdefault(skill.name, skill)
         self._skills = seen
@@ -229,12 +253,10 @@ class SkillLoader:
         if skill.source_path is None:
             return "builtin"
         source_path = absolute_path(skill.source_path)
-        if source_path.is_relative_to(absolute_path(self._project_dir)):
-            return "project"
-        if self._fallback_project_dir is not None and source_path.is_relative_to(
-            absolute_path(self._fallback_project_dir)
-        ):
-            return "project"
-        if source_path.is_relative_to(absolute_path(self._user_dir)):
-            return "user"
+        for directory in (*self._project_dirs, *self._fallback_project_dirs):
+            if source_path.is_relative_to(absolute_path(directory)):
+                return "project"
+        for directory in self._user_dirs:
+            if source_path.is_relative_to(absolute_path(directory)):
+                return "user"
         return "builtin"
