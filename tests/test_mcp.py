@@ -737,6 +737,196 @@ async def test_mcp_reconnects_after_server_process_exits(tmp_path: Path) -> None
         await client.close()
 
 
+# ===========================================================================
+# 任务方式调用：按工具的 execution.taskSupport 协商（MCP 2025-11-25）
+# ===========================================================================
+
+# A server that supports task-augmented tools/call but not tasks/cancel, and
+# enforces each tool's taskSupport the way the spec says it should: a task
+# request for a forbidden tool and a plain request for a required one are
+# answered with -32601. Every request is logged so tests can see what was sent.
+_TASK_JSONRPC_SERVER = textwrap.dedent(
+    """
+    import json, sys
+    from datetime import datetime, timezone
+
+    log_path = sys.argv[1]
+    SUPPORT = {"plain": None, "forbidden": "forbidden", "optional": "optional",
+               "required": "required", "slow": "optional"}
+    now = datetime.now(timezone.utc).isoformat()
+
+    def task(name):
+        status = "working" if name == "slow" else "completed"
+        return {"taskId": "t-" + name, "status": status, "createdAt": now,
+                "lastUpdatedAt": now, "ttl": None, "pollInterval": 50}
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        params = msg.get("params") or {}
+        with open(log_path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"method": method, "task": "task" in params}) + "\\n")
+        if mid is None:
+            continue
+        out = {"jsonrpc": "2.0", "id": mid}
+        if method == "initialize":
+            out["result"] = {
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": {"tools": {},
+                                 "tasks": {"requests": {"tools": {"call": {}}}}},
+                "serverInfo": {"name": "tasks", "version": "1"},
+            }
+        elif method == "tools/list":
+            tools = []
+            for name, support in SUPPORT.items():
+                tool = {"name": name, "inputSchema": {"type": "object", "properties": {}}}
+                if support:
+                    tool["execution"] = {"taskSupport": support}
+                tools.append(tool)
+            out["result"] = {"tools": tools}
+        elif method == "tools/call":
+            name = params["name"]
+            support = SUPPORT[name] or "forbidden"
+            as_task = "task" in params
+            if (as_task and support == "forbidden") or (not as_task and support == "required"):
+                out["error"] = {"code": -32601, "message": "Method not found"}
+            elif as_task:
+                out["result"] = {"task": task(name)}
+            else:
+                out["result"] = {"content": [{"type": "text", "text": name + ":plain"}]}
+        elif method == "tasks/get":
+            out["result"] = task(params["taskId"][2:])
+        elif method == "tasks/result":
+            name = params["taskId"][2:]
+            out["result"] = {"content": [{"type": "text", "text": name + ":task"}]}
+        else:
+            out["error"] = {"code": -32601, "message": "Method not found"}
+        sys.stdout.write(json.dumps(out) + "\\n")
+        sys.stdout.flush()
+    """
+)
+
+
+async def _task_stdio_wrappers(tmp_path: Path) -> tuple[Any, dict[str, Any], Path]:
+    import sys
+
+    from mewcode.mcp.client import MCPClient
+    from mewcode.mcp.tool_wrapper import MCPToolWrapper
+    from mewcode.sandbox.backend import UnsandboxedBackend
+    from mewcode.sandbox.policy import SandboxPolicy
+
+    script = tmp_path / "task_server.py"
+    script.write_text(_TASK_JSONRPC_SERVER, encoding="utf-8")
+    log = tmp_path / "requests.jsonl"
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "session-tmp").mkdir()
+    client = MCPClient(
+        MCPServerConfig(name="tasks", command=sys.executable, args=[str(script), str(log)]),
+        sandbox_backend=UnsandboxedBackend(),
+        sandbox_policy=SandboxPolicy(
+            workspace_roots=(tmp_path / "ws",),
+            session_tmp=tmp_path / "session-tmp",
+        ),
+    )
+    await client.connect()
+    tools = await client.list_tools()
+    wrappers = {tool.name: MCPToolWrapper("tasks", tool, client) for tool in tools}
+    return client, wrappers, log
+
+
+def _logged_requests(log: Path) -> list[dict[str, Any]]:
+    import json
+
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_are_called_as_tasks_only_when_they_declare_it(
+    tmp_path: Path,
+) -> None:
+    client, wrappers, log = await _task_stdio_wrappers(tmp_path)
+    try:
+        outputs = {
+            name: await _call(wrappers[name])
+            for name in ("plain", "forbidden", "optional", "required")
+        }
+    finally:
+        await client.close()
+
+    assert {name: (r.is_error, r.output) for name, r in outputs.items()} == {
+        "plain": (False, "plain:plain"),
+        "forbidden": (False, "forbidden:plain"),
+        "optional": (False, "optional:task"),
+        "required": (False, "required:task"),
+    }
+    calls = [r["task"] for r in _logged_requests(log) if r["method"] == "tools/call"]
+    assert calls == [False, False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_task_is_not_cancelled_on_a_server_without_tasks_cancel(
+    tmp_path: Path,
+) -> None:
+    from mewcode.runtime.cancellation import CancellationStatus
+
+    client, wrappers, log = await _task_stdio_wrappers(tmp_path)
+    try:
+        assert client.supports_task_tools is True
+        assert client.supports_task_cancel is False
+        running = asyncio.create_task(_call(wrappers["slow"]))
+        for _ in range(250):
+            if any(r["method"] == "tasks/get" for r in _logged_requests(log)):
+                break
+            await asyncio.sleep(0.02)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        outcome = client.last_cancellation
+    finally:
+        await client.close()
+
+    assert outcome is not None
+    assert outcome.status is CancellationStatus.UNKNOWN
+    assert outcome.task_id == "t-slow"
+    assert "tasks/cancel" in outcome.message
+    assert "tasks/cancel" not in {r["method"] for r in _logged_requests(log)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_supported", [True, False])
+async def test_task_cancel_tool_is_registered_only_when_the_server_can_cancel(
+    cancel_supported: bool,
+) -> None:
+    from mcp import types as mcp_types
+
+    from mewcode.mcp.manager import MCPManager
+    from mewcode.permissions.mcp_policy import (
+        MCPPolicyConfig,
+        MCPServerPolicyConfig,
+        MCPToolPolicy,
+    )
+    from mewcode.tools import ToolRegistry
+
+    manager = MCPManager(
+        MCPToolPolicy(MCPPolicyConfig(servers={"srv": MCPServerPolicyConfig(trusted=True)}))
+    )
+    manager.load_configs([MCPServerConfig(name="srv", url="http://127.0.0.1:9/mcp")])
+    client = AsyncMock()
+    client.supports_task_tools = True
+    client.supports_task_cancel = cancel_supported
+    client.list_tools.return_value = [
+        mcp_types.Tool(name="build", inputSchema={"type": "object", "properties": {}})
+    ]
+    registry = ToolRegistry()
+    with patch.object(manager, "_new_client", return_value=client):
+        assert await manager.register_all_tools(registry) == []
+
+    assert registry.get("mcp__srv__task_status") is not None
+    assert (registry.get("mcp__srv__task_cancel") is not None) is cancel_supported
+
+
 class TestMCPInvalidToolSchema:
     """One tool with an invalid input schema must not hide the server's other tools."""
 

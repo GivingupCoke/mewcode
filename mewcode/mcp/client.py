@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from contextlib import AsyncExitStack, suppress
 from typing import Any
 
@@ -54,6 +55,7 @@ class MCPClient:
         self._cancel_timeout = cancel_timeout
         self._orphaned_calls: set[asyncio.Task[types.CallToolResult]] = set()
         self._task_tools_supported = False
+        self._task_cancel_supported = False
         self._remote_tasks: dict[str, types.Task] = {}
         self.last_cancellation: CancellationResult | None = None
 
@@ -64,7 +66,13 @@ class MCPClient:
 
     @property
     def supports_task_tools(self) -> bool:
+        """The server accepts tool calls as tasks (``tasks.requests.tools.call``)."""
         return self._task_tools_supported
+
+    @property
+    def supports_task_cancel(self) -> bool:
+        """The server accepts ``tasks/cancel`` (``tasks.cancel``)."""
+        return self._task_cancel_supported
 
     def mark_unavailable(self) -> None:
         self._alive = False
@@ -108,6 +116,9 @@ class MCPClient:
                 tools = getattr(requests, "tools", None)
                 self._task_tools_supported = (
                     getattr(tools, "call", None) is not None
+                )
+                self._task_cancel_supported = (
+                    getattr(tasks, "cancel", None) is not None
                 )
                 self._alive = True
                 logger.info("MCP server '%s' connected", self.name)
@@ -223,23 +234,37 @@ class MCPClient:
         arguments: dict[str, Any],
         *,
         progress_callback: Any = None,
+        meta: dict[str, Any] | None = None,
+        on_task_created: Callable[[str], None] | None = None,
+        task_support: str | None = None,
     ) -> types.CallToolResult:
+        """Call *name*; *meta* goes into the request's ``_meta``.
+
+        *task_support* is the tool's ``execution.taskSupport``. The call runs
+        as a task only when the server accepts task tool calls and the tool
+        allows it ("optional" or "required"); a tool that declares nothing is
+        "forbidden" and must be called plainly. *on_task_created* receives the
+        remote task id as soon as the server has created the task.
+        """
         assert self._session is not None
         self.last_cancellation = None
-        if self._task_tools_supported:
+        if self._task_tools_supported and task_support in (
+            types.TASK_OPTIONAL,
+            types.TASK_REQUIRED,
+        ):
             return await self._call_tool_as_task(
                 name,
                 arguments,
                 progress_callback=progress_callback,
+                meta=meta,
+                on_task_created=on_task_created,
             )
-        if progress_callback is None:
-            request = self._session.call_tool(name, arguments)
-        else:
-            request = self._session.call_tool(
-                name,
-                arguments,
-                progress_callback=progress_callback,
-            )
+        options: dict[str, Any] = {}
+        if progress_callback is not None:
+            options["progress_callback"] = progress_callback
+        if meta:
+            options["meta"] = meta
+        request = self._session.call_tool(name, arguments, **options)
         call_task = asyncio.create_task(request)
         try:
             return await asyncio.shield(call_task)
@@ -277,6 +302,8 @@ class MCPClient:
         arguments: dict[str, Any],
         *,
         progress_callback: Any = None,
+        meta: dict[str, Any] | None = None,
+        on_task_created: Callable[[str], None] | None = None,
     ) -> types.CallToolResult:
         assert self._session is not None
         created = await self._session.send_request(
@@ -286,6 +313,7 @@ class MCPClient:
                         name=name,
                         arguments=arguments,
                         task=types.TaskMetadata(),
+                        _meta=types.RequestParams.Meta(**meta) if meta else None,
                     )
                 )
             ),
@@ -294,37 +322,14 @@ class MCPClient:
         )
         remote = created.task
         self._remote_tasks[remote.taskId] = remote
+        if on_task_created is not None:
+            on_task_created(remote.taskId)
         try:
             while True:
+                finished = await self._finished_task_result(remote)
+                if finished is not None:
+                    return finished
                 status = str(remote.status)
-                if status == "completed":
-                    payload = await self._task_result(remote.taskId)
-                    return types.CallToolResult.model_validate(
-                        payload.model_dump(by_alias=True)
-                    )
-                if status == "failed":
-                    return types.CallToolResult(
-                        content=[
-                            types.TextContent(
-                                type="text",
-                                text=(
-                                    remote.statusMessage
-                                    or f"Remote MCP task {remote.taskId} failed"
-                                ),
-                            )
-                        ],
-                        isError=True,
-                    )
-                if status == "cancelled":
-                    return types.CallToolResult(
-                        content=[
-                            types.TextContent(
-                                type="text",
-                                text=f"Remote MCP task {remote.taskId} was cancelled",
-                            )
-                        ],
-                        isError=True,
-                    )
                 if progress_callback is not None:
                     await progress_callback(
                         0,
@@ -368,6 +373,52 @@ class MCPClient:
                 types.GetTaskPayloadResult,
             )
 
+    async def _finished_task_result(self, remote: Any) -> types.CallToolResult | None:
+        """The tool result of a remote task in a final state; None while it runs."""
+
+        status = str(remote.status)
+        if status == "completed":
+            payload = await self._task_result(remote.taskId)
+            return types.CallToolResult.model_validate(
+                payload.model_dump(by_alias=True)
+            )
+        if status == "failed":
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(
+                        type="text",
+                        text=(
+                            remote.statusMessage
+                            or f"Remote MCP task {remote.taskId} failed"
+                        ),
+                    )
+                ],
+                isError=True,
+            )
+        if status == "cancelled":
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(
+                        type="text",
+                        text=f"Remote MCP task {remote.taskId} was cancelled",
+                    )
+                ],
+                isError=True,
+            )
+        return None
+
+    async def remote_task_outcome(self, task_id: str) -> types.CallToolResult | None:
+        """The result of a task this server ran for an earlier call.
+
+        Used after a restart to learn what an interrupted call did. Returns None
+        while the task is still running; raises when the server cannot answer.
+        """
+
+        if self._session is None or not self._alive:
+            raise RuntimeError(f"MCP server '{self.name}' is not connected")
+        remote = await self.query_remote_task(task_id)
+        return await self._finished_task_result(remote)
+
     async def _cancel_remote_after_interrupt(
         self, task_id: str
     ) -> CancellationResult:
@@ -375,6 +426,17 @@ class MCPClient:
 
     async def cancel_remote_task(self, task_id: str) -> CancellationResult:
         assert self._session is not None
+        if not self._task_cancel_supported:
+            # A server that does not declare tasks.cancel must not be sent one.
+            return CancellationResult(
+                CancellationStatus.UNKNOWN,
+                task_id=task_id,
+                message=(
+                    f"MCP server '{self.name}' does not support tasks/cancel; "
+                    f"remote task {task_id} may still be running"
+                ),
+                remote=True,
+            )
         try:
             result = await asyncio.wait_for(
                 self._session.send_request(

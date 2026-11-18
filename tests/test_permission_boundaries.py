@@ -335,7 +335,11 @@ async def test_secure_tool_node_omits_unset_mcp_arguments() -> None:
         }
     )
 
-    client.call_tool.assert_awaited_once_with("search", {"query": "hello"})
+    client.call_tool.assert_awaited_once()
+    args, kwargs = client.call_tool.await_args
+    assert args == ("search", {"query": "hello"})
+    # The call's idempotency key travels in _meta, never in the tool arguments.
+    assert kwargs["meta"] == {"mewcode/idempotency-key": "mcp-3"}
 
 
 @pytest.mark.parametrize(

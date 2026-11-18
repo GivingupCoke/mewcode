@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import logging
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+import anyio
 from jsonschema import ValidationError as JSONSchemaValidationError
 from jsonschema.validators import validator_for
 import httpx
@@ -21,7 +23,21 @@ from mewcode.permissions.mcp_policy import (
     mcp_server_fingerprint,
     mcp_tool_definition_fingerprint,
 )
+from mewcode.runtime.tool_journal import (
+    RecoveredResult,
+    current_idempotency_key,
+    record_effect_ref,
+)
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+
+log = logging.getLogger(__name__)
+
+# Request ``_meta`` entry carrying the operation's idempotency key. MCP defines
+# no standard key, so only a server that knows this one can deduplicate; a
+# confirmed repeat of an unconfirmed call carries the original key.
+IDEMPOTENCY_META_KEY = "mewcode/idempotency-key"
+# Raised by the transport before a request is handed over: nothing was sent.
+_NOT_SENT_ERRORS = (anyio.ClosedResourceError, anyio.BrokenResourceError)
 
 
 # 只有这两类协议错误说明连接本身已失效；其他 JSON-RPC 错误（如参数无效、
@@ -194,6 +210,7 @@ class MCPToolWrapper(Tool[BaseModel]):
                     is_error=True,
                 )
 
+        remote_task_ids: list[str] = []
         try:
             progress_callback: Callable[
                 [float, float | None, str | None], Awaitable[None]
@@ -218,16 +235,36 @@ class MCPToolWrapper(Tool[BaseModel]):
                 progress_callback = report_progress
 
             arguments = params.model_dump(exclude_unset=True)
-            if progress_callback is None:
-                result = await self._client.call_tool(
-                    self._tool_def.name, arguments
-                )
-            else:
-                result = await self._client.call_tool(
-                    self._tool_def.name,
-                    arguments,
-                    progress_callback=progress_callback,
-                )
+            options: dict[str, Any] = {}
+            if progress_callback is not None:
+                options["progress_callback"] = progress_callback
+            key = current_idempotency_key()
+            if key:
+                options["meta"] = {IDEMPOTENCY_META_KEY: key}
+
+                def task_created(task_id: str) -> None:
+                    remote_task_ids.append(task_id)
+                    try:
+                        record_effect_ref(
+                            {"server": self._server_name, "mcp_task_id": task_id}
+                        )
+                    except Exception:  # noqa: BLE001 - the task already exists
+                        log.warning(
+                            "Could not journal remote task %s of %s",
+                            task_id,
+                            self.name,
+                            exc_info=True,
+                        )
+
+                options["on_task_created"] = task_created
+            task_support = getattr(
+                getattr(self._tool_def, "execution", None), "taskSupport", None
+            )
+            if task_support:
+                options["task_support"] = task_support
+            result = await self._client.call_tool(
+                self._tool_def.name, arguments, **options
+            )
         except asyncio.CancelledError:
             if self._client.last_cancellation is None:
                 self._client.last_cancellation = CancellationResult(
@@ -237,22 +274,91 @@ class MCPToolWrapper(Tool[BaseModel]):
                 )
             raise
         except McpError as e:
-            if _is_connection_failure(e):
-                self._client.mark_unavailable()
-            return ToolResult(
-                output=f"MCP tool call failed: {e}",
-                is_error=True,
-            )
+            if not _is_connection_failure(e):
+                # The server answered with an error: it did not run the call.
+                return ToolResult(output=f"MCP tool call failed: {e}", is_error=True)
+            self._client.mark_unavailable()
+            return self._unknown_after_send(e, remote_task_ids)
         except Exception as e:
             self._client.mark_unavailable()
-            return ToolResult(
-                output=f"MCP tool call failed: {e}",
-                is_error=True,
-            )
+            if isinstance(e, _NOT_SENT_ERRORS) and not remote_task_ids:
+                return ToolResult(output=f"MCP tool call failed: {e}", is_error=True)
+            return self._unknown_after_send(e, remote_task_ids)
 
         text = _extract_text(result.content)
         is_error = _compat_field(result, "is_error", "isError", False)
         return ToolResult(output=text, is_error=bool(is_error))
+
+    def _unknown_after_send(self, error: BaseException, task_ids: list[str]) -> ToolResult:
+        """The connection failed after the request left: the server may have run it."""
+
+        output = (
+            f"MCP tool call failed: {error}. The request had already been sent, so "
+            f"server '{self._server_name}' may have run it; its outcome is unknown. "
+            "Check the external state before calling it again."
+        )
+        if task_ids:
+            output += (
+                f" The server is running it as remote task {task_ids[-1]}; query it "
+                f"with {canonical_mcp_tool_name(self._server_name, 'task_status')}."
+            )
+        return ToolResult(output=output, is_error=True, outcome="unknown")
+
+    async def recover_operation(
+        self,
+        idempotency_key: str,
+        effect_ref: Mapping[str, Any] | None,
+    ) -> RecoveredResult | None:
+        """Ask the server about a call that ran as a remote task.
+
+        MCP has no standard way to look a call up by idempotency key, so only a
+        call that recorded its remote task id can be resolved.
+        """
+
+        del idempotency_key
+        task_id = effect_ref.get("mcp_task_id") if effect_ref else None
+        if not isinstance(task_id, str) or not task_id:
+            return None
+        status_tool = canonical_mcp_tool_name(self._server_name, "task_status")
+        try:
+            finished = await self._client.remote_task_outcome(task_id)
+        except Exception as exc:  # noqa: BLE001 - the server could not answer
+            return RecoveredResult(
+                content=(
+                    f"MewCode was interrupted while MCP tool '{self.name}' ran as remote "
+                    f"task {task_id}, and the server could not be asked about it "
+                    f"({exc}). It was not run again. Query the task with {status_tool} "
+                    "before calling the tool again."
+                ),
+                is_error=True,
+                notice=f"{self.name} · 远程任务 {task_id} 状态未知，需核实",
+                outcome="unknown",
+            )
+        if finished is None:
+            return RecoveredResult(
+                content=(
+                    f"MewCode was interrupted while MCP tool '{self.name}' ran as remote "
+                    f"task {task_id}. The task is still running on the server and was "
+                    f"not started again; query it with {status_tool}."
+                ),
+                is_error=True,
+                notice=f"{self.name} · 远程任务 {task_id} 仍在运行",
+                outcome="unknown",
+            )
+        is_error = bool(_compat_field(finished, "is_error", "isError", False))
+        return RecoveredResult(
+            content=(
+                f"[Recovered from MCP server '{self._server_name}': remote task "
+                f"{task_id} had {'failed' if is_error else 'completed'} before "
+                "MewCode was interrupted. It was not run again.]\n"
+                + _extract_text(finished.content)
+            ),
+            is_error=is_error,
+            notice=(
+                f"{self.name} · 已从服务器取回远程任务 {task_id} 的"
+                f"{'失败' if is_error else '完成'}结果"
+            ),
+        )
 
 
 class _RemoteTaskParams(BaseModel):

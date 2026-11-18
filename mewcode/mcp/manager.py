@@ -21,6 +21,7 @@ from mewcode.permissions.mcp_policy import (
 )
 from mewcode.sandbox import SandboxBackend, SandboxPolicy
 from mewcode.tools import ToolRegistry
+from mewcode.tools.base import Tool
 
 logger = logging.getLogger(__name__)
 
@@ -212,10 +213,10 @@ class MCPManager:
                     registered += 1
                     logger.info("Registered MCP tool: %s", wrapper.name)
                 if client.supports_task_tools is True:
-                    for task_tool in (
-                        MCPRemoteTaskStatusTool(name, client),
-                        MCPRemoteTaskCancelTool(name, client),
-                    ):
+                    task_tools: list[Tool] = [MCPRemoteTaskStatusTool(name, client)]
+                    if client.supports_task_cancel is True:
+                        task_tools.append(MCPRemoteTaskCancelTool(name, client))
+                    for task_tool in task_tools:
                         registry.register(task_tool)
                         logger.info(
                             "Registered MCP task control: %s", task_tool.name

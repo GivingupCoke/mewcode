@@ -56,6 +56,14 @@ class ToolRegistry:
             and name not in self._disabled
         ]
 
+    def all_deferred_tool_names(self) -> list[str]:
+        """Deferred tool names, including ones already discovered."""
+        return [
+            name
+            for name, tool in self._tools.items()
+            if getattr(tool, "should_defer", False) and name not in self._disabled
+        ]
+
     def search_deferred(
         self, query: str, max_results: int, protocol: str = "anthropic"
     ) -> list[dict[str, Any]]:
