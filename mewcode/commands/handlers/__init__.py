@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from mewcode.commands.handlers.goal import GOAL_COMMAND
 from mewcode.commands.handlers.clear import CLEAR_COMMAND
 from mewcode.commands.handlers.diff import DIFF_COMMAND
 from mewcode.commands.handlers.compact import COMPACT_COMMAND
@@ -19,6 +20,7 @@ from mewcode.commands.registry import CommandRegistry
 
 
 ALL_COMMANDS = [
+    GOAL_COMMAND,
     HELP_COMMAND,
     COMPACT_COMMAND,
     CLEAR_COMMAND,

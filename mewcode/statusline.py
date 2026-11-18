@@ -20,10 +20,10 @@ from mewcode.path_security import (
 from mewcode.locking import state_file_lock
 
 DEFAULT_STATUS_ITEMS = [
-    "model", "current-dir", "context-used", "permission-mode"
+    "model", "current-dir", "context-used", "permission-mode", "goal"
 ]
 ALL_STATUS_ITEMS = [
-    "model", "current-dir", "context-used", "permission-mode", "run-state", "permissions", "approval-mode"
+    "model", "current-dir", "context-used", "permission-mode", "goal", "run-state", "permissions", "approval-mode"
 ]
 VALID_STATUS_ITEMS = frozenset(ALL_STATUS_ITEMS)
 
@@ -268,11 +268,15 @@ class StatusLine:
             current_dir = "~" + current_dir[len(home):]
         percent = int(current / self.context_window * 100) if self.context_window else 0
         percent = max(0, min(100, percent))
+        goal = getattr(getattr(agent, "goal_store", None), "state", None)
+        from mewcode.runtime.goal import LABELS
+        goal_text = f"目标 {LABELS.get(goal.status, goal.status)}" if goal is not None else ""
         return {
             "model": self.model, "current-dir": current_dir,
             "context-used": f"Context {percent}% used", "run-state": self.run_state,
             "permissions": permissions, "approval-mode": approval,
             "permission-mode": permission_mode_label(mode),
+            "goal": goal_text,
         }
 
     def render(self, width: int | None = None) -> str:

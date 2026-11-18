@@ -9,7 +9,7 @@ from mewcode.conversation import ConversationManager
 
 
 DEFAULT_ITEMS = [
-    "model", "current-dir", "context-used", "permission-mode",
+    "model", "current-dir", "context-used", "permission-mode", "goal",
 ]
 LEGACY_ITEMS = [
     "model",
@@ -336,7 +336,7 @@ def test_statusline_narrow_priority_preserves_security_state_before_directory() 
 
     rendered = StatusLine(
         model="gpt-test",
-        current_dir="/home/user/projects/mewcode-line-terminal-ui",
+        current_dir=str(Path.home() / "projects" / "mewcode-line-terminal-ui"),
         permissions="Workspace",
         approval_mode="Ask for approval",
         items=["current-dir", "model", "context-used", "run-state", "permissions", "approval-mode"],
@@ -356,7 +356,7 @@ def test_statusline_true_narrow_width_keeps_complete_safety_fields(width: int) -
 
     rendered = StatusLine(
         model="gpt-test",
-        current_dir="/home/user/projects/mewcode-line-terminal-ui",
+        current_dir=str(Path.home() / "projects" / "mewcode-line-terminal-ui"),
         permissions="Workspace",
         approval_mode="Ask for approval",
         items=LEGACY_ITEMS,
