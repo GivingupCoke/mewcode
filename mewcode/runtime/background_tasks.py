@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,6 +15,9 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 DEFAULT_BACKGROUND_TASK_TIMEOUT = 30 * 60.0
+# Pass as ``timeout`` for a task whose lifetime is owned elsewhere (a teammate
+# lives until its team shuts it down), so the default limit never applies.
+NO_TIMEOUT = math.inf
 
 
 class TaskKind(str, Enum):
@@ -132,7 +136,8 @@ class BackgroundTaskSupervisor:
         async def _run() -> None:
             try:
                 assert record.timeout is not None
-                async with asyncio.timeout(record.timeout):
+                limit = None if math.isinf(record.timeout) else record.timeout
+                async with asyncio.timeout(limit):
                     record.result = await factory()
                 record.status = TaskStatus.COMPLETED
             except asyncio.CancelledError:

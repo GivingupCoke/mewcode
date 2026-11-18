@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -326,6 +327,52 @@ class HookEngine:
                 )
         return None
 
+    async def run_turn_end_hooks(self, ctx: HookContext) -> tuple[str, str] | None:
+        """Run ``turn_end`` hooks; return ``(hook_id, reason)`` if one blocks.
+
+        A synchronous hook blocks the end of the turn by printing
+        ``{"decision": "block", "reason": "..."}`` (the reason goes back to the
+        model as its next instruction), or, with ``reject: true``, by failing.
+        Asynchronous hooks run in the background and cannot block. Every
+        matching hook runs even after one has blocked.
+        """
+        blocked: tuple[str, str] | None = None
+        for hook in self.find_matching_hooks("turn_end", ctx):
+            if not self._claim_once(hook):
+                continue
+            hook.mark_executed()
+            if hook.async_exec:
+                context_snapshot = copy.deepcopy(ctx)
+                self.task_supervisor.start(
+                    lambda h=hook, c=context_snapshot: self._run_async(h, c),
+                    kind=TaskKind.HOOK,
+                    name=f"hook:turn_end:{hook.id}",
+                    owner=hook.id,
+                    key=f"hook:turn_end:{hook.id}",
+                )
+                continue
+            try:
+                result = await self._execute_action(hook, ctx)
+            except Exception as e:  # noqa: BLE001 - a broken hook never ends the turn early
+                log.warning("Hook '%s' execution error: %s", hook.id, e)
+                self._notifications.append(
+                    HookNotification(hook_id=hook.id, event="turn_end", output=str(e), success=False)
+                )
+                continue
+            self._notifications.append(
+                HookNotification(
+                    hook_id=hook.id, event="turn_end", output=result.output, success=result.success
+                )
+            )
+            if hook.action.type == "prompt" and result.success:
+                self._prompt_messages.append(result.output)
+            reason = _block_reason(result.output) if result.success else None
+            if reason is None and hook.reject and not result.success:
+                reason = result.output.strip() or f"turn_end hook '{hook.id}' rejected the end of the turn"
+            if reason is not None and blocked is None:
+                blocked = (hook.id, reason)
+        return blocked
+
     async def _execute_action(self, hook: Hook, ctx: HookContext) -> ActionResult:
         return await execute_action(
             hook.action,
@@ -360,3 +407,18 @@ class HookEngine:
         self, task_supervisor: BackgroundTaskSupervisor
     ) -> None:
         self.task_supervisor = task_supervisor
+
+
+def _block_reason(output: str) -> str | None:
+    """The reason of a ``{"decision": "block"}`` reply on the output's last line."""
+    lines = [line for line in output.strip().splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        reply = json.loads(lines[-1])
+    except ValueError:
+        return None
+    if not isinstance(reply, dict) or reply.get("decision") != "block":
+        return None
+    reason = reply.get("reason")
+    return reason.strip() if isinstance(reason, str) and reason.strip() else None

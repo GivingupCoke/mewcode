@@ -480,7 +480,7 @@ async def test_escape_only_cancels_foreground_and_exit_cleans_managed(tmp_path):
         await eventually(lambda: bool(manager.service_output(service.id)))
         await asyncio.sleep(0.1)
         ui = SimpleNamespace(
-            _turn_task=foreground, _active_tool_name="Bash", _cancel_turn_requested=False,
+            agent=None, _turn_task=foreground, _active_tool_name="Bash", _cancel_turn_requested=False,
             _stop_tool_status=lambda: None, _set_run_state=lambda _: None,
             _append_transcript=lambda *_: None,
         )

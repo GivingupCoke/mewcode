@@ -580,12 +580,15 @@ def test_plan_path_is_registered_with_permission_checker(tmp_path) -> None:
         work_dir=str(tmp_path),
     )
 
-    prompt = runtime._system_prompt()
+    announcement = "\n".join(
+        str(message.content) for message in runtime._drain_model_notifications()
+    )
     plan_path = runtime._get_plan_path()
 
     assert checker.plan_file_path == str(plan_path)
-    assert f"Plan file: {plan_path}" in prompt
-    assert "Plan mode" in prompt
+    assert f"Plan file: {plan_path}" in announcement
+    assert "Plan mode" in announcement
+    assert "Plan mode" not in runtime._system_prompt()
 
 
 @pytest.mark.asyncio
@@ -1038,8 +1041,46 @@ async def test_failed_model_call_does_not_resubmit_checkpointed_history() -> Non
     ] == ["call-1"]
 
 
+def _system_text(messages: Any) -> str:
+    return "\n".join(
+        str(message.content)
+        for message in messages
+        if isinstance(message, SystemMessage)
+    )
+
+
+def _human_texts(messages: Any) -> list[str]:
+    return [
+        str(message.content)
+        for message in messages
+        if isinstance(message, HumanMessage)
+    ]
+
+
+class _RecordingModel(_Model):
+    """Records every model call: (system prompt, non-system messages)."""
+
+    def __init__(self, replies: list[AIMessage] | None = None) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, list[Any]]] = []
+        self.replies = list(replies or [])
+
+    async def ainvoke(self, messages, **kwargs):
+        del kwargs
+        self.invocations += 1
+        self.calls.append(
+            (
+                _system_text(messages),
+                [m for m in messages if not isinstance(m, SystemMessage)],
+            )
+        )
+        if self.replies:
+            return self.replies.pop(0)
+        return AIMessage(content="done")
+
+
 @pytest.mark.asyncio
-async def test_skill_activation_updates_prompt_during_current_graph_run() -> None:
+async def test_skill_activated_by_a_tool_is_appended_not_pinned_to_system() -> None:
     sentinel = "ACTIVE_SKILL_SOP_SENTINEL"
 
     class _ActivateParams(BaseModel):
@@ -1060,30 +1101,15 @@ async def test_skill_activation_updates_prompt_during_current_graph_run() -> Non
             self.runtime.activate_skill("review-skill", sentinel)
             return ToolResult("activated")
 
-    class _PromptModel(_Model):
-        def __init__(self) -> None:
-            super().__init__()
-            self.second_prompt = ""
-
-        async def ainvoke(self, messages, **kwargs):
-            del kwargs
-            self.invocations += 1
-            if self.invocations == 1:
-                return AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"id": "activate", "name": "ActivateSkill", "args": {}}
-                    ],
-                )
-            self.second_prompt = "\n".join(
-                str(message.content)
-                for message in messages
-                if isinstance(message, SystemMessage)
-            )
-            return AIMessage(content="done")
-
     tool = _ActivateSkill()
-    model = _PromptModel()
+    model = _RecordingModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "activate", "name": "ActivateSkill", "args": {}}],
+            )
+        ]
+    )
     registry = ToolRegistry()
     registry.register(tool)
     runtime = LangChainRuntimeAgent(
@@ -1100,36 +1126,88 @@ async def test_skill_activation_updates_prompt_during_current_graph_run() -> Non
     events = [event async for event in runtime.run(conversation)]
 
     assert not any(isinstance(event, ErrorEvent) for event in events)
-    assert sentinel in model.second_prompt
+    (first_system, _), (second_system, second_messages) = model.calls
+    assert second_system == first_system
+    assert sentinel not in second_system
+    assert isinstance(second_messages[-2], ToolMessage)
+    assert isinstance(second_messages[-1], HumanMessage)
+    assert sentinel in str(second_messages[-1].content)
+    assert any(sentinel in m.content for m in conversation.history)
+    assert [r.name for r in runtime.recovery_state.snapshot_skills()] == [
+        "review-skill"
+    ]
 
 
 @pytest.mark.asyncio
-async def test_pending_hook_prompt_reaches_next_model_call_exactly_once() -> None:
-    sentinel = "TURN_END_HOOK_PROMPT_SENTINEL"
-
-    class _CapturePromptModel(_Model):
-        def __init__(self) -> None:
-            super().__init__()
-            self.system_prompts: list[str] = []
-
-        async def ainvoke(self, messages, **kwargs):
-            del kwargs
-            self.invocations += 1
-            self.system_prompts.append(
-                "\n".join(
-                    str(message.content)
-                    for message in messages
-                    if isinstance(message, SystemMessage)
-                )
-            )
-            return AIMessage(content="done")
-
-    hooks = HookEngine(authorization_required=False)
-    hooks._prompt_messages.append(sentinel)
-    model = _CapturePromptModel()
+async def test_skill_invoked_before_a_turn_follows_the_user_message() -> None:
+    sentinel = "SLASH_SKILL_SOP_SENTINEL"
+    model = _RecordingModel()
     runtime = LangChainRuntimeAgent(
         model=model,
         registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="slash-skill",
+    )
+    runtime.activate_skill("commit", sentinel)
+    conversation = ConversationManager()
+    conversation.add_user_message("/commit")
+
+    events = [event async for event in runtime.run(conversation)]
+
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    system, messages = model.calls[0]
+    assert sentinel not in system
+    assert _human_texts(messages)[0] == "/commit"
+    assert sentinel in _human_texts(messages)[1]
+
+
+def test_clearing_skills_drops_pending_skill_content() -> None:
+    model = _RecordingModel()
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="clear-skill",
+    )
+    runtime.activate_skill("commit", "SOP")
+    runtime.clear_active_skills()
+
+    assert runtime._drain_model_notifications() == []
+
+
+@pytest.mark.asyncio
+async def test_pending_hook_prompt_is_appended_once_and_kept() -> None:
+    sentinel = "TURN_END_HOOK_PROMPT_SENTINEL"
+    hooks = HookEngine(authorization_required=False)
+    hooks._prompt_messages.append(sentinel)
+    model = _RecordingModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call-1", "name": "Echo", "args": {}}],
+            )
+        ]
+    )
+
+    class _EchoParams(BaseModel):
+        pass
+
+    class _Echo(Tool):
+        name = "Echo"
+        description = "echo"
+        params_model = _EchoParams
+        category = "read"
+
+        async def execute(self, params: BaseModel) -> ToolResult:
+            return ToolResult("echo")
+
+    registry = ToolRegistry()
+    registry.register(_Echo())
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=registry,
         protocol="anthropic",
         hook_engine=hooks,
         checkpointer=InMemorySaver(),
@@ -1141,8 +1219,42 @@ async def test_pending_hook_prompt_reaches_next_model_call_exactly_once() -> Non
     events = [event async for event in runtime.run(conversation)]
 
     assert not any(isinstance(event, ErrorEvent) for event in events)
-    assert sum(prompt.count(sentinel) for prompt in model.system_prompts) == 1
+    (first_system, first_messages), (second_system, second_messages) = model.calls
+    assert second_system == first_system
+    assert sentinel not in first_system
+    assert sum(sentinel in text for text in _human_texts(first_messages)) == 1
+    assert sum(sentinel in text for text in _human_texts(second_messages)) == 1
     assert hooks.get_prompt_messages() == []
+
+
+@pytest.mark.asyncio
+async def test_pre_send_hook_prompt_reaches_the_same_model_call() -> None:
+    sentinel = "PRE_SEND_HOOK_PROMPT_SENTINEL"
+
+    class _PreSendPromptHooks(HookEngine):
+        async def run_hooks(self, event, ctx, *, force_sync=False):
+            if event == "pre_send" and sentinel not in self._prompt_messages:
+                self._prompt_messages.append(sentinel)
+            await super().run_hooks(event, ctx, force_sync=force_sync)
+
+    model = _RecordingModel()
+    runtime = LangChainRuntimeAgent(
+        model=model,
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        hook_engine=_PreSendPromptHooks(authorization_required=False),
+        checkpointer=InMemorySaver(),
+        session_id="pre-send-hook-prompt",
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("hello")
+
+    events = [event async for event in runtime.run(conversation)]
+
+    assert not any(isinstance(event, ErrorEvent) for event in events)
+    system, messages = model.calls[0]
+    assert sentinel not in system
+    assert any(sentinel in text for text in _human_texts(messages))
 
 
 @pytest.mark.asyncio
@@ -1612,6 +1724,138 @@ async def test_rewind_conversation_replaces_checkpoint_head() -> None:
     assert [message.content for message in conversation.history] == ["first", "answer-1"]
 
 
+def _rewind_runtime(session_id: str, replies: list[AIMessage] | None = None):
+    return LangChainRuntimeAgent(
+        model=_RecordingModel(replies),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id=session_id,
+    )
+
+
+async def _say(runtime: LangChainRuntimeAgent, conversation, text: str) -> None:
+    conversation.add_user_message(text)
+    _ = [event async for event in runtime.run(conversation)]
+
+
+async def _checkpoint_messages(runtime: LangChainRuntimeAgent) -> list[Any]:
+    graph = await runtime._ensure_graph()
+    snapshot = await graph.aget_state(runtime._config())
+    return list(snapshot.values.get("messages", []))
+
+
+def _index_of(conversation: ConversationManager, text: str) -> int:
+    return next(
+        index
+        for index, message in enumerate(conversation.history)
+        if message.role == "user" and message.content == text
+    )
+
+
+@pytest.mark.asyncio
+async def test_rewind_keeps_the_original_checkpoint_messages() -> None:
+    from mewcode.langgraph_runtime.state import RUNTIME_NOTIFICATION_MESSAGE_KEY
+
+    ordered = [
+        {"type": "text", "text": "before"},
+        {"type": "thinking", "thinking": "plan", "signature": "sig-1"},
+        {"type": "text", "text": "after"},
+    ]
+    runtime = _rewind_runtime(
+        "rewind-keeps-objects",
+        [AIMessage(content=ordered), AIMessage(content="answer-2")],
+    )
+    runtime.permission_mode = PermissionMode.PLAN
+    conversation = ConversationManager()
+    await _say(runtime, conversation, "first")
+    await _say(runtime, conversation, "second")
+    before = await _checkpoint_messages(runtime)
+    cut = next(
+        i for i, m in enumerate(before)
+        if isinstance(m, HumanMessage) and m.content == "second"
+    )
+
+    await runtime.rewind_conversation(conversation, _index_of(conversation, "second"))
+
+    after = await _checkpoint_messages(runtime)
+    assert after == before[:cut]
+    assert after[-1].content == ordered
+    assert any(
+        m.additional_kwargs.get(RUNTIME_NOTIFICATION_MESSAGE_KEY) for m in after
+    )
+    assert conversation.history[-1].content == "beforeafter"
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_rewind_past_plan_entry_reannounces_plan_mode() -> None:
+    runtime = _rewind_runtime("rewind-plan-entry")
+    conversation = ConversationManager()
+    await _say(runtime, conversation, "first")
+    runtime.permission_mode = PermissionMode.PLAN
+    await _say(runtime, conversation, "second")
+
+    await runtime.rewind_conversation(conversation, _index_of(conversation, "second"))
+
+    again = runtime._drain_model_notifications()
+    assert len(again) == 1
+    assert "Plan mode is active" in str(again[0].content)
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_rewind_past_plan_exit_reannounces_the_exit() -> None:
+    runtime = _rewind_runtime("rewind-plan-exit")
+    runtime.permission_mode = PermissionMode.PLAN
+    conversation = ConversationManager()
+    await _say(runtime, conversation, "first")
+    runtime.permission_mode = PermissionMode.DEFAULT
+    await _say(runtime, conversation, "second")
+
+    await runtime.rewind_conversation(conversation, _index_of(conversation, "second"))
+
+    again = runtime._drain_model_notifications()
+    assert len(again) == 1
+    assert "Plan mode has ended" in str(again[0].content)
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_rewind_keeping_the_plan_entry_does_not_repeat_it() -> None:
+    runtime = _rewind_runtime("rewind-plan-kept")
+    runtime.permission_mode = PermissionMode.PLAN
+    conversation = ConversationManager()
+    await _say(runtime, conversation, "first")
+    await _say(runtime, conversation, "second")
+
+    await runtime.rewind_conversation(conversation, _index_of(conversation, "second"))
+
+    assert runtime._drain_model_notifications() == []
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_rewind_falls_back_to_conversion_when_the_request_is_missing() -> None:
+    runtime = _rewind_runtime("rewind-fallback")
+    runtime.permission_mode = PermissionMode.PLAN
+    conversation = ConversationManager()
+    await _say(runtime, conversation, "first")
+    detached = ConversationManager()
+    detached.add_user_message("first")
+    detached.add_assistant_message("done")
+    detached.add_user_message("not in the checkpoint")
+
+    await runtime.rewind_conversation(detached, 2)
+
+    after = await _checkpoint_messages(runtime)
+    assert [m.text for m in after] == ["first", "done"]
+    again = runtime._drain_model_notifications()
+    assert len(again) == 1
+    assert "Plan mode is active" in str(again[0].content)
+    await runtime.close()
+
+
 @pytest.mark.asyncio
 async def test_run_auto_compacts_and_persists_compacted_history(monkeypatch) -> None:
     class _AnswerModel(_Model):
@@ -1720,10 +1964,13 @@ async def test_run_auto_compacts_before_later_model_call_in_same_graph_run(
     assert model.summary_calls == 1
     assert any(isinstance(event, CompactNotification) for event in events)
     assert any("MID-RUN SUMMARY" in item for item in model.requests[1])
-    assert not any("OLD_USER_0" in item for item in model.requests[1])
+    # 被摘要的旧轮次不再原样出现；用户原话由程序保留在摘要消息里。
+    assert not any("OLD_ASSISTANT_0" in item for item in model.requests[1])
     assert not any(
-        "OLD_USER_0" in str(message.content) for message in state["messages"]
+        "OLD_ASSISTANT_0" in str(message.content) for message in state["messages"]
     )
+    summary_items = [item for item in model.requests[1] if "MID-RUN SUMMARY" in item]
+    assert len(summary_items) == 1 and "OLD_USER_0_" in summary_items[0]
     assert [message.content for message in conversation.history] == [
         message.content for message in restored.history
     ]
@@ -1764,12 +2011,13 @@ async def test_max_iterations_counts_model_calls_instead_of_graph_steps() -> Non
     events = [event async for event in runtime.run(conversation)]
 
     errors = [event for event in events if isinstance(event, ErrorEvent)]
-    assert model.invocations == 50
+    # 50 counted calls, then one tool-free wrap-up whose tool call never runs.
+    assert model.invocations == 51
     assert calls == list(range(1, 51))
     assert len(errors) == 1
-    assert errors[0].message == "Agent reached maximum iterations (50 model calls)"
+    assert errors[0].message.startswith("Agent reached maximum iterations (50 model calls)\n")
     state = await runtime.get_state()
-    assert state["model_call_count"] == 50
+    assert state["model_call_count"] == 51
 
 
 @pytest.mark.asyncio
@@ -1797,10 +2045,11 @@ async def test_max_tokens_recovery_does_not_reset_model_call_limit() -> None:
 
     events = [event async for event in runtime.run(conversation)]
 
-    assert model.invocations == 1
-    assert [event.message for event in events if isinstance(event, ErrorEvent)] == [
-        "Agent reached maximum iterations (1 model calls)"
-    ]
+    # The limit allows one call plus the wrap-up; a further continuation is refused.
+    assert model.invocations == 2
+    messages = [event.message for event in events if isinstance(event, ErrorEvent)]
+    assert len(messages) == 1
+    assert messages[0].startswith("Agent reached maximum iterations (1 model calls)\n")
 
 
 @pytest.mark.asyncio
@@ -2042,3 +2291,255 @@ async def test_unresolvable_tilde_path_is_rejected_without_breaking_the_turn(
     assert not any(isinstance(event, ErrorEvent) for event in events)
     assert [call_id for call_id, _ in model.seen_tool_results] == ["call-1"]
     assert "permission check failed" in model.seen_tool_results[0][1]
+
+
+class _ReadParams(BaseModel):
+    file_path: str
+
+
+class _FakeReadFile(Tool):
+    name = "ReadFile"
+    description = "read"
+    params_model = _ReadParams
+    category = "read"
+
+    async def execute(self, params: _ReadParams) -> ToolResult:
+        return ToolResult(f"1\tcontents of {params.file_path}")
+
+
+class _TodoParams(BaseModel):
+    todos: list[dict[str, str]]
+
+
+class _FakeTodoWrite(Tool):
+    name = "TodoWrite"
+    description = "todo"
+    params_model = _TodoParams
+    category = "read"
+
+    async def execute(self, params: _TodoParams) -> ToolResult:
+        return ToolResult(f"Todo list updated ({len(params.todos)})")
+
+
+class _ReadAndTodoModel(_Model):
+    async def ainvoke(self, messages, **kwargs):
+        del messages, kwargs
+        self.invocations += 1
+        if self.invocations == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "read-1", "name": "ReadFile", "args": {"file_path": "src/app.py"}},
+                    {
+                        "id": "todo-1",
+                        "name": "TodoWrite",
+                        "args": {"todos": [{"content": "修复压缩", "status": "in_progress"}]},
+                    },
+                ],
+            )
+        return AIMessage(content="finished")
+
+
+@pytest.mark.asyncio
+async def test_read_and_todo_results_feed_recovery_state_and_survive_restart(tmp_path) -> None:
+    registry = ToolRegistry()
+    registry.register(_FakeReadFile())
+    registry.register(_FakeTodoWrite())
+    saver = InMemorySaver()
+    runtime = LangChainRuntimeAgent(
+        model=_ReadAndTodoModel(),
+        registry=registry,
+        protocol="anthropic",
+        checkpointer=saver,
+        session_id="recovery-session",
+        work_dir=str(tmp_path),
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("read and plan")
+
+    _ = [event async for event in runtime.run(conversation)]
+
+    files = runtime.recovery_state.snapshot_files(0)
+    assert [(r.path, r.content) for r in files] == [("src/app.py", "1\tcontents of src/app.py")]
+    assert runtime.recovery_state.snapshot_todos() == [
+        {"content": "修复压缩", "status": "in_progress"}
+    ]
+
+    restarted = LangChainRuntimeAgent(
+        model=_ReadAndTodoModel(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=saver,
+        session_id="recovery-session",
+        work_dir=str(tmp_path),
+    )
+    assert [r.path for r in restarted.recovery_state.snapshot_files(0)] == ["src/app.py"]
+    assert restarted.recovery_state.snapshot_todos() == [
+        {"content": "修复压缩", "status": "in_progress"}
+    ]
+
+    other = LangChainRuntimeAgent(
+        model=_ReadAndTodoModel(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=saver,
+        session_id="other-session",
+        work_dir=str(tmp_path),
+    )
+    assert other.recovery_state.snapshot_files(0) == []
+    await other.replace_session("recovery-session")
+    assert [r.path for r in other.recovery_state.snapshot_files(0)] == ["src/app.py"]
+
+
+@pytest.mark.asyncio
+async def test_failed_read_is_not_recorded_for_recovery(tmp_path) -> None:
+    class _FailingRead(_FakeReadFile):
+        async def execute(self, params: _ReadParams) -> ToolResult:
+            return ToolResult("permission denied", is_error=True)
+
+    registry = ToolRegistry()
+    registry.register(_FailingRead())
+    registry.register(_FakeTodoWrite())
+    runtime = LangChainRuntimeAgent(
+        model=_ReadAndTodoModel(),
+        registry=registry,
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="failed-read",
+        work_dir=str(tmp_path),
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("read")
+
+    _ = [event async for event in runtime.run(conversation)]
+
+    assert runtime.recovery_state.snapshot_files(0) == []
+
+
+@pytest.mark.asyncio
+async def test_compact_notification_arrives_before_frontend_history_is_replaced(
+    tmp_path,
+) -> None:
+    class _LoopModel(_Model):
+        async def ainvoke(self, messages, **kwargs):
+            del kwargs
+            if any("生成结构化摘要" in str(message.content) for message in messages):
+                return AIMessage(
+                    content="<summary>ORDER SUMMARY</summary>",
+                    response_metadata={"stop_reason": "end_turn"},
+                )
+            self.invocations += 1
+            if self.invocations == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": "order-call", "name": "Write", "args": {"value": 1}}],
+                    usage_metadata=_usage(input_tokens=8_000, output_tokens=100),
+                )
+            return AIMessage(content="done", usage_metadata=_usage(input_tokens=2_000))
+
+    registry = ToolRegistry()
+    registry.register(_Tool([]))
+    runtime = LangChainRuntimeAgent(
+        model=_LoopModel(),
+        registry=registry,
+        protocol="anthropic",
+        context_window=40_000,
+        checkpointer=InMemorySaver(),
+        session_id="order-compact",
+        work_dir=str(tmp_path),
+    )
+    conversation = ConversationManager()
+    for index in range(8):
+        conversation.history.extend([
+            Message(role="user", content=f"OLD_USER_{index}_" + "u" * 1_000),
+            Message(role="assistant", content=f"OLD_ASSISTANT_{index}_" + "a" * 1_000),
+        ])
+    conversation.add_user_message("perform the tool loop")
+
+    seen_at_notification: list[str] = []
+    async for event in runtime.run(conversation):
+        if isinstance(event, CompactNotification):
+            seen_at_notification = [message.content for message in conversation.history]
+
+    assert any(content.startswith("OLD_USER_0") for content in seen_at_notification)
+    assert not any(content.startswith("OLD_USER_0") for content in (m.content for m in conversation.history))
+
+
+@pytest.mark.asyncio
+async def test_runtime_passes_compact_ratio_to_auto_compaction(monkeypatch) -> None:
+    seen: list[float] = []
+
+    async def compact(conversation, *args, **kwargs):
+        del conversation, args
+        seen.append(kwargs.get("compact_ratio", 0.0))
+        return None
+
+    monkeypatch.setattr("mewcode.langgraph_runtime.agent.auto_compact", compact)
+
+    class _AnswerModel(_Model):
+        async def ainvoke(self, messages, **kwargs):
+            del messages, kwargs
+            return AIMessage(content="ok")
+
+    runtime = LangChainRuntimeAgent(
+        model=_AnswerModel(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="ratio-session",
+        compact_ratio=0.6,
+    )
+    conversation = ConversationManager()
+    conversation.add_user_message("hi")
+    _ = [event async for event in runtime.run(conversation)]
+    await runtime.manual_compact(conversation)
+
+    assert seen and all(value == 0.6 for value in seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", [True, False])
+async def test_auto_compaction_keeps_tail_objects_and_reannounces_plan_mode(
+    monkeypatch: pytest.MonkeyPatch, plan: bool
+) -> None:
+    import mewcode.langgraph_runtime.agent as agent_module
+    from mewcode.context.manager import build_compact_messages
+    from mewcode.permissions import PermissionMode
+
+    async def _fake_auto_compact(conversation, *args, **kwargs):
+        del args, kwargs
+        tail = list(conversation.history[-2:])
+        conversation.replace_history(build_compact_messages("SUMMARY") + tail)
+        return CompactEvent(
+            before_tokens=10,
+            boundary=CompactBoundary(summary="SUMMARY", keep=tail),
+        )
+
+    monkeypatch.setattr(agent_module, "auto_compact", _fake_auto_compact)
+    runtime = LangChainRuntimeAgent(
+        model=_RecordingModel(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        checkpointer=InMemorySaver(),
+        session_id="compact-keep-tail",
+    )
+    if plan:
+        runtime.permission_mode = PermissionMode.PLAN
+        runtime._drain_model_notifications()
+    messages = [
+        HumanMessage(content="old", id="h1"),
+        AIMessage(content="old answer", id="a1"),
+        HumanMessage(content="recent", id="h2"),
+        AIMessage(content=[{"type": "text", "text": "recent answer"}], id="a2"),
+    ]
+
+    compaction = await runtime._compact_before_model(messages)
+
+    assert compaction is not None and compaction.messages is not None
+    replacement = list(compaction.messages)
+    assert "SUMMARY" in str(replacement[0].content)
+    assert replacement[1] is messages[2]
+    assert replacement[2] is messages[3]
+    reminders = [m for m in replacement[3:] if "Plan mode is active" in str(m.content)]
+    assert len(reminders) == (1 if plan else 0)
+    assert runtime._drain_model_notifications() == []

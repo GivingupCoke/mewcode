@@ -18,31 +18,40 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, TextIO
+from typing import Any, Callable, Iterator, TextIO, cast
 
 from mewcode.commands import CommandContext, CommandRegistry, parse_command
 from mewcode.commands.handlers import register_all_commands
 from mewcode.conversation import ConversationManager
+from mewcode.memory.session_recorder import SessionLogRecorder
+from mewcode.memory.session_recorder import session_log_keys as _session_log_keys
 from mewcode.permissions import PermissionMode
 from mewcode.permissions.modes import permission_mode_label
 from mewcode.runtime.agent_protocol import RuntimeAgent
+from mewcode.runtime.turn_evidence import turn_evidence_notice
 from mewcode.runtime.events import (
     AskUserEvent,
+    GoalEvent,
+    ThinkingText,
     CompactNotification,
     ErrorEvent,
     HookEvent,
     LoopComplete,
+    TurnEvidenceEvent,
     PermissionRequest,
     PermissionResponse,
+    LoopGuardWarning,
     PlanApprovalRequest,
     RetryEvent,
     StreamText,
     ToolActivityEvent,
     ToolResultEvent,
     ToolUseEvent,
+    loop_guard_notice,
+    PermissionAnswer,
 )
 from mewcode.tools.base import ToolExecutionContext
-from mewcode.terminal_approval import ApprovalPanel
+from mewcode.terminal_approval import FEEDBACK_PROMPT, ApprovalPanel
 from mewcode.terminal_permissions import MODE_OPTIONS, PermissionModePicker
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -243,9 +252,43 @@ def _create_prompt_application(
     working_text: Callable[[], str] | None = None,
     approval_getter: Callable[[], ApprovalPanel | None] | None = None,
     on_approval: Callable[[PermissionResponse], None] | None = None,
+    on_internal_error: Callable[[BaseException, str], None] | None = None,
 ) -> tuple[Any, Any, Any]:
-    """Construct the line editor with only the custom composer and menu layout."""
+    """Construct the line editor with only the custom composer and menu layout.
+
+    Key handlers and render callbacks are guarded: an exception escaping them
+    reaches prompt_toolkit, which stops the interface at "Press ENTER to
+    continue", and a failing render callback fails again on every redraw.
+    """
     _register_terminal_newline_sequences()
+
+    def report(error: BaseException, where: str) -> None:
+        if on_internal_error is None:
+            log.error("Terminal %s failed", where, exc_info=error)
+            return
+        try:
+            on_internal_error(error, where)
+        except Exception:
+            log.exception("Reporting a terminal error failed")
+
+    def guarded(function: Any, fallback: Any, where: str) -> Any:
+        if not callable(function):
+            return function
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return function(*args, **kwargs)
+            except Exception as error:
+                report(error, where)
+                return fallback
+
+        return call
+
+    statusline = guarded(statusline, "", "status line")
+    working_text = guarded(working_text, "", "working indicator")
+    streaming_text = guarded(streaming_text, "", "streaming text")
+    picker_preview = guarded(picker_preview, "", "picker preview")
+    prompt = guarded(prompt, "❯ ", "prompt")
     from prompt_toolkit.application import Application, get_app
     from prompt_toolkit.application.current import get_app_session
     from prompt_toolkit.buffer import Buffer
@@ -266,6 +309,8 @@ def _create_prompt_application(
     def on_text_changed(buffer) -> None:
         menu.update(buffer.document.text)
         get_app().invalidate()
+
+    on_text_changed = guarded(on_text_changed, None, "slash command menu")
 
     def accept(buffer: Any) -> bool:
         if buffer.text.strip():
@@ -314,6 +359,7 @@ def _create_prompt_application(
     def menu_height() -> int:
         return min(len(menu.visible_candidates), available_menu_rows())
 
+    render_menu = guarded(render_menu, [], "slash command menu")
     menu_control = FormattedTextControl(render_menu, focusable=False)
     menu_window = ConditionalContainer(
         Window(menu_control, height=menu_height, wrap_lines=False),
@@ -343,6 +389,8 @@ def _create_prompt_application(
         fragments.append(("dim", "Preview: " + preview))
         return fragments
 
+    render_picker = guarded(render_picker, [], "picker")
+
     picker_active = Condition(
         lambda: picker_getter is not None
         and picker_getter() is not None
@@ -353,6 +401,8 @@ def _create_prompt_application(
     def approval_details() -> list[str]:
         panel = approval_getter() if approval_getter else None
         return panel.details(get_app().output.get_size().columns) if panel else []
+
+    approval_details = guarded(approval_details, [], "approval panel")
 
     def approval_height() -> int:
         panel = approval_getter() if approval_getter else None
@@ -366,6 +416,8 @@ def _create_prompt_application(
     def approval_options() -> Any:
         panel = approval_getter() if approval_getter else None
         return panel.options() if panel else []
+
+    approval_options = guarded(approval_options, [], "approval panel")
 
     def approval_options_height() -> int:
         panel = approval_getter() if approval_getter else None
@@ -462,9 +514,21 @@ def _create_prompt_application(
 
     menu_active = Condition(lambda: menu.active)
     menu_bindings = KeyBindings()
+
+    def bind(*keys: Any, **kwargs: Any) -> Callable[[Any], Any]:
+        def register(handler: Any) -> Any:
+            def guarded_handler(event: Any) -> None:
+                try:
+                    handler(event)
+                except Exception as error:
+                    report(error, f"key {keys[0]}")
+
+            return menu_bindings.add(*keys, **kwargs)(guarded_handler)
+
+        return register
     if approval_getter is not None:
-        for approval_key in ("up", "down", "enter", "escape", "y", "s", "a", "n", "Y", "S", "A", "N", "1", "2", "3", "4", "pageup", "pagedown", "c-c", "c-d"):
-            @menu_bindings.add(approval_key, filter=approval_active, eager=True)
+        for approval_key in ("up", "down", "enter", "escape", "y", "s", "a", "n", "t", "Y", "S", "A", "N", "T", "1", "2", "3", "4", "5", "pageup", "pagedown", "c-c", "c-d"):
+            @bind(approval_key, filter=approval_active, eager=True)
             def _approval_key(event, key=approval_key) -> None:
                 panel = approval_getter()
                 if panel is None:
@@ -491,21 +555,21 @@ def _create_prompt_application(
                 event.app.exit(result=result)
 
     for key_name, picker_key in (("up", "up"), ("down", "down"), ("left", "left"), ("right", "right"), ("space", "space"), ("escape", "escape"), ("enter", "enter")):
-        @menu_bindings.add(key_name, filter=picker_active, eager=True)
+        @bind(key_name, filter=picker_active, eager=True)
         def _picker_binding(event, bound_key=picker_key) -> None:
             dispatch_picker_key(bound_key, event)
 
-    @menu_bindings.add("c-m", filter=picker_active, eager=True)
+    @bind("c-m", filter=picker_active, eager=True)
     def _picker_return(event) -> None:
         dispatch_picker_key("enter", event)
 
     # Keep c-j/LF as a terminal newline compatibility fallback. Kitty keyboard
     # protocol Shift+Enter is mapped to the same handler when emitted.
-    @menu_bindings.add("c-j", filter=~approval_active & ~picker_active, eager=True)
+    @bind("c-j", filter=~approval_active & ~picker_active, eager=True)
     def _insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
 
-    @menu_bindings.add(
+    @bind(
         "escape",
         filter=Condition(
             lambda: cancel_enabled is not None and cancel_enabled()
@@ -517,28 +581,28 @@ def _create_prompt_application(
             on_cancel()
         event.app.invalidate()
 
-    @menu_bindings.add("enter", filter=~menu_active & ~picker_active & ~approval_active, eager=True)
+    @bind("enter", filter=~menu_active & ~picker_active & ~approval_active, eager=True)
     def _submit_composer(event) -> None:
         event.current_buffer.validate_and_handle()
 
-    @menu_bindings.add("up", filter=menu_active & ~approval_active & ~picker_active, eager=True)
+    @bind("up", filter=menu_active & ~approval_active & ~picker_active, eager=True)
     def _menu_up(event) -> None:
         menu.move(-1)
         event.app.invalidate()
 
-    @menu_bindings.add("down", filter=menu_active & ~approval_active & ~picker_active, eager=True)
+    @bind("down", filter=menu_active & ~approval_active & ~picker_active, eager=True)
     def _menu_down(event) -> None:
         menu.move(1)
         event.app.invalidate()
 
-    @menu_bindings.add("tab", filter=menu_active & ~approval_active & ~picker_active, eager=True)
+    @bind("tab", filter=menu_active & ~approval_active & ~picker_active, eager=True)
     def _menu_complete(event) -> None:
         value = menu.complete()
         if value is not None:
             event.current_buffer.text = value
             event.current_buffer.cursor_position = len(value)
 
-    @menu_bindings.add("enter", filter=menu_active & ~picker_active & ~approval_active, eager=True)
+    @bind("enter", filter=menu_active & ~picker_active & ~approval_active, eager=True)
     def _menu_accept(event) -> None:
         value = menu.complete()
         if value is not None:
@@ -662,6 +726,10 @@ class _LineInput:
         self._input_enabled = True
         self._streaming_text = ""
         self._pending_submissions: deque[str] = deque()
+        self.on_background_submit: Callable[[str], bool] | None = None
+        # Shows a one-line notice for an internal error; the details go to the log.
+        self.on_internal_error: Callable[[str], None] | None = None
+        self._reported_errors: set[tuple[str, str]] = set()
         from prompt_toolkit.history import InMemoryHistory
 
         self._history = InMemoryHistory()
@@ -738,6 +806,7 @@ class _LineInput:
                 working_text=self.working_text,
                 approval_getter=lambda: self._approval,
                 on_approval=self._resolve_approval,
+                on_internal_error=self._report_internal_error,
             )
         self._current_label = prompt.rstrip()
         if self._application_task is None:
@@ -745,17 +814,65 @@ class _LineInput:
         return self._application, self._buffer
 
     async def _run_application(self) -> None:
-        with _keyboard_enhancement(self._application.output):
-            await self._application.run_async(pre_run=self.pre_run)
+        # prompt_toolkit's handler would catch every unhandled exception of the
+        # shared event loop (background tasks, callbacks) and stop the
+        # interface at "Press ENTER to continue"; report them instead.
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(self._handle_loop_exception)
+        try:
+            with _keyboard_enhancement(self._application.output):
+                await self._application.run_async(
+                    pre_run=self.pre_run, set_exception_handler=False
+                )
+        finally:
+            if loop.get_exception_handler() == self._handle_loop_exception:
+                loop.set_exception_handler(previous)
+
+    def _handle_loop_exception(
+        self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+    ) -> None:
+        del loop
+        error = context.get("exception")
+        if isinstance(error, BaseException):
+            self._report_internal_error(error, str(context.get("message") or "event loop"))
+        else:
+            log.error("Terminal event loop error: %s", context.get("message"))
+
+    def _report_internal_error(self, error: BaseException, where: str) -> None:
+        """Log ``error`` with its traceback; show the same error only once."""
+        log.error("Terminal %s failed", where, exc_info=error)
+        key = (type(error).__name__, str(error))
+        if key in self._reported_errors:
+            return
+        self._reported_errors.add(key)
+        if self.on_internal_error is None:
+            return
+        try:
+            self.on_internal_error(
+                f"内部错误（{where}）：{type(error).__name__}: {error}。界面可以继续使用，详情已写入日志。"
+            )
+        except Exception:
+            log.exception("Showing a terminal error failed")
 
     def _resolve_input(self, value: str) -> None:
         self._buffer.text = ""
         if self._application is not None:
             self._application.invalidate()
+        if self.on_background_submit is not None and self.on_background_submit(value):
+            return
         if self._input_future is not None and not self._input_future.done():
             self._input_future.set_result(value)
         else:
             self._pending_submissions.append(value)
+
+    def restore_draft(self, text: str) -> None:
+        """Put ``text`` back into the editor, e.g. after it could not be sent."""
+        self._buffer.text = text
+        if hasattr(self._buffer, "cursor_position"):
+            self._buffer.cursor_position = len(text)
+        if self._application is not None:
+            self._application.invalidate()
 
     def _resolve_picker(self, value: object) -> None:
         if self._picker_future is not None and not self._picker_future.done():
@@ -765,7 +882,9 @@ class _LineInput:
         if self._approval_future is not None and not self._approval_future.done():
             self._approval_future.set_result(response)
 
-    async def approve(self, request: PermissionRequest, directory: str) -> PermissionResponse:
+    async def approve(
+        self, request: PermissionRequest, directory: str
+    ) -> PermissionResponse | PermissionAnswer:
         panel = ApprovalPanel(request, directory)
         if self.input_fn is not input:
             self.transcript.append(None, "需要批准操作\n" + "\n".join(panel.details(80)))
@@ -773,7 +892,8 @@ class _LineInput:
             answer = await self.read(f"允许？[{shortcuts}]")
             normalized = answer.strip().lower() if answer is not None else "n"
             normalized = {"yes": "y", "session": "s", "always": "a", "no": "n"}.get(normalized, normalized)
-            return panel.answer(normalized) or PermissionResponse.DENY
+            response = panel.answer(normalized) or PermissionResponse.DENY
+            return await self._with_feedback(panel, response)
         application, _buffer = self._get_application("❯")
         self._approval = panel
         future = asyncio.get_running_loop().create_future()
@@ -781,12 +901,22 @@ class _LineInput:
         application.layout.focus(getattr(application, "approval_control"))
         application.invalidate()
         try:
-            return await future
+            response = await future
         finally:
             self._approval_future = None
             self._approval = None
             application.layout.focus(self._buffer)
             application.invalidate()
+        return await self._with_feedback(panel, response)
+
+    async def _with_feedback(
+        self, panel: ApprovalPanel, response: PermissionResponse
+    ) -> PermissionResponse | PermissionAnswer:
+        if not panel.wants_feedback:
+            return response
+        text = await self.read(FEEDBACK_PROMPT)
+        feedback = (text or "").strip()
+        return PermissionAnswer(response, feedback) if feedback else response
 
     async def start(self) -> None:
         if self.input_fn is input:
@@ -906,6 +1036,9 @@ class LineTerminalRunner:
             ),
         )
         self.session = session
+        self._session_log = SessionLogRecorder(
+            lambda: self.session, notify=lambda text: self.add_system_message(text)
+        )
         self.session_manager = session_manager
         self.memory_manager = memory_manager
         self.mcp_manager = mcp_manager
@@ -921,6 +1054,7 @@ class LineTerminalRunner:
         self._pending_user_message: str | None = None
         self._turn_active = False
         self._stream_active = False
+        self._thinking_active = False
         self._live_stream_text = ""
         self._cancel_turn_requested = False
         self._run_state = "Ready"
@@ -928,6 +1062,9 @@ class LineTerminalRunner:
         self._output_worker_task: asyncio.Task | None = None
         self._notification_task: asyncio.Task[None] | None = None
         self._turn_task: asyncio.Task[None] | None = None
+        self._running_command: str | None = None
+        self.input.on_background_submit = self._accept_running_input_safely
+        self.input.on_internal_error = self.add_system_message
         self._tool_status_task: asyncio.Task[None] | None = None
         self._active_tool_name = ""
         self._active_tool_started = 0.0
@@ -1024,12 +1161,76 @@ class LineTerminalRunner:
             self.input._application.invalidate()
 
     def _cancel_active_turn(self) -> None:
+        # Cancel first: pausing the goal writes a file and may fail, and Esc
+        # must stop the turn regardless. Nothing runs between the two steps.
         task = self._turn_task
         if task is not None and not task.done():
             self._cancel_turn_requested = True
             task.cancel()
             self._stop_tool_status()
             self._set_run_state("Ready")
+        goal = getattr(self.agent, "goal_store", None)
+        if goal is not None:
+            try:
+                goal.pause("用户取消当前一轮")
+            except Exception as error:
+                log.exception("Could not pause the goal after cancelling the turn")
+                self.add_system_message(
+                    f"当前一轮已取消，但目标没能暂停：{error}。可以用 /goal pause 再试。"
+                )
+
+    def _accept_running_input_safely(self, text: str) -> bool:
+        """Route input typed during a turn without letting a failure escape.
+
+        This runs inside a key binding; an exception there stops the whole
+        interface at prompt_toolkit's "Press ENTER to continue".
+        """
+        try:
+            return self._accept_running_input(text)
+        except Exception as error:
+            log.exception("Input typed during a turn could not be handled")
+            self.input.restore_draft(text)
+            self.add_system_message(f"这条输入没有送达：{error}。内容已放回输入框。")
+            return True
+
+    def _accept_running_input(self, text: str) -> bool:
+        """The application keeps its editor active while the model is working.
+
+        Tool questions and approval feedback still own their input future.
+        No second reader competes with those prompts.
+        """
+        if self._run_state in {"Approval required", "Input required"}:
+            return False
+        if self._running_command is not None:
+            command, self._running_command = self._running_command, None
+            if text.strip().lower() in {"y", "yes", "是"}:
+                self._cancel_active_turn()
+                future = self.input._input_future
+                if future is not None and not future.done():
+                    future.set_result(command)
+                else:
+                    self.input._pending_submissions.appendleft(command)
+            self.input._current_label = "❯"
+            return True
+        if not self._turn_active:
+            return False
+        text = text.strip()
+        if not text:
+            return True
+        goal = getattr(self.agent, "goal_store", None)
+        if text in {"/goal pause", "/goal status"} and goal is not None:
+            if text.endswith("pause"):
+                goal.pause()
+            self.add_system_message(goal.describe())
+        elif text.startswith("/"):
+            self._running_command = text
+            self.input._current_label = "取消本轮并执行命令？[y/N]"
+            self.add_system_message(f"取消当前一轮并执行 {text}？输入 y 确认，其他输入表示继续当前一轮。")
+        else:
+            self.agent.steer(text)
+            self._append_transcript(None, f"❯ {text}")
+            self.add_system_message("已收到补充要求，将在下一次模型调用前送入。")
+        return True
 
     def _start_tool_status(self, tool_name: str) -> None:
         now = time.monotonic()
@@ -1227,6 +1428,7 @@ class LineTerminalRunner:
         from mewcode.filehistory import rebind_session_file_runtime
 
         self.session = session
+        self._session_log.reset()
         runtime = rebind_session_file_runtime(
             agent=self.agent,
             registry=self.agent.registry,
@@ -1249,6 +1451,7 @@ class LineTerminalRunner:
 
     def _set_conversation(self, conversation: ConversationManager) -> None:
         self._conversation = conversation
+        self._log_checkpoint_tail(conversation)
         self._tool_records.clear()
         self._pending_tools.clear()
         for message in conversation.history:
@@ -1262,6 +1465,38 @@ class LineTerminalRunner:
         for record in self._pending_tools.values():
             record.state = "未完成"
         self._pending_tools.clear()
+
+    def _log_checkpoint_tail(self, conversation: ConversationManager) -> None:
+        """Log what a restored checkpoint has after the session log ends.
+
+        The log is written at the end of each turn, so a process that died
+        mid-turn left that turn's model calls, and the results recovery later
+        filled in, only in the checkpoint. Messages after the last one the log
+        already has are appended in checkpoint order. A log that matches no
+        message (older logs without ids) is left alone rather than duplicated.
+        """
+        if self.session is None or not conversation.history:
+            return
+        read_records = getattr(self.session, "read_records", None)
+        if not callable(read_records):
+            return
+        logged: set[str] = set()
+        records = cast(list[Any], read_records())
+        for record in records:
+            if record.tool_use_id and record.type.value == "tool_result":
+                logged.add(f"tool-result:{record.tool_use_id}")
+            elif record.message_id:
+                logged.add(f"message:{record.message_id}")
+        anchor = None
+        for position, message in enumerate(conversation.history):
+            if _session_log_keys(message) & logged:
+                anchor = position
+        if anchor is None:
+            return
+        persisted_ids: set[str] = set(logged)
+        for message in conversation.history[: anchor + 1]:
+            persisted_ids |= _session_log_keys(message)
+        self._persist_new_messages(conversation, persisted_ids)
 
     async def _resume_interrupted_session(
         self, conversation: ConversationManager
@@ -1368,13 +1603,36 @@ class LineTerminalRunner:
     ) -> None:
         from mewcode.conversation import Message
 
+        # Turns run for team notifications have no text; only a user turn may
+        # reopen a team plan that paused after repeated failed reviews.
+        team_manager = getattr(self.agent, "_team_manager", None)
+        mark_turn_source = getattr(team_manager, "mark_turn_source", None)
+        if callable(mark_turn_source):
+            mark_turn_source(user=bool(text))
+
+        # Results for calls a dead process left unanswered go into the history
+        # (and the log) before this request, matching the checkpoint order.
+        reconcile = getattr(self.agent, "reconcile_interrupted_tool_calls", None)
+        if callable(reconcile):
+            try:
+                recovered = await cast(Any, reconcile)(conversation)
+            except Exception:  # noqa: BLE001 - the run below reports checkpoint errors
+                log.warning("Recovering interrupted tool calls failed", exc_info=True)
+                recovered = []
+            self._session_log.unlogged_keys |= {f"tool-result:{call_id}" for call_id in recovered}
+        persisted_ids: set[str] = set()
+        for message in conversation.history:
+            persisted_ids |= _session_log_keys(message)
+        persisted_ids -= self._session_log.unlogged_keys
+        # Earlier messages that failed to log go first, keeping the log in order.
+        self._persist_new_messages(conversation, persisted_ids)
         if text:
             self._append_transcript(None, f"❯ {text}")
             user_message = Message(role="user", content=text)
-            conversation.add_user_message(text)
-            if self.session is not None:
-                self.session.append(user_message)
-        persisted_ids = {id(message) for message in conversation.history}
+            # One id for the conversation, the checkpoint and the session log,
+            # so a /rewind marker can name this request exactly.
+            conversation.add_user_message(text, message_id=user_message.message_id)
+            self._append_to_session_log(user_message, persisted_ids)
 
         self._turn_active = True
         self._turn_task = asyncio.current_task()
@@ -1383,7 +1641,17 @@ class LineTerminalRunner:
         try:
             self._cancel_turn_requested = False
             async for event in self.agent.run(conversation):
-                if isinstance(event, StreamText):
+                if isinstance(event, ThinkingText):
+                    if not self._thinking_active:
+                        self._finish_stream()
+                        self._append_transcript(None, "思考：")
+                        self._thinking_active = True
+                    self._stream_transcript(event.text)
+                    self._stream_active = True
+                elif isinstance(event, StreamText):
+                    if self._thinking_active:
+                        self._finish_stream()
+                        self._thinking_active = False
                     self._stream_transcript(event.text)
                     self._stream_active = True
                 elif isinstance(event, ToolUseEvent):
@@ -1419,11 +1687,24 @@ class LineTerminalRunner:
                 elif isinstance(event, RetryEvent):
                     self._finish_stream()
                     self._append_transcript(None, f"retry: {event.reason}")
+                elif isinstance(event, LoopGuardWarning):
+                    self._finish_stream()
+                    self._append_transcript(None, loop_guard_notice(event))
                 elif isinstance(event, ErrorEvent):
                     self._finish_stream()
                     self._append_transcript("error", event.message)
+                elif isinstance(event, GoalEvent):
+                    if event.status != "active":
+                        self._finish_stream()
+                        self._append_transcript(None, event.message)
                 elif isinstance(event, CompactNotification):
                     self._finish_stream()
+                    self._record_compaction(conversation, persisted_ids, event)
+                elif isinstance(event, TurnEvidenceEvent):
+                    self._finish_stream()
+                    notice = turn_evidence_notice(event)
+                    if notice:
+                        self._append_transcript(None, notice)
                 elif isinstance(event, LoopComplete):
                     self._finish_stream()
                     self._persist_new_messages(conversation, persisted_ids)
@@ -1479,17 +1760,20 @@ class LineTerminalRunner:
             await self._run_turn_locked("", conversation)
             return True
 
-    def _persist_new_messages(self, conversation, persisted_ids: set[int]) -> None:
-        if self.session is None:
-            return
-        for message in conversation.history:
-            if id(message) in persisted_ids:
-                continue
-            if message.role == "user" and message.content.startswith("<system-reminder>"):
-                persisted_ids.add(id(message))
-                continue
-            self.session.append(message)
-            persisted_ids.add(id(message))
+    def _persist_new_messages(self, conversation, persisted_ids: set[str]) -> None:
+        """Append messages not yet in the session log (see SessionLogRecorder)."""
+        self._session_log.persist_new(conversation, persisted_ids)
+
+    def _append_to_session_log(self, message, persisted_ids: set[str]) -> bool:
+        return self._session_log.append(message, persisted_ids)
+
+    def _record_compaction(
+        self,
+        conversation,
+        persisted_ids: set[str],
+        event: CompactNotification,
+    ) -> None:
+        self._session_log.record_compaction(conversation, persisted_ids, event)
 
     @staticmethod
     def _tool_summary(record: _ToolDisplayRecord) -> str:
@@ -1574,7 +1858,9 @@ class LineTerminalRunner:
             f"输出:\n{record.output or '(无输出)'}"
         )
 
-    async def _permission(self, request: PermissionRequest) -> PermissionResponse:
+    async def _permission(
+        self, request: PermissionRequest
+    ) -> PermissionResponse | PermissionAnswer:
         self._finish_stream()
         if self._live_surface_active:
             await self.drain_output()

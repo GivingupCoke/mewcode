@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import asyncio
 import io
 from types import SimpleNamespace
@@ -66,7 +67,7 @@ def test_streaming_text_is_written_before_the_turn_finishes() -> None:
 
 def test_welcome_card_has_compact_project_and_model_lines() -> None:
     rendered = render_welcome(
-        "/home/user/projects/mewcode-line-terminal-ui",
+        str(Path.home() / "projects" / "mewcode-line-terminal-ui"),
         "deepseek-v4-flash",
         "default",
     )

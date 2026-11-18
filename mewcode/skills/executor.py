@@ -11,6 +11,7 @@ from mewcode.runtime.events import (
     ErrorEvent,
     LoopComplete,
     PermissionRequest,
+    PermissionAnswer,
     PermissionResponse,
     PlanApprovalRequest,
     StreamText,
@@ -51,6 +52,15 @@ def filter_tool_registry(
         if getattr(tool, "is_system_tool", False) and filtered.get(tool.name) is None:
             filtered.register(tool)
 
+    if filtered.get("Bash") is not None:
+        from mewcode.agents.tool_filter import BASH_COMPANION_TOOLS
+
+        # A Bash command still running after its yield needs these.
+        for name in BASH_COMPANION_TOOLS:
+            companion = registry.get(name)
+            if companion is not None and filtered.get(name) is None:
+                filtered.register(companion)
+
     return filtered
 
 
@@ -68,9 +78,8 @@ class SkillExecutor:
 
     def execute_inline(self, skill: SkillDef, args: str) -> None:
         prompt = substitute_arguments(skill.prompt_body, args)
+        # The agent queues the content and records it for compaction recovery.
         self.agent.activate_skill(skill.name, prompt)
-        if getattr(self.agent, "recovery_state", None) is not None:
-            self.agent.recovery_state.record_skill_invocation(skill.name, prompt)
 
 
     async def execute_fork(
@@ -124,9 +133,19 @@ class SkillExecutor:
             max_iterations=self.agent.max_iterations,
             permission_checker=fork_checker,
             context_window=self.agent.context_window,
+            compact_ratio=getattr(self.agent, "compact_ratio", 0.0),
+            loop_guard=getattr(self.agent, "loop_guard", None),
+            budget=getattr(self.agent, "budget", None),
             hook_engine=child_hook_engine,
             task_supervisor=getattr(self.agent, "task_supervisor", None),
         )
+        from mewcode.runtime.trace import AgentTrace
+
+        parent_trace = getattr(self.agent, "trace", None)
+        if isinstance(parent_trace, AgentTrace):
+            fork_agent.trace = parent_trace.child(
+                fork_agent.agent_id, f"skill:{skill.name}"
+            )
 
         result_parts: list[str] = []
         status = "completed"
@@ -162,7 +181,7 @@ class SkillExecutor:
                 PermissionResponse.ALLOW
                 if getattr(agent, "permission_mode", None)
                 is PermissionMode.DONT_ASK
-                else PermissionResponse.DENY
+                else PermissionAnswer(PermissionResponse.DENY, unattended=True)
             )
         elif isinstance(event, AskUserEvent):
             response = {}

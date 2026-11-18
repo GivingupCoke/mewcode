@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import mewcode.agents.task_manager as task_manager_module
 from mewcode.agents.task_manager import TaskManager
 from mewcode.hooks import Action, Hook, HookContext, HookEngine
 from mewcode.runtime.background_tasks import (
+    NO_TIMEOUT,
     BackgroundTaskSupervisor,
     TaskKind,
     TaskStatus,
@@ -300,6 +302,61 @@ class TestBackgroundTaskIntegration:
         assert task.result == "Task was cancelled"
         assert [item.id for item in manager.poll_completed()] == [task_id]
         agent.close.assert_awaited_once_with(status="cancelled")
+
+    @pytest.mark.asyncio
+    async def test_no_timeout_task_outlives_the_default_timeout(self) -> None:
+        supervisor = BackgroundTaskSupervisor(default_timeout=0.01)
+        release = asyncio.Event()
+
+        async def wait_for_release() -> str:
+            await release.wait()
+            return "released"
+
+        record = supervisor.start(
+            wait_for_release,
+            kind=TaskKind.TEAMMATE,
+            name="long-lived",
+            timeout=NO_TIMEOUT,
+        )
+        await asyncio.sleep(0.05)
+        assert record.status is TaskStatus.RUNNING
+
+        release.set()
+        await supervisor.wait(record.id)
+        assert record.status is TaskStatus.COMPLETED
+        assert record.result == "released"
+
+    @pytest.mark.asyncio
+    async def test_teammate_waiting_for_messages_outlives_the_default_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A teammate stays alive between turns, polling its mailbox. Its whole
+        # life used to run under the 30-minute default, so a team older than
+        # that lost every teammate while their tasks stayed in progress.
+        monkeypatch.setattr(task_manager_module, "TEAM_MAILBOX_POLL_INTERVAL", 0.005)
+        supervisor = BackgroundTaskSupervisor(default_timeout=0.02)
+        mailbox = MagicMock()
+        mailbox.consume.return_value = []
+        team_manager = MagicMock()
+        team_manager.get_mailbox.return_value = mailbox
+        agent = MagicMock()
+        agent.agent_id = "worker-agent-7"
+        agent.team_name = "team-one"
+        agent._team_manager = team_manager
+        agent.total_input_tokens = 0
+        agent.total_output_tokens = 0
+        agent.close = AsyncMock()
+        agent.run_to_completion = AsyncMock(return_value="done")
+        manager = TaskManager(task_supervisor=supervisor)
+
+        task_id = manager.launch(agent, "finish work", name="worker")
+        await asyncio.sleep(0.1)
+
+        assert supervisor.get(task_id).status is TaskStatus.RUNNING
+        assert manager.get(task_id).status == "running"
+        team_manager.on_teammate_stopped.assert_not_called()
+        assert supervisor.cancel(task_id)
+        await supervisor.wait(task_id)
 
     @pytest.mark.asyncio
     async def test_team_task_completion_uses_team_lifecycle_event(self) -> None:

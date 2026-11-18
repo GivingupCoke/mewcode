@@ -141,7 +141,7 @@ class AgentLoader:
                     tools=meta.get("tools", []),
                     disallowed_tools=meta.get("disallowedTools", []),
                     model=str(meta.get("model", "inherit")),
-                    max_turns=meta.get("maxTurns", 50),
+                    max_turns=meta.get("maxTurns"),
                     permission_mode=str(meta.get("permissionMode", "default")),
                     background=bool(meta.get("background", False)),
                     file_path=None,

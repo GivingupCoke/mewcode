@@ -112,6 +112,7 @@ USING_TOOLS_SECTION = PromptSection(
    - Reserve Bash exclusively for system commands and operations that require shell execution
  - You can call multiple tools in a single response. If tools are independent of each other, call them all in parallel for maximum efficiency. Only call tools sequentially when one depends on the result of another.
  - When running multiple independent Bash commands, make separate parallel tool calls rather than chaining with &&.
+ - A Bash command still running after a few seconds returns its output so far and a task_id and keeps running. Do not start it again: wait for its exit code with ProcessOutput (process_id, wait_seconds up to 300), or stop it with ProcessStop.
  - Use the Agent tool to delegate complex, multi-step tasks to specialized sub-agents.
  - When the user asks multiple agents to collaborate, form a team, or needs agents to communicate with each other, use TeamCreate to create a team, then spawn teammates with the Agent tool's team_name parameter. Teammates are long-running and communicate via SendMessage, unlike regular sub-agents which block and return inline.
  - For a task with three or more distinct steps, track it with TodoWrite: list the steps, mark one in_progress before starting it, and mark it completed as soon as it is done; add or split steps when you learn more. Skip it for simple tasks and for answering questions.
@@ -186,13 +187,19 @@ Write the plan to the plan file when it is complete. Keep it concise and readabl
 Then call ExitPlanMode at the end of your turn. The user may approve it, or keep planning and send feedback; on feedback, revise the plan file, ask again if needed, and call ExitPlanMode again. Do not use TodoWrite in plan mode; it is for tracking execution after approval."""
 
 
-def build_plan_mode_reminder(plan_path: str) -> str:
-    """Return the plan mode section of the system prompt.
+PLAN_MODE_EXIT_NOTICE = (
+    "Plan mode has ended. You may now edit files and run commands as the "
+    "current permission mode allows; the plan mode restrictions above no "
+    "longer apply."
+)
 
-    The text depends only on the plan path, so it stays byte-identical for
-    the whole plan mode session: no turn counter and no "file exists yet"
-    state, either of which would change the system prompt and invalidate
-    the provider's cached prefix.
+
+def build_plan_mode_reminder(plan_path: str) -> str:
+    """Return the Plan mode instructions appended when Plan mode starts.
+
+    They go into the conversation, not the system prompt, so entering or
+    leaving Plan mode never rewrites the provider's cached prefix. The text
+    depends only on the plan path.
     """
     return _PLAN_MODE_FULL_REMINDER.format(plan_path=plan_path)
 
@@ -202,7 +209,6 @@ def build_plan_mode_reminder(plan_path: str) -> str:
 # ---------------------------------------------------------------------------
 
 def build_system_prompt(
-    hook_prompts: list[str] | None = None,
     coordinator_mode: bool = False,
     agent_catalog: list[tuple[str, str]] | None = None,
     custom_instructions: str = "",
@@ -237,17 +243,11 @@ def build_system_prompt(
     if memory_section:
         b.add(PromptSection(name="Memory", priority=95, content=memory_section))
 
-    result = b.build()
-
-    if hook_prompts:
-        result += "\n\n# Hook Injected Context\n" + "\n".join(hook_prompts)
-
-    return result
+    return b.build()
 
 
 def build_environment_context(
     work_dir: str,
-    active_skills: dict[str, str] | None = None,
     skill_catalog: str = "",
     agent_catalog: str = "",
 ) -> str:
@@ -267,12 +267,5 @@ def build_environment_context(
     if skill_catalog:
         parts.append("")
         parts.append(skill_catalog)
-
-    if active_skills:
-        parts.append("")
-        parts.append("## Active Skills")
-        for name, sop in active_skills.items():
-            parts.append(f"\n### Skill: {name}\n")
-            parts.append(sop)
 
     return "\n".join(parts)

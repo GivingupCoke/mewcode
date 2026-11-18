@@ -22,8 +22,8 @@ from mewcode.sandbox import (
     terminate_process_tree,
 )
 from mewcode.sandbox.executor import (
-    IO_DRAIN_TIMEOUT, close_process_status, notify_process_activity,
-    process_root_returncode, wait_process_tree_exit,
+    IO_DRAIN_TIMEOUT, MAX_PROCESS_OUTPUT_BYTES, close_process_status,
+    notify_process_activity, process_root_returncode, wait_process_tree_exit,
 )
 from mewcode.sandbox.output_logs import OutputCapture, OutputLogStore
 from mewcode.runtime.services import DetachedService, ServiceStore
@@ -76,6 +76,30 @@ class ManagedProcessTask:
     _owner_exited: bool = field(default=False, repr=False, compare=False)
     _cancel_waiters: int = field(default=0, repr=False, compare=False)
     _cancel_confirmed: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    # Bytes each stream produced so far, the last bytes of each stream, and
+    # how far ProcessOutput has already shown them.
+    _total: dict[str, int] = field(
+        default_factory=lambda: {"stdout": 0, "stderr": 0}, repr=False, compare=False
+    )
+    _tail: dict[str, bytearray] = field(
+        default_factory=lambda: {"stdout": bytearray(), "stderr": bytearray()},
+        repr=False, compare=False,
+    )
+    _shown: dict[str, int] = field(
+        default_factory=lambda: {"stdout": 0, "stderr": 0}, repr=False, compare=False
+    )
+    # The first bytes of output, kept like a foreground command keeps them,
+    # when the task started as a foreground command that may finish in time.
+    _head: dict[str, bytearray] | None = field(default=None, repr=False, compare=False)
+    _head_truncated: bool = field(default=False, repr=False, compare=False)
+    # The activity callback stops once the foreground call hands the task over.
+    _report_activity: bool = field(default=True, repr=False, compare=False)
+
+    @property
+    def head_output(self) -> tuple[bytes, bytes, bool]:
+        """stdout, stderr and whether they were cut at the foreground limit."""
+        head = self._head or {"stdout": b"", "stderr": b""}
+        return bytes(head["stdout"]), bytes(head["stderr"]), self._head_truncated
 
 
 class ProcessTaskManager:
@@ -119,6 +143,41 @@ class ProcessTaskManager:
     def list_tasks(self) -> list[ManagedProcessTask]:
         return list(self._tasks.values())
 
+    def forget(self, task_id: str) -> None:
+        """Drop the record of a finished task whose result was already returned."""
+        record = self._tasks.get(task_id)
+        if record is not None and record.status is not ProcessTaskStatus.RUNNING:
+            watcher = record._watcher
+            if watcher is None or watcher.done():
+                self._tasks.pop(task_id, None)
+
+    async def wait(self, task_id: str, timeout: float) -> bool:
+        """Wait until the task's output is final, at most ``timeout`` seconds.
+
+        True when it finished. Cancelling the wait leaves the task running.
+        """
+        record = self._tasks.get(task_id)
+        if record is None:
+            return True
+        watcher = record._watcher
+        if watcher is None:
+            return record.status is not ProcessTaskStatus.RUNNING
+        if not watcher.done():
+            await asyncio.wait({watcher}, timeout=max(timeout, 0.0))
+        return watcher.done()
+
+    def read_new(self, task_id: str, stream: str) -> tuple[str, int]:
+        """Output not shown yet, and how many earlier unshown bytes are gone."""
+        record = self._tasks[task_id]
+        total, shown = record._total[stream], record._shown[stream]
+        tail = record._tail[stream]
+        new = total - shown
+        record._shown[stream] = total
+        if new <= 0:
+            return "", 0
+        kept = bytes(tail[-new:]) if new <= len(tail) else bytes(tail)
+        return kept.decode(errors="replace"), new - len(kept)
+
     async def start_managed(
         self,
         argv: Sequence[str],
@@ -129,12 +188,14 @@ class ProcessTaskManager:
         cwd: str | Path,
         env: Mapping[str, str],
         activity_callback: ActivityCallback | None = None,
+        keep_head: bool = False,
     ) -> ManagedProcessTask:
         if self._closing:
             raise RuntimeError("managed process supervisor is shutting down")
         record = ManagedProcessTask(
             id=uuid.uuid4().hex[:12], name=name, command=command,
             cwd=str(Path(cwd).resolve()),
+            _head={"stdout": bytearray(), "stderr": bytearray()} if keep_head else None,
         )
         self._tasks[record.id] = record
         if isinstance(self._executor, SandboxExecutor):
@@ -351,11 +412,20 @@ class ProcessTaskManager:
             record.last_activity_at = datetime.now(UTC)
             if record._output_capture is not None:
                 record._output_capture.write(target, chunk)
+            record._total[target] += len(chunk)
+            tail = record._tail[target]
+            tail += chunk
+            del tail[: max(0, len(tail) - self.max_output_bytes)]
+            if record._head is not None:
+                retained = sum(len(part) for part in record._head.values())
+                kept = chunk[: max(0, MAX_PROCESS_OUTPUT_BYTES - retained)]
+                record._head[target] += kept
+                record._head_truncated = record._head_truncated or len(kept) != len(chunk)
             text = chunk.decode(errors="replace")
             current = getattr(record, target) + text
             encoded = current.encode(errors="replace")[-self.max_output_bytes :]
             setattr(record, target, encoded.decode(errors="replace"))
-            if activity_callback is not None:
+            if activity_callback is not None and record._report_activity:
                 if not await notify_process_activity(activity_callback, text.rstrip()):
                     activity_callback = None
 

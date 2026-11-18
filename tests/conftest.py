@@ -57,3 +57,7 @@ def fake_process_ownership(monkeypatch):
     monkeypatch.setattr("mewcode.sandbox.executor.spawn_process", spawn)
     monkeypatch.setattr("mewcode.sandbox.executor.wait_process_tree_exit", lambda process, **_: process.wait())
     monkeypatch.setattr("mewcode.sandbox.executor.terminate_process_tree", AsyncMock(return_value=True))
+    # Bash commands without a timeout run as managed tasks, which import these.
+    monkeypatch.setattr("mewcode.runtime.process_tasks.wait_process_tree_exit", lambda process, **_: process.wait())
+    monkeypatch.setattr("mewcode.runtime.process_tasks.terminate_process_tree", AsyncMock(return_value=True))
+    monkeypatch.setattr("mewcode.runtime.process_tasks.close_process_status", lambda process: None)

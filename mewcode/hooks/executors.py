@@ -77,6 +77,11 @@ async def execute_command(
                     "file_path": ctx.file_path,
                     "message": ctx.message,
                     "error": ctx.error,
+                    **(
+                        {"evidence": ctx.evidence, "stop_hook_active": ctx.stop_hook_active}
+                        if ctx.evidence is not None
+                        else {}
+                    ),
                 },
                 ensure_ascii=True,
                 allow_nan=False,

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
+    from mewcode.runtime.tool_journal import RecoveredResult
     from mewcode.sandbox import SandboxPolicy
 
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".tox", ".mypy_cache"}
@@ -26,6 +27,11 @@ ParamsT = TypeVar("ParamsT", bound=BaseModel)
 class ToolResult:
     output: str
     is_error: bool = False
+    # Process exit code of a command tool; None for tools that run no process.
+    exit_code: int | None = None
+    # "unknown" when the tool cannot tell whether it finished (a command that
+    # timed out and was killed); None means is_error says it all.
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +249,23 @@ class Tool(ABC, Generic[ParamsT]):
     ) -> ToolResult:
         del context
         return await self.execute(params)
+
+    async def recover_operation(
+        self,
+        idempotency_key: str,
+        effect_ref: Mapping[str, Any] | None,
+    ) -> RecoveredResult | None:
+        """Ask the receiver what an interrupted call of this tool did.
+
+        Called after a restart for a call whose outcome the journal does not
+        know. *effect_ref* is what the call recorded before its effect (None if
+        it recorded nothing). Return the actual outcome when the receiver can
+        prove it, or None to keep reporting the outcome as unknown. It must not
+        repeat the operation.
+        """
+
+        del idempotency_key, effect_ref
+        return None
 
 
 # --- 流式事件 ---

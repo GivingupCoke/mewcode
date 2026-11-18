@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from mewcode.runtime.process_tasks import ProcessTaskManager, ProcessTaskStatus
+from mewcode.runtime.process_tasks import (
+    ManagedProcessTask,
+    ProcessTaskManager,
+    ProcessTaskStatus,
+)
 from mewcode.sandbox.policy import SandboxMode
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
@@ -16,9 +21,27 @@ class ListParams(BaseModel):
     process_id: str | None = Field(default=None, description="Optional task/service ID to inspect; omit to list.")
 
 
+MAX_WAIT_SECONDS = 300
+
+
 class OutputParams(BaseModel):
     process_id: str = Field(min_length=1, description="Managed task or independent service ID.")
-    stream: Literal["stdout", "stderr"] = Field(default="stdout", description="Output stream to read: stdout or stderr.")
+    wait_seconds: int = Field(
+        default=0,
+        ge=0,
+        le=MAX_WAIT_SECONDS,
+        description=(
+            "Wait up to this many seconds for a running managed task to finish "
+            f"(at most {MAX_WAIT_SECONDS}); returns as soon as it exits."
+        ),
+    )
+    stream: Literal["stdout", "stderr"] | None = Field(
+        default=None,
+        description=(
+            "Omit to get a managed task's status, exit code and the output since the "
+            "last read; stdout or stderr returns the last 64 KiB of that stream."
+        ),
+    )
 
 
 class StopParams(BaseModel):
@@ -77,7 +100,12 @@ class ProcessList(Tool[ListParams]):
 
 class ProcessOutput(Tool[OutputParams]):
     name = "ProcessOutput"
-    description = "Read the last 64 KiB of stdout or stderr for a managed task or independent service."
+    description = (
+        "Wait for and read a managed task or independent service. For a managed task "
+        "(including a Bash command still running after its yield), returns its status, "
+        "its exit code once finished and the output since the last read; use "
+        "wait_seconds to wait for it instead of calling repeatedly."
+    )
     category = "read"
     params_model = OutputParams
     is_concurrency_safe = True
@@ -94,13 +122,50 @@ class ProcessOutput(Tool[OutputParams]):
             if record is None or not permitted(record, context):
                 return ToolResult(output="Process not found in this workspace", is_error=True)
             managed = self.manager.get(params.process_id)
-            output = getattr(managed, params.stream) if managed else self.manager.service_output(params.process_id, params.stream)
+            if managed is not None and params.wait_seconds:
+                await self.manager.wait(managed.id, params.wait_seconds)
+            if managed is not None and params.stream is None:
+                return self._progress(managed)
+            stream = params.stream or "stdout"
+            output = getattr(managed, stream) if managed else self.manager.service_output(params.process_id, stream)
             detail = record.get("log_error") or record.get("cleanup_error")
             if detail:
                 output += f"\n[Process diagnostic: {detail}]"
             return ToolResult(output=output or "(no output)")
         except (OSError, ValueError) as exc:
             return ToolResult(output=f"Cannot read process output: {exc}", is_error=True)
+
+    def _progress(self, task: ManagedProcessTask) -> ToolResult:
+        from mewcode.tools.bash import RUNNING, new_output_parts
+
+        stdout, skipped_out = self.manager.read_new(task.id, "stdout")
+        stderr, skipped_err = self.manager.read_new(task.id, "stderr")
+        end = task.finished_at or datetime.now(UTC)
+        elapsed = max(0, round((end - task.started_at).total_seconds()))
+        running = task.status is ProcessTaskStatus.RUNNING
+        if running:
+            # The elapsed time also keeps repeated waits from looking identical.
+            header = f"Status: running for {elapsed}s (task_id={task.id})"
+        elif task.status is ProcessTaskStatus.CANCELLED or task.returncode is None:
+            header = f"Status: stopped after {elapsed}s; its result is unconfirmed"
+        else:
+            header = f"Status: exited with code {task.returncode} after {elapsed}s"
+        parts = [header] + new_output_parts(
+            stdout, stderr, skipped_out + skipped_err, task,
+            label="(new)", empty="(no new output)",
+        )
+        detail = task.log_error or task.cleanup_error
+        if detail:
+            parts.append(f"[Process diagnostic: {detail}]")
+        if running:
+            return ToolResult(output="\n".join(parts), outcome=RUNNING)
+        if task.status is ProcessTaskStatus.CANCELLED or task.returncode is None:
+            return ToolResult(output="\n".join(parts), is_error=True, outcome="unknown")
+        return ToolResult(
+            output="\n".join(parts),
+            is_error=task.returncode != 0,
+            exit_code=task.returncode,
+        )
 
 
 class ProcessStop(Tool[StopParams]):

@@ -809,10 +809,20 @@ async def test_bash_routes_authorized_process_through_sandbox_executor(
 ) -> None:
     calls: list[tuple[tuple[str, ...], object]] = []
 
-    class RecordingExecutor:
-        async def run(self, argv, *, policy, cwd, env, timeout):
+    from mewcode.sandbox import SandboxExecutor
+
+    class RecordingExecutor(SandboxExecutor):
+        async def run(self, argv, *, policy, cwd, env, timeout, **kwargs):
             calls.append((tuple(argv), policy))
             return ProcessResult(stdout=b"sandboxed", stderr=b"", returncode=0)
+
+        async def start(self, argv, *, policy, cwd, env):
+            calls.append((tuple(argv), policy))
+            # Run a harmless stand-in instead of the sandbox backend.
+            return await SandboxExecutor().start(
+                ["printf", "sandboxed"], policy=SandboxPolicy.unrestricted(tmp_path),
+                cwd=cwd, env={"PATH": os.environ.get("PATH", "")},
+            )
 
     manager = SandboxManager(
         tmp_path,

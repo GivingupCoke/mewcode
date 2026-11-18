@@ -31,7 +31,11 @@ def _provider_config(home: Path, *, split_config) -> None:
 
 
 def _write_user_providers(
-    home: Path, providers: list[dict[str, Any]], *, split_config
+    home: Path,
+    providers: list[dict[str, Any]],
+    *,
+    split_config,
+    user_config: dict[str, Any] | None = None,
 ) -> None:
     path = home / ".mewcode" / "config.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -45,6 +49,7 @@ def _write_user_providers(
                     "required": True,
                     "network_access": False,
                 },
+                **(user_config or {}),
             },
             sort_keys=False,
         ),
@@ -69,12 +74,15 @@ def _load_trusted_project(
     project_config: dict[str, Any],
     *,
     local_config: dict[str, Any] | None = None,
+    user_config: dict[str, Any] | None = None,
     split_config,
 ):
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
-    _write_user_providers(home, user_providers, split_config=split_config)
+    _write_user_providers(
+        home, user_providers, split_config=split_config, user_config=user_config
+    )
     _write_project_config(project, project_config)
     if local_config is not None:
         _write_project_config(project, local_config, local=True)
@@ -230,8 +238,48 @@ def test_project_cannot_raise_user_max_iterations(
             monkeypatch,
             [_user_provider("primary", "user-model")],
             {"max_iterations": 500},
+            user_config={"max_iterations": 50},
             split_config=split_config,
         )
+
+
+def test_project_cannot_remove_a_user_max_iterations_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
+) -> None:
+    with pytest.raises(ConfigError, match="max_iterations"):
+        _load_trusted_project(
+            tmp_path,
+            monkeypatch,
+            [_user_provider("primary", "user-model")],
+            {"max_iterations": None},
+            user_config={"max_iterations": 50},
+            split_config=split_config,
+        )
+
+
+def test_main_agent_max_iterations_defaults_to_unlimited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
+) -> None:
+    home = tmp_path / "home"
+    _provider_config(home, split_config=split_config)
+    monkeypatch.setattr("mewcode.config.Path.home", lambda: home)
+
+    assert load_config(path=home / ".mewcode" / "config.yaml").max_iterations is None
+
+
+def test_user_can_turn_off_max_iterations_with_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, split_config
+) -> None:
+    config = _load_trusted_project(
+        tmp_path,
+        monkeypatch,
+        [_user_provider("primary", "user-model")],
+        {"max_iterations": None},
+        user_config={"max_iterations": None},
+        split_config=split_config,
+    )
+
+    assert config.max_iterations is None
 
 
 def test_project_local_max_iterations_overrides_shared_within_user_limit(

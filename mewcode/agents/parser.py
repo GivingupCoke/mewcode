@@ -29,12 +29,18 @@ class AgentDef:
     tools: list[str] = field(default_factory=list)
     disallowed_tools: list[str] = field(default_factory=list)
     model: str = "inherit"
-    max_turns: int = 50
+    # None inherits the parent agent's model-call limit.
+    max_turns: int | None = None
     permission_mode: str = "default"
     background: bool = False
     isolation: str = ""
     file_path: Path | None = None
     source: str = "builtin"
+
+    def iteration_limit(self, inherited: int | None) -> int | None:
+        """This role's model-call limit: its own maxTurns, else the parent's."""
+
+        return self.max_turns if self.max_turns is not None else inherited
 
 
 def parse_frontmatter(raw: str) -> tuple[dict, str]:
@@ -116,7 +122,7 @@ def parse_agent_file(path: Path, *, security_root: Path | None = None) -> AgentD
         tools=meta.get("tools", []),
         disallowed_tools=meta.get("disallowedTools", []),
         model=str(meta.get("model", "inherit")),
-        max_turns=meta.get("maxTurns", 50),
+        max_turns=meta.get("maxTurns"),
         permission_mode=str(meta.get("permissionMode", "default")),
         background=bool(meta.get("background", False)),
         isolation=str(meta.get("isolation", "")),

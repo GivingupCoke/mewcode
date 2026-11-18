@@ -113,10 +113,12 @@ async def test_runtime_emits_usage_with_cache_reads_for_each_model_call() -> Non
     events = [event async for event in runtime.run(conversation)]
 
     # input_tokens excludes cached tokens, matching the rest of MewCode.
-    assert [event for event in events if isinstance(event, ModelUsageEvent)] == [
-        ModelUsageEvent(input_tokens=200, output_tokens=20, cache_read=800, cache_creation=0),
-        ModelUsageEvent(input_tokens=100, output_tokens=5, cache_read=1100, cache_creation=0),
-    ]
+    usage = [event for event in events if isinstance(event, ModelUsageEvent)]
+    assert [
+        (e.input_tokens, e.output_tokens, e.cache_read, e.cache_creation) for e in usage
+    ] == [(200, 20, 800, 0), (100, 5, 1100, 0)]
+    # Each call also carries its measured wall time.
+    assert all(isinstance(e.duration_ms, int) and e.duration_ms >= 0 for e in usage)
 
 
 @pytest.mark.asyncio
@@ -227,14 +229,17 @@ def _write_user_config(home: Path, split_config) -> None:
     )
 
 
-def test_cli_rejects_events_jsonl_without_prompt(
+def test_cli_accepts_events_jsonl_without_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, *, split_config
 ) -> None:
+    # Interactive sessions can write a trace too; the flag is no longer -p only.
     import mewcode.__main__ as entrypoint
 
     home = tmp_path / "home"
     _write_user_config(home, split_config)
     monkeypatch.setenv("HOME", str(home))
+    # A relative trace path must resolve inside the test directory.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         sys, "argv", ["mewcode", "-C", str(tmp_path), "--events-jsonl", "run.jsonl"]
     )
@@ -242,8 +247,9 @@ def test_cli_rejects_events_jsonl_without_prompt(
     with pytest.raises(SystemExit) as exited:
         entrypoint.main()
 
-    assert exited.value.code == 2
-    assert "-p" in capsys.readouterr().err
+    # The launch stops later (no terminal or sandbox here), not at argument parsing.
+    assert exited.value.code != 2
+    assert "requires -p" not in capsys.readouterr().err
 
 
 def test_cli_writes_events_relative_to_launch_directory(
@@ -269,10 +275,11 @@ def test_cli_writes_events_relative_to_launch_directory(
 
     async def _fake_run_to_completion(self, task, conversation=None,
                                       event_callback=None, event_sink=None):
-        del self, task, conversation, event_callback
-        assert event_sink is not None
-        event_sink(ModelUsageEvent(input_tokens=10, output_tokens=2,
-                                   cache_read=90, cache_creation=0))
+        del task, conversation, event_callback, event_sink
+        # The -p log is written through the Agent's own trace.
+        assert self.trace is not None
+        self.trace.emit(ModelUsageEvent(input_tokens=10, output_tokens=2,
+                                        cache_read=90, cache_creation=0))
         return "done"
 
     monkeypatch.setattr(LangChainRuntimeAgent, "run_to_completion", _fake_run_to_completion)
@@ -280,7 +287,9 @@ def test_cli_writes_events_relative_to_launch_directory(
     entrypoint.main()
 
     lines = _read_lines(launch_dir / "out" / "run.jsonl")
-    assert [line["type"] for line in lines] == ["run_start", "model_call", "run_end"]
+    assert [line["type"] for line in lines] == [
+        "run_start", "agent_start", "model_call", "run_end"
+    ]
     assert lines[0]["model"] == "test-model"
     assert lines[0]["workspace"] == str(workspace.resolve())
     assert lines[-1]["status"] == "ok"

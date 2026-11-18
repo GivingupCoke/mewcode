@@ -6,6 +6,10 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 from langchain.agents.middleware import AgentState
 
 RUNTIME_NOTIFICATION_MESSAGE_KEY = "mewcode_runtime_notification"
+# Set on Plan mode notices: True when entering, False when leaving.
+PLAN_MODE_MESSAGE_KEY = "mewcode_plan_mode"
+# Set on Skill list notices: the complete list the notice announced.
+SKILL_CATALOG_MESSAGE_KEY = "mewcode_skill_catalog"
 
 
 class ToolExecutionEvent(TypedDict):
@@ -35,12 +39,16 @@ class PreparedToolCall(TypedDict):
     input_payload: dict[str, Any]
     batch_index: int
     execution_context: dict[str, Any] | None
+    # Set for approvals: when the request was made and, for a push, the commit.
+    approval_binding: NotRequired[dict[str, Any]]
 
 
 class MewCodeState(AgentState[Any]):
     """Persistent state owned by the LangGraph runtime."""
 
     model_call_count: int
+    # Tokens of this request's model calls, cache reads at a tenth.
+    request_tokens: int
     tool_events: Annotated[list[ToolExecutionEvent], operator.add]
     prepared_calls: dict[str, PreparedToolCall]
     prepared_batch_id: str

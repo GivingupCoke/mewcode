@@ -256,9 +256,11 @@ def test_anthropic_clients_keep_per_phase_stream_timeouts() -> None:
     for client in (chat_model._client, chat_model._async_client):
         timeout = client.timeout
         assert isinstance(timeout, anthropic.Timeout)
+        # read bounds the silence between two reads (stream_idle_timeout,
+        # 600 s by default), not the length of the stream.
         assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (
             10.0,
-            None,
+            600.0,
             30.0,
             30.0,
         )

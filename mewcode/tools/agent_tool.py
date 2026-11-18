@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mewcode.hooks import load_project_hooks
 from mewcode.memory.instructions import load_instructions
 from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
+from mewcode.runtime.trace import AgentTrace
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
@@ -103,7 +104,8 @@ class AgentToolParams(BaseModel):
         default=None,
         description=(
             "Existing team name when creating a persistent teammate (create the team "
-            "with TeamCreate first). Teammates can communicate through SendMessage; "
+            "with TeamCreate first). Teammates take their work from the team task "
+            "board and can communicate through SendMessage; "
             "their process or pane placement depends on the configured team backend. "
             "When omitted, create a regular one-shot sub-agent."
         ),
@@ -119,12 +121,31 @@ PERMISSION_MODE_MAP = {
 
 TEAMMATE_ADDENDUM = (
     "\n\nIMPORTANT: You are running as an agent in a team.\n"
-    "Just writing a response in text is not visible to others\n"
-    "on your team - you MUST use the SendMessage tool.\n"
-    "The user interacts primarily with the team lead.\n"
-    "Your work is coordinated through the task system\n"
-    "and teammate messaging.\n\n"
-    "You are working in an isolated Git worktree. "
+    "The user interacts primarily with the team lead. Your final answer at the\n"
+    "end of each turn is delivered to the lead automatically; other teammates\n"
+    "only see what you send them with the SendMessage tool.\n"
+    "Your work is coordinated through the team task board: when a task is\n"
+    "assigned to you, TaskClaim it, do it, then TaskUpdate it to 'completed',\n"
+    "or to 'failed' with the reason in error. Check TaskList for other tasks\n"
+    "assigned to you before going idle."
+)
+
+# Shown to the lead when it spawns a teammate: reports arrive between turns.
+TEAMMATE_SPAWNED_NOTE = (
+    "Its reports reach you automatically and wake you up. Once the work is "
+    "handed out, end your turn; do not sleep or poll TaskList to wait."
+)
+
+SHARED_WORKSPACE_ADDENDUM = (
+    "\n\nYou share the project directory with the team lead and the other\n"
+    "teammates: their edits are visible to you immediately and yours to them.\n"
+    "Change only the files your task is about (its write scope, when the task\n"
+    "lists one). If an edit is refused because the file changed since you read\n"
+    "it, another teammate edited it: read it again and build on their change."
+)
+
+WORKTREE_ADDENDUM = (
+    "\n\nYou are working in an isolated Git worktree. "
     "All file paths you use MUST be relative to your current working directory. "
     "Do NOT use absolute paths from the original project — they are outside your sandbox and will be rejected."
 )
@@ -309,6 +330,10 @@ class AgentTool(Tool[AgentToolParams]):
             if p.run_in_background is None
             else p.run_in_background
         )
+        if is_background:
+            problem = self._concurrency_problem()
+            if problem is not None:
+                return ToolResult(output=problem, is_error=True)
 
         # 过滤工具（coordinator 模式可能缩减了注册表，这里用完整注册表）
         _base_registry = (
@@ -358,9 +383,13 @@ class AgentTool(Tool[AgentToolParams]):
             registry=filtered_registry,
             protocol=getattr(selected_provider, "protocol", self._parent_agent.protocol),
             work_dir=self._parent_agent.work_dir,
-            max_iterations=definition.max_turns,
+            max_iterations=definition.iteration_limit(self._parent_agent.max_iterations),
             permission_checker=checker,
             context_window=self._parent_agent.context_window,
+            compact_ratio=getattr(self._parent_agent, "compact_ratio", 0.0),
+            loop_guard=getattr(self._parent_agent, "loop_guard", None),
+            budget=getattr(self._parent_agent, "budget", None),
+            completion_check=getattr(self._parent_agent, "completion_check", "annotate"),
             instructions_content=child_instructions,
             project_instructions_content=project_instructions,
             hook_engine=child_hook_engine,
@@ -376,6 +405,11 @@ class AgentTool(Tool[AgentToolParams]):
             trace_id=sub_agent.trace_id,
         )
         sub_agent.agent_id = trace_node.agent_id
+        sub_agent.trace = AgentTrace.for_child(
+            getattr(self._parent_agent, "trace", None),
+            sub_agent.agent_id,
+            definition.agent_type,
+        )
 
         agent_name = p.name or p.subagent_type or f"agent-{trace_node.agent_id}"
         child_history = self._derive_child_file_history(
@@ -472,11 +506,19 @@ class AgentTool(Tool[AgentToolParams]):
                 sub_agent, terminal_status, child_scope_context
             )
 
+    def _concurrency_problem(self) -> str | None:
+        check = getattr(self._task_manager, "concurrency_problem", None)
+        problem = check() if callable(check) else None
+        return problem if isinstance(problem, str) else None
+
     async def _execute_as_teammate(
         self,
         p: AgentToolParams,
         authorized_context: ToolExecutionContext | None = None,
     ) -> ToolResult:
+        problem = self._concurrency_problem()
+        if problem is not None:
+            return ToolResult(output=problem, is_error=True)
         self._pending_teammate_worktree = None
         self._pending_teammate_registration = None
         self._pending_teammate_claimed = False
@@ -488,6 +530,8 @@ class AgentTool(Tool[AgentToolParams]):
             raise
         except Exception as error:
             if self._pending_teammate_worktree is None:
+                if not self._pending_teammate_claimed:
+                    self._discard_pending_teammate_registration()
                 raise
             if self._pending_teammate_claimed:
                 self._pending_teammate_worktree = None
@@ -554,10 +598,6 @@ class AgentTool(Tool[AgentToolParams]):
         del authorized_context
         if self._team_manager is None:
             return ToolResult(output="TeamManager not configured.", is_error=True)
-        if self._worktree_manager is None:
-            return ToolResult(
-                output="WorktreeManager not configured for team spawn.", is_error=True
-            )
 
         from mewcode.agents.fork import ForkError, build_forked_messages
         from mewcode.agents.tool_filter import (
@@ -621,11 +661,13 @@ class AgentTool(Tool[AgentToolParams]):
                     return ToolResult(
                         output="Cannot fork: no active conversation.", is_error=True
                     )
+                # Fork is in-process only, so the teammate shares the project.
                 conversation = build_forked_messages(
                     parent_conv,
                     p.prompt,
                     child_instructions=(definition.system_prompt or "")
-                    + TEAMMATE_ADDENDUM,
+                    + TEAMMATE_ADDENDUM
+                    + SHARED_WORKSPACE_ADDENDUM,
                 )
             except ForkError as e:
                 return ToolResult(output=str(e), is_error=True)
@@ -642,17 +684,30 @@ class AgentTool(Tool[AgentToolParams]):
                 is_error=True,
             )
 
-        # 2. 创建 worktree
-        wt_name = f"team-{team_name}/{teammate_name}"
-        try:
-            wt = await self._worktree_manager.create(wt_name, "HEAD")
-        except Exception as e:
-            return ToolResult(
-                output=f"Failed to create worktree for teammate: {e}", is_error=True
-            )
-        self._pending_teammate_worktree = wt
-
-        target_hooks = load_project_hooks(wt.path)
+        # 2. Workspace. In-process teammates work in the lead's project
+        # directory so every member sees the others' edits and nothing has to
+        # be merged back. A pane teammate is a separate process with its own
+        # session and checkpoint files, so it still gets its own worktree.
+        shared = backend == BackendType.IN_PROCESS
+        wt: Any = None
+        if shared:
+            workspace = str(self._parent_agent.work_dir)
+            target_hooks = None
+        else:
+            if self._worktree_manager is None:
+                return ToolResult(
+                    output="WorktreeManager not configured for team spawn.", is_error=True
+                )
+            wt_name = f"team-{team_name}/{teammate_name}"
+            try:
+                wt = await self._worktree_manager.create(wt_name, "HEAD")
+            except Exception as e:
+                return ToolResult(
+                    output=f"Failed to create worktree for teammate: {e}", is_error=True
+                )
+            self._pending_teammate_worktree = wt
+            workspace = wt.path
+            target_hooks = load_project_hooks(wt.path)
 
         # 3. 选择 LLM
         selected_provider = self._resolve_provider(p, definition)
@@ -693,30 +748,27 @@ class AgentTool(Tool[AgentToolParams]):
         log.info("[teammate] result_tools=%d names=%s", len(_tm_tools), _tm_tools)
 
         child_file_state_cache = None
-        child_file_worker = None
-        if backend == BackendType.IN_PROCESS:
+        if shared:
             from mewcode.tools.file_state_cache import FileStateCache
 
-            # The teammate has its own physical worktree even though its
-            # execution task remains in this process.
+            # Same files and file worker as the lead, but the teammate's own
+            # read records: a file another member changed after this teammate
+            # read it must be read again before it can be edited.
             child_file_state_cache = FileStateCache()
-            child_file_worker = self._derive_worktree_file_worker(wt.path)
-            teammate_registry = rebind_file_tools(
-                teammate_registry,
-                child_file_state_cache,
-                file_history=None,
-                file_worker=child_file_worker,
-            )
+            teammate_registry = rebind_file_tools(teammate_registry, child_file_state_cache)
 
         # 6. 创建子 agent 并附加项目、角色和队友专属指令
-        project_instructions = load_instructions(
-            wt.path,
-            fallback_root=self._parent_agent.work_dir,
-        )
+        if shared:
+            project_instructions = _parent_project_instructions(self._parent_agent)
+        else:
+            project_instructions = load_instructions(
+                workspace,
+                fallback_root=self._parent_agent.work_dir,
+            )
         instructions = compose_child_instructions(
             project_instructions,
             definition.system_prompt,
-            TEAMMATE_ADDENDUM,
+            TEAMMATE_ADDENDUM + (SHARED_WORKSPACE_ADDENDUM if shared else WORKTREE_ADDENDUM),
         )
 
         child_permissions = derive_child_permission_settings(
@@ -724,16 +776,23 @@ class AgentTool(Tool[AgentToolParams]):
             self._parent_agent.permission_checker,
             teammate_requested_permission_mode(self._parent_agent.permission_mode),
         )
-        checker = self._build_child_checker(
-            child_permissions, worktree_path=wt.path
+        checker = (
+            self._build_child_checker(child_permissions)
+            if shared
+            else self._build_child_checker(child_permissions, worktree_path=workspace)
         )
         child_hook_engine = None
         if self._parent_agent.hook_engine is not None:
-            child_hook_engine = self._parent_agent.hook_engine.derive_for_agent(
-                working_directory=wt.path,
-                project_root=wt.path,
-                hooks=target_hooks,
-            )
+            if shared:
+                child_hook_engine = self._parent_agent.hook_engine.derive_for_agent(
+                    working_directory=workspace,
+                )
+            else:
+                child_hook_engine = self._parent_agent.hook_engine.derive_for_agent(
+                    working_directory=workspace,
+                    project_root=workspace,
+                    hooks=target_hooks,
+                )
         elif target_hooks:
             from mewcode.hooks import HookEngine, HookStateStore
 
@@ -755,20 +814,18 @@ class AgentTool(Tool[AgentToolParams]):
                 project_root=wt.path,
                 state_store=HookStateStore(),
             )
-        child_history_root = None
-        if backend == BackendType.IN_PROCESS:
-            child_history_root = self._create_worktree_history_root(
-                wt.path, child_file_worker, checker
-            )
-
         sub_agent = LangChainRuntimeAgent(
             model=self._select_langchain_model(p, definition),
             registry=teammate_registry,
             protocol=getattr(selected_provider, "protocol", self._parent_agent.protocol),
-            work_dir=wt.path,
-            max_iterations=definition.max_turns,
+            work_dir=workspace,
+            max_iterations=definition.iteration_limit(self._parent_agent.max_iterations),
             permission_checker=checker,
             context_window=self._parent_agent.context_window,
+            compact_ratio=getattr(self._parent_agent, "compact_ratio", 0.0),
+            loop_guard=getattr(self._parent_agent, "loop_guard", None),
+            budget=getattr(self._parent_agent, "budget", None),
+            completion_check=getattr(self._parent_agent, "completion_check", "annotate"),
             instructions_content=instructions,
             project_instructions_content=project_instructions,
             hook_engine=child_hook_engine,
@@ -779,19 +836,17 @@ class AgentTool(Tool[AgentToolParams]):
         sub_agent.agent_id = agent_id
         sub_agent.team_name = team_name
         sub_agent._team_manager = self._team_manager
-        if backend == BackendType.IN_PROCESS:
+        if shared:
             assert child_file_state_cache is not None
-            sub_agent._owned_file_worker = child_file_worker
-            child_history = self._worktree_history_view(
-                child_history_root, sub_agent, task_id=teammate_name
+            # A view of the lead's history, like a one-shot sub-agent's.
+            child_history = self._derive_child_file_history(
+                sub_agent, task_id=teammate_name
             )
             if child_history is not None:
-                sub_agent.file_history = child_history
                 sub_agent.registry = rebind_file_tools(
                     sub_agent.registry,
                     child_file_state_cache,
                     file_history=child_history,
-                    file_worker=child_file_worker,
                 )
         member = TeammateInfo(
             name=teammate_name,
@@ -804,10 +859,16 @@ class AgentTool(Tool[AgentToolParams]):
                 if definition.model != "inherit"
                 else getattr(self._provider_config, "model", "")
             ),
-            worktree_path=wt.path,
+            worktree_path="" if shared else workspace,
             backend_type=backend.value,
             state=TeammateState.RUNNING,
         )
+        if shared:
+            # Its checkpoints land in the lead project's database under this
+            # random id; recording it lets deleting the team remove them.
+            member.session_id = str(getattr(sub_agent, "session_id", "") or "")
+            member.checkpoint_path = str(getattr(sub_agent, "checkpoint_path", "") or "")
+            member.session_dir = str(getattr(sub_agent, "session_dir", "") or "")
         self._team_manager.register_member(team_name, member)
         self._pending_teammate_registration = (team_name, member)
 
@@ -841,10 +902,10 @@ class AgentTool(Tool[AgentToolParams]):
                 f"Teammate '{teammate_name}' spawned in team '{p.team_name}'.\n"
                 f"Agent ID: {agent_id}\n"
                 f"Backend: {backend.value}\n"
-                f"Worktree: {wt.path}\n"
+                f"Workspace: {workspace} (shared with the lead and other teammates)\n"
                 f"Task ID: {task_id}\n"
                 f"Context: {p.context_mode}\n"
-                f"The system will notify when it completes."
+                f"{TEAMMATE_SPAWNED_NOTE}"
             )
         )
 
@@ -968,7 +1029,8 @@ class AgentTool(Tool[AgentToolParams]):
                 f"Agent ID: {agent_id}\n"
                 f"Backend: {backend.value} (pane)\n"
                 f"Worktree: {wt.path}\n"
-                f"The teammate is running in an independent process."
+                f"The teammate is running in an independent process.\n"
+                f"{TEAMMATE_SPAWNED_NOTE}"
             )
         )
 
@@ -1072,12 +1134,25 @@ class AgentTool(Tool[AgentToolParams]):
         return child_history
 
     def _derive_worktree_file_worker(self, worktree_root: str | Path) -> Any | None:
-        """Create a file worker whose process boundary is the child worktree."""
+        """Create a file worker whose process boundary is the child worktree.
+
+        Its backups go under the session temp dir. Under an enforced sandbox
+        the worker only accepts history in its own workspace's .mewcode or the
+        session temp dir, so the lead's project .mewcode is refused; the
+        worktree's own .mewcode would be an untracked change that keeps the
+        worktree from being cleaned up. Backups only matter while the session
+        runs, which is exactly how long the temp dir lives.
+        """
         parent_worker = self._file_worker_for_agent(self._parent_agent)
         derive = getattr(parent_worker, "derive_for_worktree", None)
         if not callable(derive):
             return None
-        return derive(worktree_root)
+        checker = getattr(self._parent_agent, "permission_checker", None)
+        session_tmp = getattr(getattr(checker, "sandbox_manager", None), "session_tmp", None)
+        if not session_tmp:
+            return derive(worktree_root)
+        storage = Path(session_tmp).resolve(strict=False) / "worktree-file-history"
+        return derive(worktree_root, storage_root=storage)
 
     def _create_worktree_history_root(
         self,
@@ -1429,9 +1504,13 @@ class AgentTool(Tool[AgentToolParams]):
             registry=filtered_registry,
             protocol=getattr(selected_provider, "protocol", self._parent_agent.protocol),
             work_dir=wt.path,
-            max_iterations=definition.max_turns,
+            max_iterations=definition.iteration_limit(self._parent_agent.max_iterations),
             permission_checker=checker,
             context_window=self._parent_agent.context_window,
+            compact_ratio=getattr(self._parent_agent, "compact_ratio", 0.0),
+            loop_guard=getattr(self._parent_agent, "loop_guard", None),
+            budget=getattr(self._parent_agent, "budget", None),
+            completion_check=getattr(self._parent_agent, "completion_check", "annotate"),
             instructions_content=compose_child_instructions(
                 project_instructions,
                 definition.system_prompt,
@@ -1461,6 +1540,11 @@ class AgentTool(Tool[AgentToolParams]):
             trace_id=sub_agent.trace_id,
         )
         sub_agent.agent_id = trace_node.agent_id
+        sub_agent.trace = AgentTrace.for_child(
+            getattr(self._parent_agent, "trace", None),
+            sub_agent.agent_id,
+            definition.agent_type,
+        )
 
         terminal_status = "completed"
         try:

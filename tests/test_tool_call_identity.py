@@ -418,19 +418,40 @@ async def test_later_bad_response_does_not_repeat_completed_tools_or_expose_inva
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit,expected_calls", [(1, []), (2, [1])])
-async def test_identity_retry_cannot_bypass_model_call_budget(limit, expected_calls):
+async def test_identity_retry_cannot_bypass_model_call_budget():
     tools, tool = registry()
     async with local_model(
         [response([("dup", 10), ("dup", 20)]), response([("a", 1)])]
     ) as (model, requests):
-        graph = build_mewcode_graph(model, tools, max_model_calls=limit)
+        graph = build_mewcode_graph(model, tools, max_model_calls=1)
         with pytest.raises(ModelCallLimitExceeded):
             await asyncio.wait_for(
                 graph.ainvoke({"messages": [HumanMessage("test")]}), 3
             )
-    assert tool.executions == expected_calls
-    assert len(requests) == limit
+    assert tool.executions == []
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_identity_retry_counts_toward_the_limit_before_the_wrap_up():
+    tools, tool = registry()
+    async with local_model(
+        [
+            response([("dup", 10), ("dup", 20)]),
+            response([("a", 1)]),
+            response([("after-limit", 2)]),
+        ]
+    ) as (model, requests):
+        graph = build_mewcode_graph(model, tools, max_model_calls=2)
+        result = await asyncio.wait_for(
+            graph.ainvoke({"messages": [HumanMessage("test")]}), 3
+        )
+    # The retry used the second call; the third is the tool-free wrap-up, and
+    # the tool call it still asked for never runs.
+    assert tool.executions == [1]
+    assert len(requests) == 3
+    assert "stopped this request" in str(requests[2]["messages"][-1]["content"])
+    assert not result["messages"][-1].tool_calls
 
 
 @pytest.mark.asyncio

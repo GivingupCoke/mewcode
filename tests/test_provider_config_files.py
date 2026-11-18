@@ -34,7 +34,7 @@ def test_providers_alone_can_start_without_settings(config_dirs):
     assert (provider.name, provider.model, provider.api_key) == ("user", "user-model", "private")
     assert provider.thinking and provider.context_window == 4096
     assert provider.max_output_tokens == 1024
-    assert config.max_iterations == 50
+    assert config.max_iterations is None  # no call limit by default
 
 
 def test_home_settings_and_mcp_are_not_loaded_as_project_layers(config_dirs):

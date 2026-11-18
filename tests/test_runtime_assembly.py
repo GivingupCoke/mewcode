@@ -123,6 +123,9 @@ def test_entries_share_tools_except_line_terminal_ones(
     assert prompt_tools - line_tools == set()
     assert line_tools - prompt_tools == LINE_TERMINAL_ONLY_TOOLS
     assert {"Agent", "TeamCreate", "TeamDelete", "TaskStop", "ToolSearch"} <= prompt_tools
+    # The lead plans on the team task board and can message its teammates.
+    assert {"TaskCreate", "TaskList", "TaskGet", "TaskUpdate", "SendMessage"} <= prompt_tools
+    assert {"TeamReview", "TeamGoal"} <= prompt_tools
 
 
 @pytest.mark.parametrize("entry", ["line_runtime", "prompt_runtime"])

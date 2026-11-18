@@ -112,7 +112,7 @@ def build_permission_checker(
         RuleEngine,
     )
 
-    return PermissionChecker(
+    checker = PermissionChecker(
         detector=DangerousCommandDetector(),
         sandbox=PathSandbox(roots.work_dir),
         rule_engine=RuleEngine(
@@ -126,6 +126,8 @@ def build_permission_checker(
         sandbox_manager=sandbox_manager,
         control_roots=(roots.source_root, roots.target_control_root),
     )
+    checker.approval_ttl_seconds = config.approval_ttl_seconds
+    return checker
 
 
 def configure_agent_notifications(
@@ -144,6 +146,11 @@ def configure_agent_notifications(
             "</task-notification>"
             for task in task_manager.poll_completed()
         ]
+        poll_stalled = getattr(task_manager, "poll_stalled", None)
+        if callable(poll_stalled):
+            stalled = poll_stalled()
+            if isinstance(stalled, list):
+                notes.extend(note for note in stalled if isinstance(note, str))
         if consume_lead_mailbox:
             notes.extend(team_manager.drain_lead_mailbox())
         return notes
@@ -288,12 +295,15 @@ async def build_agent_runtime(
     ownership_stack: ExitStack,
     interactive: bool,
     child_context: dict[str, Any] | None = None,
+    chat_model: Any = None,
 ) -> AgentRuntime:
     """Assemble checker, tools, session, Agent and team tools for one entry point.
 
     ``interactive`` adds what only makes sense with a person at the terminal
     (questions, plan approval, auto memory, the sub-agent catalog).
     ``child_context`` turns the runtime into an independent teammate process.
+    ``chat_model`` replaces the configured model (``mewcode tool`` drives one
+    tool call with it); no provider is contacted and none needs to exist.
     """
     from mewcode.agents.loader import AgentLoader
     from mewcode.agents.task_manager import TaskManager
@@ -313,14 +323,25 @@ async def build_agent_runtime(
     from mewcode.tools.base import ToolExecutionContext
     from mewcode.tools.impl.tool_search import ToolSearchTool
     from mewcode.tools.load_skill import LoadSkill, LoadSkillTools
+    from mewcode.tools.lead_team_tools import build_lead_team_tools
     from mewcode.tools.task_stop import TaskStopTool
     from mewcode.tools.team_create import TeamCreateTool
     from mewcode.tools.team_delete import TeamDeleteTool
     from mewcode.worktree import WorktreeManager
 
-    provider = config.providers[0]
+    if chat_model is not None:
+        from mewcode.config import ProviderConfig
+
+        provider = (
+            config.providers[0]
+            if config.providers
+            else ProviderConfig(name="none", protocol="anthropic", base_url="", model="none")
+        )
+    else:
+        provider = config.providers[0]
     process_task_manager = ProcessTaskManager(sandbox_manager.executor)
-    await resolve_context_window(provider)
+    if chat_model is None:
+        await resolve_context_window(provider)
     roots = resolve_workspace_roots(work_dir, launch_context, child_context)
     checker = build_permission_checker(
         config,
@@ -378,12 +399,16 @@ async def build_agent_runtime(
         repository_root=roots.session_repository_root,
         managed_worktree_id=roots.managed_worktree_id,
     )
-    session = session_manager.create()
+    session = session_manager.create(interactive=interactive)
     ownership_stack.callback(session.close)
 
     worktree_manager = WorktreeManager(repo_root=work_dir)
     trace_manager = TraceManager()
-    task_manager = TaskManager(task_supervisor)
+    task_manager = TaskManager(
+        task_supervisor,
+        stall_after_minutes=config.subagent_stall_minutes,
+        max_concurrent=config.max_concurrent_agents,
+    )
     agent_loader = AgentLoader(
         work_dir,
         enable_verification=config.enable_verification_agent,
@@ -394,25 +419,29 @@ async def build_agent_runtime(
         worktree_manager=worktree_manager, trace_manager=trace_manager
     )
     ownership_stack.callback(team_manager.close)
+    task_manager.external_running = team_manager.live_pane_member_count
 
     instructions = project_instructions
     max_iterations = config.max_iterations
     if child_context is not None:
-        registry, instructions, max_iterations = _prepare_team_child(
+        registry, instructions, role_limit = _prepare_team_child(
             child_context,
             registry=registry,
             team_manager=team_manager,
             agent_loader=agent_loader,
             project_instructions=project_instructions,
         )
+        if role_limit is not None:
+            max_iterations = role_limit
 
     agent = LangChainRuntimeAgent(
-        model=create_langchain_chat_model(provider),
+        model=chat_model if chat_model is not None else create_langchain_chat_model(provider),
         registry=registry,
         protocol=provider.protocol,
         work_dir=work_dir,
         permission_checker=checker,
         context_window=provider.get_context_window(),
+        compact_ratio=provider.auto_compact_ratio,
         instructions_content=instructions,
         project_instructions_content=project_instructions,
         hook_engine=hook_engine,
@@ -420,9 +449,15 @@ async def build_agent_runtime(
         task_supervisor=task_supervisor,
         session_id=session.session_id,
         max_iterations=max_iterations,
+        loop_guard=config.loop_guard,
+        budget=config.budget,
+        completion_check=config.completion_check,
     )
     await cleanup_expired_sessions(
-        session_manager, agent, config.session.retention_days
+        session_manager,
+        agent,
+        config.session.retention_days,
+        memory_store=memory_manager,
     )
     if memory_manager is not None:
         _start_memory_pipeline(
@@ -453,17 +488,18 @@ async def build_agent_runtime(
     load_skill_tools.set_loader(skill_loader)
     load_skill_tools.set_agent(agent)
     skill_executor = SkillExecutor(agent=agent, protocol=provider.protocol)
-    skill_catalog = skill_loader.get_catalog()
-    if skill_catalog:
-        agent.set_skill_catalog(
-            "You can use the following Skills:\n\n"
-            + "\n".join(f"- {name}: {desc}" for name, desc in skill_catalog)
-        )
+    # Skills added or removed later are announced in the conversation.
+    agent.set_skill_catalog_source(skill_loader.get_catalog)
     todo_write._is_plan_mode = lambda: agent.plan_mode
     if exit_plan is not None:
         exit_plan._is_plan_mode = lambda: agent.plan_mode
         exit_plan._plan_exists = lambda: agent._get_plan_path().exists()
 
+    from mewcode.tools.goal import GoalGetTool, GoalUpdateTool
+    agent.goal_limits = config.goal
+    if child_context is None:
+        registry.register(GoalGetTool(lambda: agent.goal_store))
+        registry.register(GoalUpdateTool(lambda: agent.goal_store))
     agent._team_manager = team_manager
     if child_context is not None:
         agent.agent_id = str(child_context["agent_id"])
@@ -486,9 +522,14 @@ async def build_agent_runtime(
             teammate_mode=config.teammate_mode,
             is_interactive=interactive,
             enable_coordinator_mode=config.enable_coordinator_mode,
+            max_review_failures=config.team_max_review_failures,
         ))
         registry.register(TeamDeleteTool(team_manager=team_manager, parent_agent=agent))
-        registry.register(TaskStopTool(team_manager))
+        registry.register(TaskStopTool(team_manager, task_manager))
+        for lead_tool in build_lead_team_tools(team_manager):
+            if lead_tool.name == "SendMessage":
+                lead_tool._task_manager = task_manager
+            registry.register(lead_tool)
     drain_notifications = configure_agent_notifications(
         agent,
         task_manager,
@@ -540,12 +581,20 @@ def _prepare_team_child(
     team_manager: TeamManager,
     agent_loader: AgentLoader,
     project_instructions: str,
-) -> tuple[ToolRegistry, str, int]:
-    """Restrict tools and instructions for an independent teammate process."""
+) -> tuple[ToolRegistry, str, int | None]:
+    """Restrict tools and instructions for an independent teammate process.
+
+    The returned limit is the role's maxTurns, or None to keep the process's
+    own ``max_iterations``.
+    """
     from mewcode.agents.parser import AgentDef
     from mewcode.agents.tool_filter import build_teammate_tools
     from mewcode.teams.registry import AgentNameRegistry
-    from mewcode.tools.agent_tool import TEAMMATE_ADDENDUM, compose_child_instructions
+    from mewcode.tools.agent_tool import (
+        TEAMMATE_ADDENDUM,
+        WORKTREE_ADDENDUM,
+        compose_child_instructions,
+    )
 
     loaded_team = team_manager.get_team(
         str(child_context["team_name"]), recover_orphans=False
@@ -563,7 +612,6 @@ def _prepare_team_child(
         system_prompt="",
         disallowed_tools=[],
         model="inherit",
-        max_turns=100,
         permission_mode="dontAsk",
         source="builtin",
     )
@@ -579,6 +627,7 @@ def _prepare_team_child(
     instructions = compose_child_instructions(
         project_instructions,
         definition.system_prompt,
-        TEAMMATE_ADDENDUM,
+        # Pane teammates still run in their own worktree.
+        TEAMMATE_ADDENDUM + WORKTREE_ADDENDUM,
     )
     return child_registry, instructions, definition.max_turns

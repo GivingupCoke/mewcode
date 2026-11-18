@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +28,7 @@ from mewcode.shell_analysis import ShellDialect, default_shell_dialect
 
 from .validator import (
     DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_STREAM_IDLE_TIMEOUT,
     ConfigError,
     lookup_model_context_window,
     validate_config_structure,
@@ -58,10 +59,16 @@ class ProviderConfig:
     model: str
     api_key: str = ""
     thinking: bool = False
+    reasoning_effort: str = ""
     # 0 表示"未设置" — get_context_window() 通过四层 fallback 解析真实窗口大小。
     # 正数表示配置文件里显式指定的覆盖值。
     context_window: int = 0
     max_output_tokens: int = 0
+    # 自动压缩触发比例；0.0 表示未设置，只用「窗口 − 预留」公式。
+    auto_compact_ratio: float = 0.0
+    # 流式响应两次收到数据之间最多等待的秒数；0 表示不限制。不是总时长：
+    # 只要服务端持续发送数据，长回答和长时间思考都不会被中止。
+    stream_idle_timeout: int = DEFAULT_STREAM_IDLE_TIMEOUT
     # 运行时 cache，存放从 provider 的 /v1/models 端点自动拉取的 context window
     # （get_context_window 的第 2 层）。通过 set_fetched_context_window() 写入一次；
     # 0 表示"尚无成功获取的值"。不会持久化。
@@ -173,6 +180,52 @@ class MemoryConfig:
 
 
 @dataclass
+class TraceConfig:
+    # Off by default: a trace holds code and tool output.
+    enabled: bool = False
+    retention_days: int = 7
+
+
+@dataclass(frozen=True)
+class LoopGuardConfig:
+    """Reminders when the agent keeps repeating itself within one request."""
+
+    enabled: bool = True
+    # Consecutive identical calls (same tool, arguments and result).
+    repeat_thresholds: tuple[int, ...] = (3, 5, 8)
+    # Consecutive identical failures of one tool with different arguments.
+    failure_thresholds: tuple[int, ...] = (3, 5)
+    # Repetitions of a 2- or 3-step cycle; 0 turns the check off.
+    cycle_repeats: int = 3
+    # Total tool calls in one request; 0 turns the reminder off.
+    tool_call_warning: int = 50
+    max_reminders: int = 3
+    # Bookkeeping tools neither count nor break a run.
+    exclude_tools: frozenset[str] = frozenset({"TodoWrite", "TaskList", "TaskGet"})
+    # Once the reminders are used up, a further loop ends the request with a
+    # tool-free wrap-up call instead of another reminder.
+    stop_after_reminders: bool = False
+    # Model calls after the last TodoWrite (and after the last such reminder)
+    # before unfinished todo items are shown again; 0 turns it off.
+    todo_reminder_interval: int = 10
+
+
+@dataclass(frozen=True)
+class BudgetConfig:
+    """Per-request limits; None means no limit."""
+
+    max_request_seconds: int | None = None
+    # Cache reads count at a tenth; see ``loop_guard.weighted_tokens``.
+    max_request_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class GoalConfig:
+    max_rounds: int = 0
+    token_budget: int = 0
+
+
+@dataclass
 class AppConfig:
     providers: list[ProviderConfig]
     permission_mode: str = "default"
@@ -203,20 +256,49 @@ class AppConfig:
     )
     session: SessionConfig = field(default_factory=SessionConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    trace: TraceConfig = field(default_factory=TraceConfig)
+    loop_guard: LoopGuardConfig = field(default_factory=LoopGuardConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    goal: GoalConfig = field(default_factory=GoalConfig)
+    goal_fields_explicit: frozenset[str] = field(default_factory=frozenset, repr=False)
+    budget_fields_explicit: frozenset[str] = field(
+        default_factory=frozenset, repr=False
+    )
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
+    # Failed acceptance reviews before a team plan pauses for the user.
+    team_max_review_failures: int = 3
+    # Minutes without progress before the parent hears about a background
+    # Agent (then after doubling intervals); 0 turns the notices off.
+    subagent_stall_minutes: int = 15
+    # Background Agents and teammates running at once; 0 means no limit.
+    max_concurrent_agents: int = 4
+    # off | annotate | require: whether a turn's evidence footer is shown and
+    # whether an unverified change makes the model check it before ending.
+    completion_check: str = "annotate"
+    # Seconds an approval request stays valid; a later answer does not run it.
+    approval_ttl_seconds: int = 1800
+    approval_ttl_seconds_explicit: bool = field(default=False, repr=False)
+    completion_check_explicit: bool = field(default=False, repr=False)
+    team_max_review_failures_explicit: bool = field(default=False, repr=False)
+    # Seconds -p keeps waiting for teammates; None waits while they have work.
+    team_wait_timeout: int | None = None
+    team_wait_timeout_explicit: bool = field(default=False, repr=False)
     provider_models: list[dict[str, str]] = field(default_factory=list, repr=False)
-    max_iterations: int = 50
+    # Model calls per request; None (the default) means no limit.
+    max_iterations: int | None = None
     max_iterations_explicit: bool = field(default=False, repr=False)
     max_iterations_ceiling: int | None = field(default=None, repr=False)
 
 
-def _load_user_providers() -> list[ProviderConfig]:
+def _load_user_providers(*, required: bool = True) -> list[ProviderConfig]:
     home = Path.home()
     path = home / ".mewcode" / "providers.yaml"
     try:
         raw = yaml.safe_load(secure_read_text(path, root=home))
     except FileNotFoundError as e:
+        if not required:
+            return []
         raise ConfigError(
             "No user provider file found; configure providers and API keys in "
             "~/.mewcode/providers.yaml (move 'providers' out of config.yaml)"
@@ -328,8 +410,26 @@ def _load_single_file(
         ),
         session=SessionConfig(**validated["session"]),
         memory=MemoryConfig(**validated["memory"]),
+        trace=TraceConfig(**validated["trace"]),
+        loop_guard=LoopGuardConfig(**validated["loop_guard"]),
+        budget=BudgetConfig(**validated["budget"]),
+        goal=GoalConfig(**validated["goal"]),
+        goal_fields_explicit=frozenset(raw["goal"] if isinstance(raw.get("goal"), dict) else ()),
+        budget_fields_explicit=frozenset(
+            raw["budget"] if isinstance(raw.get("budget"), dict) else ()
+        ),
         teammate_mode=validated["teammate_mode"],
         enable_coordinator_mode=validated["enable_coordinator_mode"],
+        team_max_review_failures=validated["team_max_review_failures"],
+        team_max_review_failures_explicit="team_max_review_failures" in raw,
+        subagent_stall_minutes=validated["subagent_stall_minutes"],
+        max_concurrent_agents=validated["max_concurrent_agents"],
+        completion_check=validated["completion_check"],
+        approval_ttl_seconds=validated["approval_ttl_seconds"],
+        approval_ttl_seconds_explicit="approval_ttl_seconds" in raw,
+        completion_check_explicit="completion_check" in raw,
+        team_wait_timeout=validated["team_wait_timeout"],
+        team_wait_timeout_explicit="team_wait_timeout" in raw,
         max_iterations=validated["max_iterations"],
         max_iterations_explicit="max_iterations" in raw,
         max_iterations_ceiling=(
@@ -419,6 +519,21 @@ def _safe_is_file(path: Path, *, root: Path) -> bool:
         return False
 
 
+def apply_project_budget(config: AppConfig, fields: dict[str, int | None]) -> AppConfig:
+    """``config`` with a project's budget applied; a project may only lower it."""
+
+    current = config.budget
+    updated: dict[str, int | None] = {}
+    for name, value in fields.items():
+        limit = getattr(current, name)
+        if limit is not None and (value is None or value > limit):
+            raise ConfigError(
+                f"project configuration cannot raise budget.{name} above the user limit"
+            )
+        updated[name] = value
+    return replace(config, budget=replace(current, **updated))
+
+
 def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
     if override.provider_models:
         providers_by_name = {provider.name: provider for provider in base.providers}
@@ -469,9 +584,30 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
         base.sandbox_explicit = True
         base.sandbox_fields_explicit = base.sandbox_fields_explicit | fields
 
+    if override.goal_fields_explicit:
+        updates = {}
+        for name in override.goal_fields_explicit:
+            old, new = getattr(base.goal, name), getattr(override.goal, name)
+            if old and (new == 0 or new > old):
+                raise ConfigError(f"project configuration cannot raise goal.{name} above the user limit")
+            updates[name] = new
+        base.goal = replace(base.goal, **updates)
+
+    if override.budget_fields_explicit:
+        base = apply_project_budget(
+            base,
+            {
+                name: getattr(override.budget, name)
+                for name in sorted(override.budget_fields_explicit)
+            },
+        )
+
     if override.max_iterations_explicit:
-        ceiling = base.max_iterations_ceiling or base.max_iterations
-        if override.max_iterations > ceiling:
+        # The user layer's value is the ceiling; None means the user set no limit.
+        ceiling = base.max_iterations_ceiling
+        if ceiling is not None and (
+            override.max_iterations is None or override.max_iterations > ceiling
+        ):
             raise ConfigError(
                 "project configuration cannot raise max_iterations above the user limit"
             )
@@ -646,6 +782,32 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
         base.teammate_mode = override.teammate_mode
     if override.enable_coordinator_mode:
         base.enable_coordinator_mode = True
+    if override.approval_ttl_seconds_explicit:
+        # A project may make approvals expire sooner, never later.
+        base.approval_ttl_seconds = min(base.approval_ttl_seconds, override.approval_ttl_seconds)
+        base.approval_ttl_seconds_explicit = True
+    if override.completion_check_explicit:
+        # A project may ask for stricter completion checks, never weaker ones.
+        from mewcode.runtime.turn_evidence import COMPLETION_CHECK_MODES
+
+        base.completion_check = max(
+            base.completion_check, override.completion_check, key=COMPLETION_CHECK_MODES.index
+        )
+        base.completion_check_explicit = True
+    if override.team_max_review_failures_explicit:
+        # A project may stop its teams sooner, never let them retry longer.
+        base.team_max_review_failures = min(
+            base.team_max_review_failures, override.team_max_review_failures
+        )
+        base.team_max_review_failures_explicit = True
+    if override.team_wait_timeout_explicit and override.team_wait_timeout is not None:
+        # Like the failure limit: a project may only make the wait shorter.
+        base.team_wait_timeout = (
+            override.team_wait_timeout
+            if base.team_wait_timeout is None
+            else min(base.team_wait_timeout, override.team_wait_timeout)
+        )
+        base.team_wait_timeout_explicit = True
     return base
 
 
@@ -666,7 +828,10 @@ def load_config(
     project_root: Path | None = None,
     local_project_root: Path | None = None,
     trust_store: ProjectTrustStore | None = None,
+    require_providers: bool = True,
 ) -> AppConfig:
+    """``require_providers=False`` accepts a missing providers.yaml (commands
+    that never call a model, such as ``mewcode tool``)."""
     if path is not None:
         path = absolute_path(path)
         security_root = path.parent
@@ -696,7 +861,7 @@ def load_config(
                 ),
                 mcp_connection_source=_MCP_CONNECTION_SOURCE_USER,
             )
-        config.providers = _load_user_providers()
+        config.providers = _load_user_providers(required=require_providers)
         return _validate_final_mcp_config(config)
 
     cwd = (project_root or Path.cwd()).expanduser().resolve()
@@ -792,7 +957,7 @@ def load_config(
             )
         if merged is None:
             merged = layer
-            merged.providers = _load_user_providers()
+            merged.providers = _load_user_providers(required=require_providers)
             merged.max_iterations_ceiling = merged.max_iterations
         else:
             merged = _merge_config(merged, layer)

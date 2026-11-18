@@ -1,5 +1,6 @@
 """Exercise redraws against terminal cells, not just the bytes written."""
 
+from pathlib import Path
 import asyncio
 from types import SimpleNamespace
 
@@ -188,7 +189,8 @@ async def test_working_animation_approval_scroll_and_reply_use_real_cells(rows, 
     started = asyncio.Event()
     release = asyncio.Event()
     response = []
-    command = "find /home/user/projects " + " -name 'a-very-long-document-name.md'" * 15 + " END_OF_COMMAND"
+    steered = []
+    command = f"find {Path.home() / 'projects'} " + " -name 'a-very-long-document-name.md'" * 15 + " END_OF_COMMAND"
 
     class Surface(CellOutput):
         def get_size(self):
@@ -199,7 +201,7 @@ async def test_working_animation_approval_scroll_and_reply_use_real_cells(rows, 
         permission_mode = SimpleNamespace(value="default")
         permission_checker = None
         total_input_tokens = total_output_tokens = 0
-        work_dir = "/home/user"
+        work_dir = str(Path.home())
 
         async def run(self, conversation):
             started.set()
@@ -213,6 +215,9 @@ async def test_working_animation_approval_scroll_and_reply_use_real_cells(rows, 
 
         def submit_interrupt_response(self, request_id, answer):
             response.append(answer)
+
+        def steer(self, text):
+            steered.append(text)
 
     surface = Surface()
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=surface):
@@ -250,8 +255,10 @@ async def test_working_animation_approval_scroll_and_reply_use_real_cells(rows, 
             await asyncio.wait_for(turn, 1)
             await runner.drain_output()
             assert response == [PermissionResponse.ALLOW]
+            # Text sent while the model works is steering for this turn; the
+            # unsent draft stays in the editor through the approval.
+            assert steered == ["queued"]
             assert runner.input._buffer.text == "draft"
-            assert await runner.input.read("❯") == "queued"
             assert "文档搜索完成。" in surface.visible()
             assert "[permission]" not in surface.visible()
             assert runner._tool_status_task is None

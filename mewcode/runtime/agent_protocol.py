@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from typing import Any, Protocol
 
 from mewcode.conversation import ConversationManager
@@ -16,7 +16,7 @@ class RuntimeAgent(Protocol):
     protocol: str
     session_id: str
     work_dir: str
-    max_iterations: int
+    max_iterations: int | None
     permission_checker: Any
     context_window: int
     hook_engine: Any
@@ -52,6 +52,8 @@ class RuntimeAgent(Protocol):
         event_sink: Callable[[RuntimeEvent], None] | None = None,
     ) -> str: ...
 
+    def steer(self, text: str) -> None: ...
+
     def submit_interrupt_response(
         self, request_id: str, response: Any
     ) -> None: ...
@@ -70,7 +72,9 @@ class RuntimeAgent(Protocol):
 
     def set_permission_mode(self, mode: PermissionMode) -> None: ...
 
-    def set_skill_catalog(self, catalog: str) -> None: ...
+    def set_skill_catalog_source(
+        self, source: Callable[[], Iterable[tuple[str, str]]]
+    ) -> None: ...
 
     def set_agent_catalog(
         self,

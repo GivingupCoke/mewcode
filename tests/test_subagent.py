@@ -198,13 +198,21 @@ class TestAgentParser:
         agent_def = parse_agent_file(f)
         assert agent_def.disallowed_tools == ["EditFile", "WriteFile", "Bash"]
 
+    def test_unset_max_turns_inherits_the_parent_limit(self):
+        unset = AgentDef(agent_type="x", when_to_use="y")
+        assert unset.iteration_limit(None) is None
+        assert unset.iteration_limit(40) == 40
+        limited = AgentDef(agent_type="x", when_to_use="y", max_turns=7)
+        assert limited.iteration_limit(None) == 7
+        assert limited.iteration_limit(40) == 7
+
     def test_parse_default_values(self, tmp_path: Path):
         md = make_agent_md()
         f = tmp_path / "default.md"
         f.write_text(md)
         agent_def = parse_agent_file(f)
         assert agent_def.model == "inherit"
-        assert agent_def.max_turns == 50
+        assert agent_def.max_turns is None
         assert agent_def.permission_mode == "default"
         assert agent_def.background is False
         assert agent_def.tools == []
@@ -1229,6 +1237,7 @@ class TestAgentToolParams:
                 captured["registry"] = kwargs["registry"]
                 captured["instructions_content"] = kwargs["instructions_content"]
                 captured["permission_checker"] = kwargs["permission_checker"]
+                captured["max_iterations"] = kwargs["max_iterations"]
                 self.parent_id = None
                 self.trace_id = None
                 self.agent_id = "child"
@@ -1281,6 +1290,8 @@ class TestAgentToolParams:
             fork_conversation = (
                 captured["conversation"] if context_mode == "fork" else None
             )
+        # The role sets no maxTurns, so the child inherits the parent's limit.
+        assert captured["max_iterations"] == parent.max_iterations
         assert captured["instructions_content"] == (
             "PROJECT_INSTRUCTIONS_UNIQUE\n\nROLE_INSTRUCTIONS_UNIQUE"
         )
@@ -1501,7 +1512,8 @@ class TestAgentToolParams:
             )
 
         assert result.is_error is False
-        worktree_manager.create.assert_awaited_once()
+        # In-process teammates share the lead's project directory.
+        worktree_manager.create.assert_not_awaited()
         task_manager.launch.assert_called_once()
         launch_kwargs = task_manager.launch.call_args.kwargs
         assert launch_kwargs["task"] == ""
@@ -1515,7 +1527,8 @@ class TestAgentToolParams:
         assert "TEAM_ROLE_INSTRUCTIONS_UNIQUE" in fork_text
         assert "You are running as an agent in a team" in fork_text
         child_instructions = captured["instructions_content"]
-        assert child_instructions.index("TEAM_PROJECT_INSTRUCTIONS_UNIQUE") < (
+        assert "TEAM_PROJECT_INSTRUCTIONS_UNIQUE" not in child_instructions
+        assert child_instructions.index("PARENT_PROJECT_INSTRUCTIONS_UNIQUE") < (
             child_instructions.index("TEAM_ROLE_INSTRUCTIONS_UNIQUE")
         )
         assert child_instructions.index("TEAM_ROLE_INSTRUCTIONS_UNIQUE") < (
@@ -2974,7 +2987,8 @@ async def test_teammate_hook_load_failure_removes_unclaimed_worktree(
     team = AgentTeam(name="team", lead_agent_id="parent")
     team_manager = MagicMock()
     team_manager.get_team.return_value = team
-    team_manager.detect_backend.return_value = BackendType.IN_PROCESS
+    # Pane teammates still run in their own worktree; in-process ones share the project.
+    team_manager.detect_backend.return_value = BackendType.TMUX
     worktree = MagicMock(
         id="wt-team",
         path=str(worktree_root),
@@ -3011,135 +3025,3 @@ async def test_teammate_hook_load_failure_removes_unclaimed_worktree(
     worktree_manager.remove.assert_awaited_once_with("wt-team", force=True)
 
 
-@pytest.mark.asyncio
-async def test_in_process_teammate_rebinds_file_tools_and_history_for_worktree(
-    tmp_path: Path,
-):
-    """An in-process teammate still runs in its physical worktree boundary."""
-
-    from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent as Agent
-    from mewcode.filehistory import FileHistory
-    from mewcode.permissions import PermissionMode
-    from mewcode.shell_analysis import ShellDialect
-    from mewcode.teams.models import AgentTeam, BackendType
-    from mewcode.tools.agent_tool import AgentTool, AgentToolParams
-    from mewcode.tools.edit_file import EditFile, Params as EditParams
-    from mewcode.tools.file_state_cache import FileStateCache
-    from mewcode.tools.read_file import ReadFile, Params as ReadParams
-    from mewcode.tools.write_file import WriteFile
-    from mewcode.tools.base import ToolExecutionContext
-
-    parent_root = tmp_path / "parent"
-    worktree_root = tmp_path / "worktree"
-    parent_root.mkdir()
-    worktree_root.mkdir()
-    parent_state = FileStateCache()
-    parent_file = parent_root / "parent.txt"
-    parent_file.write_text("parent", encoding="utf-8")
-    parent_state.record(str(parent_file), parent_file.stat().st_mtime_ns)
-    parent_history = FileHistory(
-        str(parent_root), "parent-session", storage_root=str(tmp_path / "history")
-    ).for_scope("parent-scope")
-
-    parent_registry = ToolRegistry()
-    parent_registry.register(ReadFile(file_state_cache=parent_state))
-    parent_registry.register(
-        WriteFile(file_state_cache=parent_state, file_history=parent_history)
-    )
-    parent_registry.register(
-        EditFile(file_state_cache=parent_state, file_history=parent_history)
-    )
-    parent = Agent(
-        registry=parent_registry,
-        protocol="anthropic",
-        work_dir=str(parent_root),
-    )
-    parent.file_history = parent_history
-    parent.permission_mode = PermissionMode.DEFAULT
-    parent.permission_checker = MagicMock()
-    parent.permission_checker.shell_dialect = ShellDialect.BASH
-    parent.permission_checker.mcp_policy = None
-    parent.permission_checker.sandbox_manager = None
-    parent._full_registry = None
-    parent.max_iterations = 10
-    parent.context_window = 1000
-    parent.hook_engine = None
-    parent.task_supervisor = None
-    parent.agent_id = "parent"
-    parent.trace_id = "trace"
-
-    definition = AgentDef(
-        agent_type="Explore",
-        when_to_use="explore",
-        permission_mode="default",
-        tools=["ReadFile", "WriteFile", "EditFile"],
-    )
-    loader = MagicMock()
-    loader.get.return_value = definition
-    team = AgentTeam(name="team", lead_agent_id="parent")
-    team_manager = MagicMock()
-    team_manager.get_team.return_value = team
-    team_manager.detect_backend.return_value = BackendType.IN_PROCESS
-    worktree_manager = MagicMock()
-    worktree_manager.create = AsyncMock(
-        return_value=MagicMock(path=str(worktree_root), head_commit="head")
-    )
-    task_manager = MagicMock()
-    trace_manager = MagicMock()
-    trace_manager.create.return_value = MagicMock(agent_id="child")
-    captured: dict[str, object] = {}
-
-    def launch(**kwargs):
-        captured["child"] = kwargs["agent"]
-        return "task-1"
-
-    task_manager.launch.side_effect = launch
-    tool = AgentTool(
-        agent_loader=loader,
-        task_manager=task_manager,
-        trace_manager=trace_manager,
-        parent_agent=parent,
-        worktree_manager=worktree_manager,
-        team_manager=team_manager,
-    )
-
-    result = await tool.execute(
-        AgentToolParams(
-            prompt="edit teammate file",
-            description="edit",
-            subagent_type="Explore",
-            team_name="team",
-        )
-    )
-
-    assert not result.is_error
-    child = captured["child"]
-    child_read = child.registry.get("ReadFile")
-    child_write = child.registry.get("WriteFile")
-    child_edit = child.registry.get("EditFile")
-    assert child_read is not parent_registry.get("ReadFile")
-    assert child_write is not parent_registry.get("WriteFile")
-    assert child_edit is not parent_registry.get("EditFile")
-    assert (
-        child_read._state_cache is child_write._state_cache is child_edit._state_cache
-    )
-    assert child_read._state_cache is not parent_state
-    assert child_read._state_cache._cache == {}
-    assert child.file_history is not parent.file_history
-    assert child.file_history._coordinator.workspace_root == worktree_root.resolve()
-
-    target = worktree_root / "teammate.txt"
-    target.write_text("before", encoding="utf-8")
-    context = ToolExecutionContext(working_directory=str(worktree_root))
-    read = await child_read.execute_authorized(
-        ReadParams(file_path="teammate.txt"), context
-    )
-    edit = await child_edit.execute_authorized(
-        EditParams(file_path="teammate.txt", old_string="before", new_string="after"),
-        context,
-    )
-    assert not read.is_error
-    assert not edit.is_error
-    child.file_history.make_snapshot(1, "teammate edit")
-    assert [s.message_index for s in parent.file_history.get_snapshots()] == []
-    assert [s.message_index for s in child.file_history.get_snapshots()] == [1]

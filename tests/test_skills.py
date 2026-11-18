@@ -13,6 +13,7 @@ from mewcode.permissions import PermissionMode
 from mewcode.runtime.events import (
     AskUserEvent,
     ErrorEvent,
+    PermissionAnswer,
     PermissionRequest,
     PermissionResponse,
     PlanApprovalRequest,
@@ -225,6 +226,102 @@ class TestSkillLoader:
         ).load_all()
 
         assert skills["local"].description == "Source local"
+
+    def test_agents_skills_directory_is_a_project_source(self, tmp_path: Path) -> None:
+        skills_dir = tmp_path / ".agents" / "skills" / "shared"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: shared\ndescription: Shared skill\n---\nShared prompt\n",
+            encoding="utf-8",
+        )
+
+        loader = SkillLoader(str(tmp_path))
+        skills = loader.load_all()
+
+        assert skills["shared"].description == "Shared skill"
+        assert skills["shared"].is_directory is True
+        assert loader.get_source_label("shared") == "project"
+
+    @staticmethod
+    def _late_skill(root: Path, relative: str) -> None:
+        directory = root / relative / "late"
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(
+            "---\nname: late\ndescription: Late skill\n---\nLate prompt\n",
+            encoding="utf-8",
+        )
+
+    def test_agents_skills_created_mid_session_wait_for_the_next_session(
+        self, tmp_path: Path
+    ) -> None:
+        # A missing .agents/skills is not read-only in the sandbox, so a
+        # command could create it and write a skill the same session loads.
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+
+        self._late_skill(tmp_path, ".agents/skills")
+
+        assert loader.get("late") is None
+        assert "late" not in dict(loader.get_catalog())
+        assert "late" in SkillLoader(str(tmp_path)).load_all()
+
+    def test_existing_agents_skills_picks_up_new_skills(self, tmp_path: Path) -> None:
+        (tmp_path / ".agents" / "skills").mkdir(parents=True)
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+
+        self._late_skill(tmp_path, ".agents/skills")
+
+        assert loader.get("late") is not None
+
+    def test_mewcode_skills_created_mid_session_are_still_loaded(
+        self, tmp_path: Path
+    ) -> None:
+        # .mewcode/ is read-only in the sandbox even before it exists.
+        loader = SkillLoader(str(tmp_path))
+        loader.load_all()
+
+        self._late_skill(tmp_path, ".mewcode/skills")
+
+        assert loader.get("late") is not None
+
+    def test_mewcode_skills_win_over_agents_skills_with_the_same_name(
+        self, tmp_path: Path
+    ) -> None:
+        for relative, description in (
+            (".mewcode/skills", "MewCode copy"),
+            (".agents/skills", "Shared copy"),
+        ):
+            directory = tmp_path / relative
+            directory.mkdir(parents=True)
+            (directory / "dup.md").write_text(
+                f"---\nname: dup\ndescription: {description}\n---\nbody\n",
+                encoding="utf-8",
+            )
+
+        skills = SkillLoader(str(tmp_path)).load_all()
+
+        assert skills["dup"].description == "MewCode copy"
+
+    def test_user_agents_skills_directory_is_a_user_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = tmp_path / "home"
+        user_dir = home / ".agents" / "skills"
+        user_dir.mkdir(parents=True)
+        (user_dir / "mine.md").write_text(
+            "---\nname: mine\ndescription: User shared skill\n---\nbody\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HOME", str(home))
+        project = tmp_path / "project"
+        project.mkdir()
+
+        loader = SkillLoader(str(project))
+        skills = loader.load_all()
+
+        assert skills["mine"].description == "User shared skill"
+        assert loader.get_source_label("mine") == "user"
 
     def test_catalog(self) -> None:
         loader = SkillLoader("/nonexistent")
@@ -518,7 +615,7 @@ class TestSkillExecutorForkLifecycle:
         [
             (
                 PermissionRequest("permission", "WriteFile", "write", {}),
-                PermissionResponse.DENY,
+                PermissionAnswer(PermissionResponse.DENY, unattended=True),
             ),
             (AskUserEvent("question", [{"name": "answer"}]), {}),
             (
@@ -790,7 +887,7 @@ class TestLoadSkillTool:
 
         result = await tool.execute(LoadSkillParams(name="commit"))
         assert not result.is_error
-        assert "activated" in result.output
+        assert "loaded" in result.output
         agent.activate_skill.assert_called_once_with("commit", "Do commit")
 
     @pytest.mark.asyncio
@@ -831,18 +928,14 @@ class TestLoadSkillTool:
 # ---------------------------------------------------------------------------
 
 class TestAgentSkillIntegration:
-    def test_activate_and_clear(self) -> None:
+    def test_environment_context_lists_catalog_but_never_skill_content(
+        self,
+    ) -> None:
         from mewcode.prompts import build_environment_context
 
-        env = build_environment_context(
-            "/test",
-            active_skills={"commit": "Do commit stuff"},
-            skill_catalog="Available: commit",
-        )
-        assert "Active Skills" in env
-        assert "commit" in env
-        assert "Do commit stuff" in env
+        env = build_environment_context("/test", skill_catalog="Available: commit")
         assert "Available: commit" in env
+        assert "Active Skills" not in env
 
     def test_empty_active_skills(self) -> None:
         from mewcode.prompts import build_environment_context
@@ -851,13 +944,11 @@ class TestAgentSkillIntegration:
         assert "Active Skills" not in env
 
     def test_agent_activate_and_clear(self) -> None:
-        agent = MagicMock()
-        agent.active_skills = {}
-
         from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 
         real_agent = MagicMock(spec=LangChainRuntimeAgent)
-        real_agent.active_skills = {}
+        real_agent._pending_skill_messages = []
+        real_agent.recovery_state = None
         real_agent.activate_skill = LangChainRuntimeAgent.activate_skill.__get__(
             real_agent
         )
@@ -866,7 +957,9 @@ class TestAgentSkillIntegration:
         )
 
         real_agent.activate_skill("test", "SOP")
-        assert "test" in real_agent.active_skills
+        assert real_agent._pending_skill_messages == [
+            '<skill_content name="test">\nSOP\n</skill_content>'
+        ]
 
         real_agent.clear_active_skills()
-        assert len(real_agent.active_skills) == 0
+        assert real_agent._pending_skill_messages == []

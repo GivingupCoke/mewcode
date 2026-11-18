@@ -246,9 +246,9 @@ def load_hooks(raw_hooks: list[dict] | None) -> list[Hook]:
                 validate_command_hook(raw_action["command"])
             except ValueError as exc:
                 raise HookConfigError(f"{label}: {exc}") from exc
-        if reject and event != "pre_tool_use":
+        if reject and event not in ("pre_tool_use", "turn_end"):
             raise HookConfigError(
-                f"{label}: 'reject' can only be used with 'pre_tool_use' event"
+                f"{label}: 'reject' can only be used with 'pre_tool_use' or 'turn_end' events"
             )
 
         async_exec = bool(entry.get("async", False))

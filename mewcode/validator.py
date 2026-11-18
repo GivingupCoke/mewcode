@@ -15,9 +15,16 @@ VALID_PERMISSION_MODES = {
     "dontAsk",
 }
 
-VALID_TEAMMATE_MODES = {"", "in-process"}
+VALID_TEAMMATE_MODES = {"", "in-process", "tmux"}
 
 DEFAULT_CONTEXT_WINDOW = 256 * 1024
+
+# 流式响应默认最多静默 10 分钟；0 表示不限制。
+DEFAULT_STREAM_IDLE_TIMEOUT = 600
+
+# provider 的 auto_compact_ratio 合法区间（占 context window 的比例）。
+MIN_AUTO_COMPACT_RATIO = 0.3
+MAX_AUTO_COMPACT_RATIO = 0.95
 
 # 内置的"模型名子串 -> context window（最大输入 token 数）"映射表，
 # 是 context window 回退链的第 3 层（见 ProviderConfig.get_context_window）。
@@ -93,10 +100,41 @@ def validate_providers(raw_providers: list) -> list[dict]:
         if not isinstance(thinking, bool):
             raise ConfigError(f"Provider #{i + 1}: thinking must be a boolean")
 
+        reasoning_effort = entry.get("reasoning_effort", "")
+        if not isinstance(reasoning_effort, str) or reasoning_effort not in {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            raise ConfigError(f"Provider #{i + 1}: invalid reasoning_effort")
+
         max_output_tokens = entry.get("max_output_tokens", 0)
         if not isinstance(max_output_tokens, int) or max_output_tokens < 0:
             raise ConfigError(
                 f"Provider #{i + 1}: max_output_tokens must be a non-negative integer"
+            )
+
+        # 自动压缩触发比例：不配置时为 0.0，即只用「窗口 − 预留」公式；
+        # 配置后只能让压缩更早触发，不能突破为摘要预留的空间。
+        auto_compact_ratio = 0.0
+        if "auto_compact_ratio" in entry:
+            auto_compact_ratio = entry["auto_compact_ratio"]
+            if (
+                isinstance(auto_compact_ratio, bool)
+                or not isinstance(auto_compact_ratio, (int, float))
+                or not MIN_AUTO_COMPACT_RATIO <= auto_compact_ratio <= MAX_AUTO_COMPACT_RATIO
+            ):
+                raise ConfigError(
+                    f"Provider #{i + 1}: auto_compact_ratio must be a number between "
+                    f"{MIN_AUTO_COMPACT_RATIO} and {MAX_AUTO_COMPACT_RATIO}"
+                )
+            auto_compact_ratio = float(auto_compact_ratio)
+
+        stream_idle_timeout = entry.get("stream_idle_timeout", DEFAULT_STREAM_IDLE_TIMEOUT)
+        if (
+            isinstance(stream_idle_timeout, bool)
+            or not isinstance(stream_idle_timeout, int)
+            or stream_idle_timeout < 0
+        ):
+            raise ConfigError(
+                f"Provider #{i + 1}: stream_idle_timeout must be a non-negative integer "
+                "number of seconds (0 means no limit)"
             )
 
         providers.append(
@@ -107,8 +145,11 @@ def validate_providers(raw_providers: list) -> list[dict]:
                 "model": entry["model"],
                 "api_key": entry.get("api_key", ""),
                 "thinking": thinking,
+                "reasoning_effort": reasoning_effort,
                 "context_window": context_window,
                 "max_output_tokens": max_output_tokens,
+                "auto_compact_ratio": auto_compact_ratio,
+                "stream_idle_timeout": stream_idle_timeout,
             }
         )
 
@@ -517,6 +558,16 @@ def validate_mcp_file_structure(raw: object, *, project_layer: bool = False) -> 
     }
 
 
+def validate_completion_check(value: object) -> str:
+    from mewcode.runtime.turn_evidence import COMPLETION_CHECK_MODES
+
+    if not isinstance(value, str) or value not in COMPLETION_CHECK_MODES:
+        raise ConfigError(
+            "completion_check must be one of: " + ", ".join(COMPLETION_CHECK_MODES)
+        )
+    return value
+
+
 def validate_bool_field(value: object, field_name: str) -> bool:
     """校验一个布尔类型的配置字段。"""
     if not isinstance(value, bool):
@@ -528,6 +579,13 @@ def validate_positive_int_field(value: object, field_name: str) -> int:
     """校验一个严格正整数配置字段，明确拒绝 bool。"""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ConfigError(f"'{field_name}' must be a positive integer")
+    return value
+
+
+def validate_non_negative_int_field(value: object, field_name: str) -> int:
+    """校验一个非负整数配置字段（0 通常表示关闭或不限制），明确拒绝 bool。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"'{field_name}' must be a non-negative integer")
     return value
 
 
@@ -603,6 +661,121 @@ def validate_memory(raw_memory: object) -> dict:
     return {"enabled": enabled, "idle_minutes": idle, "max_unused_active_days": unused}
 
 
+def validate_trace(raw_trace: object) -> dict:
+    """校验 trace 配置段：是否为交互会话写本地执行追踪，以及日志保留天数。"""
+    defaults = {"enabled": False, "retention_days": 7}
+    if raw_trace is None:
+        return dict(defaults)
+    if not isinstance(raw_trace, dict):
+        raise ConfigError("'trace' must be a mapping")
+    unknown = set(raw_trace) - set(defaults)
+    if unknown:
+        raise ConfigError(f"Unknown 'trace' field: {sorted(unknown)[0]}")
+    enabled = raw_trace.get("enabled", defaults["enabled"])
+    if not isinstance(enabled, bool):
+        raise ConfigError("'trace.enabled' must be a boolean")
+    days = raw_trace.get("retention_days", defaults["retention_days"])
+    if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+        raise ConfigError("'trace.retention_days' must be a positive integer")
+    return {"enabled": enabled, "retention_days": days}
+
+
+_LOOP_GUARD_DEFAULTS: dict = {
+    "enabled": True,
+    "repeat_thresholds": [3, 5, 8],
+    "failure_thresholds": [3, 5],
+    "cycle_repeats": 3,
+    "tool_call_warning": 50,
+    "max_reminders": 3,
+    "exclude_tools": ["TodoWrite", "TaskList", "TaskGet"],
+    "stop_after_reminders": False,
+    "todo_reminder_interval": 10,
+}
+
+
+def _non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"'loop_guard.{name}' must be a non-negative integer")
+    return value
+
+
+def _thresholds(value: object, name: str) -> tuple[int, ...]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"'loop_guard.{name}' must be a non-empty list of integers")
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 2 for v in value):
+        raise ConfigError(f"'loop_guard.{name}' values must be integers of 2 or more")
+    if len(set(value)) != len(value):
+        raise ConfigError(f"'loop_guard.{name}' must not repeat a value")
+    return tuple(sorted(value))
+
+
+def validate_loop_guard(raw: object) -> dict:
+    """校验 loop_guard 配置段：同一请求内重复调用、循环和重复失败的提醒阈值。"""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError("'loop_guard' must be a mapping")
+    unknown = set(raw) - set(_LOOP_GUARD_DEFAULTS)
+    if unknown:
+        raise ConfigError(f"Unknown 'loop_guard' field: {sorted(unknown)[0]}")
+    values = {**_LOOP_GUARD_DEFAULTS, **raw}
+    enabled = values["enabled"]
+    if not isinstance(enabled, bool):
+        raise ConfigError("'loop_guard.enabled' must be a boolean")
+    stop_after_reminders = values["stop_after_reminders"]
+    if not isinstance(stop_after_reminders, bool):
+        raise ConfigError("'loop_guard.stop_after_reminders' must be a boolean")
+    cycle_repeats = _non_negative_int(values["cycle_repeats"], "cycle_repeats")
+    if cycle_repeats == 1:
+        raise ConfigError("'loop_guard.cycle_repeats' must be 0 (off) or at least 2")
+    max_reminders = _non_negative_int(values["max_reminders"], "max_reminders")
+    exclude = values["exclude_tools"]
+    if not isinstance(exclude, list) or not all(isinstance(t, str) and t for t in exclude):
+        raise ConfigError("'loop_guard.exclude_tools' must be a list of tool names")
+    return {
+        "enabled": enabled,
+        "repeat_thresholds": _thresholds(values["repeat_thresholds"], "repeat_thresholds"),
+        "failure_thresholds": _thresholds(values["failure_thresholds"], "failure_thresholds"),
+        "cycle_repeats": cycle_repeats,
+        "tool_call_warning": _non_negative_int(values["tool_call_warning"], "tool_call_warning"),
+        "todo_reminder_interval": _non_negative_int(
+            values["todo_reminder_interval"], "todo_reminder_interval"
+        ),
+        "max_reminders": max_reminders,
+        "exclude_tools": frozenset(exclude),
+        "stop_after_reminders": stop_after_reminders,
+    }
+
+
+def validate_goal(raw: object) -> dict:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict) or set(raw) - {"max_rounds", "token_budget"}:
+        raise ConfigError("'goal' must contain only max_rounds and token_budget")
+    return {name: validate_non_negative_int_field(raw.get(name, 0), f"goal.{name}")
+            for name in ("max_rounds", "token_budget")}
+
+
+def validate_budget(raw: object) -> dict:
+    """校验 budget 配置段：单次请求的时长和 token 上限，null 表示不限制。"""
+    defaults: dict = {"max_request_seconds": None, "max_request_tokens": None}
+    if raw is None:
+        return dict(defaults)
+    if not isinstance(raw, dict):
+        raise ConfigError("'budget' must be a mapping")
+    unknown = set(raw) - set(defaults)
+    if unknown:
+        raise ConfigError(f"Unknown 'budget' field: {sorted(unknown)[0]}")
+    result = dict(defaults)
+    for name, value in raw.items():
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        ):
+            raise ConfigError(f"'budget.{name}' must be a positive integer or null")
+        result[name] = value
+    return result
+
+
 def validate_teammate_mode(mode: object) -> str:
     """校验 teammate_mode 取值。"""
     if not isinstance(mode, str) or mode not in VALID_TEAMMATE_MODES:
@@ -640,10 +813,12 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
         raise ConfigError(
             "'provider_models' is only allowed in project configuration"
         )
-    for section in ("session", "memory"):
+    for section in ("session", "memory", "trace", "loop_guard"):
         if project_layer and section in raw:
-            # Session history and long-term memory belong to the user; a
-            # repository must not be able to delete or redirect them.
+            # Session history, long-term memory and execution traces belong to
+            # the user; a repository must not be able to delete, redirect or
+            # switch on recording of them (a trace holds code and tool output).
+            # The loop guard governs the user's spending, so it is theirs too.
             raise ConfigError(
                 f"'{section}' can only be configured in user configuration "
                 "(~/.mewcode/config.yaml)"
@@ -684,8 +859,11 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
             else []
         ),
         "permission_mode": "default",
-        "max_iterations": validate_positive_int_field(
-            raw.get("max_iterations", 50), "max_iterations"
+        # null (the default) leaves model calls per request unlimited.
+        "max_iterations": (
+            None
+            if raw.get("max_iterations") is None
+            else validate_positive_int_field(raw["max_iterations"], "max_iterations")
         ),
         "sandbox": validate_sandbox(raw.get("sandbox")),
         "shell_dialect": validate_shell_dialect(
@@ -702,8 +880,30 @@ def validate_config_structure(raw: object, *, project_layer: bool = False) -> di
         "worktree": validate_worktree(raw.get("worktree")),
         "session": validate_session(raw.get("session")),
         "memory": validate_memory(raw.get("memory")),
+        "trace": validate_trace(raw.get("trace")),
+        "loop_guard": validate_loop_guard(raw.get("loop_guard")),
+        "budget": validate_budget(raw.get("budget")),
+        "goal": validate_goal(raw.get("goal")),
         "teammate_mode": validate_teammate_mode(raw.get("teammate_mode", "")),
         "enable_coordinator_mode": validate_bool_field(
             raw.get("enable_coordinator_mode", False), "enable_coordinator_mode"
+        ),
+        "team_max_review_failures": validate_positive_int_field(
+            raw.get("team_max_review_failures", 3), "team_max_review_failures"
+        ),
+        "subagent_stall_minutes": validate_non_negative_int_field(
+            raw.get("subagent_stall_minutes", 15), "subagent_stall_minutes"
+        ),
+        "max_concurrent_agents": validate_non_negative_int_field(
+            raw.get("max_concurrent_agents", 4), "max_concurrent_agents"
+        ),
+        "completion_check": validate_completion_check(raw.get("completion_check", "annotate")),
+        "approval_ttl_seconds": validate_positive_int_field(
+            raw.get("approval_ttl_seconds", 1800), "approval_ttl_seconds"
+        ),
+        "team_wait_timeout": (
+            None
+            if raw.get("team_wait_timeout") is None
+            else validate_positive_int_field(raw["team_wait_timeout"], "team_wait_timeout")
         ),
     }

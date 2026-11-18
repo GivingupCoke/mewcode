@@ -160,7 +160,10 @@ async def test_mcp_task_cancellation_retains_remote_id_and_confirmation() -> Non
 
     client._session = SimpleNamespace(send_request=send_request)
     client._task_tools_supported = True
-    running = asyncio.create_task(client.call_tool("build", {}))
+    client._task_cancel_supported = True
+    running = asyncio.create_task(
+        client.call_tool("build", {}, task_support="optional")
+    )
     await asyncio.wait_for(created.wait(), timeout=1)
     running.cancel()
 
@@ -215,25 +218,35 @@ async def test_internal_background_task_has_a_total_deadline() -> None:
 async def test_foreground_bash_has_no_default_total_deadline(tmp_path: Path) -> None:
     from mewcode.tools.bash import Bash, Params
 
-    class RecordingExecutor:
-        timeout = object()
+    from mewcode.sandbox import SandboxExecutor
 
-        async def run(self, argv, *, policy, cwd, env, timeout):
+    class RecordingExecutor(SandboxExecutor):
+        timeout = object()
+        started = 0
+
+        async def run(self, argv, *, policy, cwd, env, timeout, **kwargs):
             self.timeout = timeout
             return ProcessResult(stdout=b"ok", stderr=b"", returncode=0)
+
+        async def start(self, argv, **kwargs):
+            self.started += 1
+            return await super().start(argv, **kwargs)
 
     executor = RecordingExecutor()
     context = ToolExecutionContext(
         working_directory=str(tmp_path),
         sandbox_policy=SandboxPolicy.unrestricted(tmp_path),
     )
+    bash = Bash("bash", process_executor=executor)
 
-    result = await Bash("bash", process_executor=executor).execute_authorized(
-        Params(command="echo ok"), context
-    )
-
+    # Without a timeout the command is started and never given a deadline.
+    result = await bash.execute_authorized(Params(command="echo ok"), context)
     assert result.is_error is False
-    assert executor.timeout is None
+    assert (executor.started, executor.timeout) == (1, RecordingExecutor.timeout)
+
+    # An explicit timeout is the deadline of a foreground run.
+    await bash.execute_authorized(Params(command="echo ok", timeout=7), context)
+    assert executor.timeout == 7
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 """Approval input must stay separate from queued chat and its draft."""
 
+from pathlib import Path
 import asyncio
 import io
 
@@ -9,7 +10,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from mewcode.line_terminal import LineTranscript, _LineInput
-from mewcode.runtime.events import PermissionRequest, PermissionResponse
+from mewcode.runtime.events import PermissionAnswer, PermissionRequest, PermissionResponse
 
 
 @pytest.mark.asyncio
@@ -52,7 +53,7 @@ async def test_approval_keyboard_preserves_chat(keys, expected):
             await asyncio.sleep(0.05)
             approval = asyncio.create_task(line.approve(
                 PermissionRequest("one", "Bash", "Search documents", {"command": "find ."}, allow_session=True),
-                "/home/user",
+                str(Path.home()),
             ))
             await asyncio.sleep(0.05)
             assert not approval.done()
@@ -77,7 +78,7 @@ async def test_restricted_approval_and_consecutive_requests():
                     "/tmp",
                 ))
                 await asyncio.sleep(0.05)
-                assert len(line._approval.choices) == 2
+                assert len(line._approval.choices) == 3
                 pipe.send_text("sa")
                 await asyncio.sleep(0.05)
                 assert not approval.done()
@@ -123,3 +124,37 @@ async def test_noninteractive_approval_obeys_request_capabilities(key, expected)
     line = _LineInput(LineTranscript(io.StringIO()), input_fn=lambda prompt: key)
     result = await line.approve(PermissionRequest("one", "Bash", "pwd", {"command": "pwd"}), "/tmp")
     assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_rejection_with_feedback_reads_one_line_and_keeps_chat():
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        line = _LineInput(LineTranscript(io.StringIO()))
+        await line.start()
+        try:
+            pipe.send_text("queued\rdraft")
+            await asyncio.sleep(0.05)
+            approval = asyncio.create_task(line.approve(
+                PermissionRequest("one", "Bash", "Reason", {"command": "rm -r build"}),
+                "/tmp",
+            ))
+            await asyncio.sleep(0.05)
+            pipe.send_text("t")
+            await asyncio.sleep(0.05)
+            assert not approval.done()
+            pipe.send_text("only delete build/tmp\r")
+            result = await asyncio.wait_for(approval, 1)
+            assert result == PermissionAnswer(PermissionResponse.DENY, "only delete build/tmp")
+            assert result.value == "deny"
+            assert line._approval is None
+            assert await line.read("❯") == "queued"
+        finally:
+            await line.close()
+
+
+@pytest.mark.asyncio
+async def test_noninteractive_rejection_with_feedback():
+    answers = iter(["t", "use the staging config"])
+    line = _LineInput(LineTranscript(io.StringIO()), input_fn=lambda prompt: next(answers))
+    result = await line.approve(PermissionRequest("one", "Bash", "pwd", {"command": "pwd"}), "/tmp")
+    assert result == PermissionAnswer(PermissionResponse.DENY, "use the staging config")

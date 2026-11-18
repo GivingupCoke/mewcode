@@ -4,15 +4,19 @@ import asyncio
 import copy
 import inspect
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
+import anthropic
+import httpx
+import openai
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ToolCallRequest
-from langchain.agents.middleware.types import ExtendedModelResponse
+from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -29,8 +33,19 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, ValidationError
 
+from mewcode.config import BudgetConfig, LoopGuardConfig
 from mewcode.context import apply_tool_result_budget, create_replacement_state
+from mewcode.context.manager import is_context_overflow_error
 from mewcode.hooks import HookContext
+from mewcode.langgraph_runtime.loop_guard import (
+    TEAM_HANDOFF_STOP,
+    find_reminder,
+    find_todo_reminder,
+    stop_notice,
+    stop_reason,
+    team_handoff_notice,
+    weighted_tokens,
+)
 from mewcode.langgraph_runtime.state import (
     MewCodeState,
     PreparedToolCall,
@@ -43,22 +58,44 @@ from mewcode.langgraph_runtime.streaming import (
 )
 from mewcode.path_security import absolute_path, secure_read_text
 from mewcode.permissions import Decision, PermissionChecker
-from mewcode.permissions.rules import Rule, build_shell_prefix_rule, extract_content
+from mewcode.permissions.rules import Rule, build_shell_prefix_rule, escape_glob, extract_content
+from mewcode.permissions.checker import DEFAULT_APPROVAL_TTL_SECONDS
+from mewcode.permissions.unconfirmed import UNCONFIRMED_REASON, UnconfirmedOperations
 from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
 from mewcode.runtime.events import (
     CompactNotification,
     ErrorEvent,
+    LoopGuardWarning,
+    PermissionDecisionEvent,
     RetryEvent,
     ToolActivityEvent,
+    approval_choice,
+    denial_message,
 )
+from mewcode.runtime.tool_journal import (
+    JournalUnavailableError,
+    OperationContext,
+    OperationIntent,
+    ToolJournal,
+    arguments_digest,
+    capture_file_state,
+    current_operation,
+    effect_kind,
+    recorded_result,
+)
+from mewcode.runtime.trace import current_tool_call_id
 from mewcode.sandbox import SandboxMode, SandboxPolicy
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.impl.tool_search import ToolSearchTool
 
 log = logging.getLogger(__name__)
 
 ApprovalResponse = Literal["allow", "allow_session", "allow_always", "deny"]
 MAX_EVENT_OUTPUT_CHARS = 1000
+# Wall time of one model call (including retries inside it), stamped on the
+# returned AIMessage so the runtime can put it in the trace.
+MODEL_DURATION_METADATA_KEY = "mewcode_duration_ms"
 OUTPUT_LIMIT_RECOVERY_TOKENS = 64_000
 OUTPUT_LIMIT_CONTINUATION = (
     "Output token limit hit. Resume directly from where you stopped. "
@@ -115,6 +152,16 @@ def _output_limit_settings(model: Any, tokens: int) -> dict[str, int]:
     return {key: tokens}
 
 
+def _result_facts(exit_code: int | None, outcome: str | None) -> dict[str, Any]:
+    """Structured result facts kept on a ToolMessage artifact for evidence."""
+    facts: dict[str, Any] = {}
+    if exit_code is not None:
+        facts["exit_code"] = exit_code
+    if outcome is not None:
+        facts["outcome"] = outcome
+    return facts
+
+
 def _canonical_arguments(tool: Tool, params: BaseModel) -> dict[str, Any]:
     """Serialize validated arguments without inventing omitted MCP fields."""
     if getattr(tool, "authorization_kind", "generic") == "mcp":
@@ -148,10 +195,16 @@ class ModelCompaction:
     event: CompactNotification | ErrorEvent
 
 
-ModelCompactionHandler = Callable[
-    [Sequence[BaseMessage]], Awaitable[ModelCompaction | None]
-]
-NotificationProvider = Callable[[], Sequence[BaseMessage]]
+class ModelCompactionHandler(Protocol):
+    """Compacts graph messages; ``force`` skips the size estimate."""
+
+    def __call__(
+        self, messages: Sequence[BaseMessage], *, force: bool = False
+    ) -> Awaitable[ModelCompaction | None]: ...
+
+
+# Receives the history the next model call extends.
+NotificationProvider = Callable[[Sequence[BaseMessage]], Sequence[BaseMessage]]
 CancellationReporter = Callable[[str, str, CancellationResult], None]
 
 
@@ -176,6 +229,141 @@ class ModelCallLimitExceeded(RuntimeError):
 
     def __init__(self, limit: int) -> None:
         super().__init__(f"Agent reached maximum iterations ({limit} model calls)")
+
+
+class RequestBudgetExceeded(RuntimeError):
+    """Raised once the request used up its time or tokens.
+
+    The token budget is checked before a model call; the time budget also ends
+    a model call that is still running when the time is up.
+    """
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+# What the model SDKs raise when a connection or a silent stream times out:
+# before the response starts they wrap it, in the middle of a stream the HTTP
+# library's own error comes through.
+def _model_timeout_errors() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = [
+        openai.APITimeoutError,
+        anthropic.APITimeoutError,
+        httpx.TimeoutException,
+    ]
+    try:  # the HTTP library of current SDK releases; older releases use httpx
+        import httpx2
+    except ImportError:
+        pass
+    else:
+        errors.append(httpx2.TimeoutException)
+    return tuple(errors)
+
+
+MODEL_TIMEOUT_ERRORS = _model_timeout_errors()
+
+
+class ModelCallTimedOut(RuntimeError):
+    """A model call ended because its service stopped responding."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "模型服务超时：连接没有建立，或流式响应超过 stream_idle_timeout 秒没有收到新数据，"
+            "已中止这次调用。可以直接重试；如果服务确实需要更长的静默时间，在 "
+            "~/.mewcode/providers.yaml 中调大该服务的 stream_idle_timeout（0 表示不限制）。"
+        )
+
+
+# The SDKs retry a call only until response headers arrive and then wrap the
+# error (APIConnectionError, APITimeoutError). Once a stream has started, a
+# broken connection reaches us as the HTTP library's own error, unretried.
+def _stream_transport_errors() -> tuple[type[BaseException], ...]:
+    modules: list[Any] = [httpx]
+    try:
+        import httpx2
+    except ImportError:
+        pass
+    else:
+        modules.append(httpx2)
+    return tuple(
+        error
+        for module in modules
+        for error in (module.TimeoutException, module.NetworkError, module.RemoteProtocolError)
+    )
+
+
+MODEL_STREAM_TRANSPORT_ERRORS = _stream_transport_errors()
+# Error events Anthropic sends inside a stream that already returned 200.
+_ANTHROPIC_RETRYABLE_STREAM_ERRORS = frozenset({"overloaded_error", "api_error"})
+MODEL_STREAM_RETRIES = 1
+MODEL_STREAM_RETRY_DELAY_S = 1.0
+
+
+def _is_retryable_stream_error(error: BaseException) -> bool:
+    if isinstance(error, MODEL_STREAM_TRANSPORT_ERRORS):
+        return True
+    if isinstance(error, anthropic.APIStatusError) and error.status_code == 200:
+        body = error.body if isinstance(error.body, Mapping) else {}
+        detail = body.get("error")
+        kind = detail.get("type") if isinstance(detail, Mapping) else None
+        return kind in _ANTHROPIC_RETRYABLE_STREAM_ERRORS
+    return False
+
+
+class ModelStreamInterrupted(RuntimeError):
+    """A model stream broke off again after its automatic retry."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(
+            f"模型服务的流式响应中途断开（{type(error).__name__}: {error}），"
+            f"自动重试 {MODEL_STREAM_RETRIES} 次后仍失败，已中止这次调用。可以直接重试。"
+        )
+
+
+class MewCodeModelStreamRetryMiddleware(AgentMiddleware[MewCodeState, None]):
+    """Retry a model call once when its stream breaks off mid-response.
+
+    A failed call returned no message, so no tool call from it ran and the
+    retry starts the same request again. Text already streamed from the broken
+    attempt stays on screen; the retry notice marks where the new answer starts.
+    """
+
+    state_schema = MewCodeState
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return await handler(request)
+            except Exception as error:
+                if not _is_retryable_stream_error(error):
+                    raise
+                if attempt >= MODEL_STREAM_RETRIES:
+                    if isinstance(error, MODEL_TIMEOUT_ERRORS):
+                        raise  # the budget middleware explains the idle timeout
+                    raise ModelStreamInterrupted(error) from error
+                attempt += 1
+                log.warning("Model stream broke off, retrying: %r", error)
+                get_stream_writer()(
+                    RetryEvent(
+                        f"模型响应中途断开（{type(error).__name__}），正在自动重试 "
+                        f"{attempt}/{MODEL_STREAM_RETRIES}",
+                        wait=MODEL_STREAM_RETRY_DELAY_S,
+                    )
+                )
+                await asyncio.sleep(MODEL_STREAM_RETRY_DELAY_S)
+
+
+@dataclass(frozen=True)
+class RequestUsage:
+    """What the current request has spent outside the checkpoint."""
+
+    elapsed_s: float
+
+
+RequestUsageProvider = Callable[[], RequestUsage]
 
 
 class InvalidToolCallResponse(ValueError):
@@ -207,8 +395,8 @@ class MewCodeToolCallAdmissionMiddleware(AgentMiddleware[MewCodeState, None]):
 
     state_schema = MewCodeState
 
-    def __init__(self, max_model_calls: int, hook_engine: Any | None = None) -> None:
-        self.max_model_calls = max(0, max_model_calls)
+    def __init__(self, max_model_calls: int | None, hook_engine: Any | None = None) -> None:
+        self.max_model_calls = None if max_model_calls is None else max(0, max_model_calls)
         self.hook_engine = hook_engine
 
     async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
@@ -232,7 +420,10 @@ class MewCodeToolCallAdmissionMiddleware(AgentMiddleware[MewCodeState, None]):
                             )
                 if attempt:
                     raise InvalidToolCallResponse(f"自动重试后仍收到异常响应：{exc}") from exc
-                if int(request.state.get("model_call_count", 0)) >= self.max_model_calls:
+                if (
+                    self.max_model_calls is not None
+                    and int(request.state.get("model_call_count", 0)) >= self.max_model_calls
+                ):
                     raise ModelCallLimitExceeded(self.max_model_calls) from exc
                 get_stream_writer()(RetryEvent("模型响应的工具编号异常，正在自动重试一次"))
                 if self.hook_engine is not None:
@@ -313,15 +504,197 @@ def _permission_check_failed(tool: Tool, exc: Exception) -> Decision:
     )
 
 
+def _report_permission(
+    call_id: str, tool_name: str, decision: Decision, stage: str = "check"
+) -> None:
+    """Send a permission decision to the trace; outside a graph run it is dropped."""
+    try:
+        writer = get_stream_writer()
+    except Exception:  # noqa: BLE001 - no runnable context (direct tool use)
+        return
+    try:
+        writer(
+            PermissionDecisionEvent(
+                call_id, tool_name, str(decision.effect), str(decision.reason), stage
+            )
+        )
+    except Exception:  # noqa: BLE001 - tracing must never block a tool call
+        log.debug("Failed to report permission decision", exc_info=True)
+
+
+def _stamp_model_duration(response: Any, duration_ms: int) -> None:
+    """Record the call duration on the AIMessage(s) the model returned."""
+    candidates: list[Any] = []
+    if isinstance(response, AIMessage):
+        candidates = [response]
+    else:
+        inner = getattr(response, "model_response", response)
+        result = getattr(inner, "result", None)
+        if isinstance(result, list):
+            candidates = [m for m in result if isinstance(m, AIMessage)]
+    for message in candidates:
+        metadata = message.response_metadata
+        if isinstance(metadata, dict):
+            metadata[MODEL_DURATION_METADATA_KEY] = duration_ms
+
+
 def _check_permission(
     checker: PermissionChecker | Any,
     tool: Tool,
     arguments: dict[str, Any],
 ) -> Decision:
     try:
-        return checker.check(tool, arguments)
+        decision = checker.check(tool, arguments)
     except Exception as exc:  # noqa: BLE001 - permission errors must fail closed
         return _permission_check_failed(tool, exc)
+    return _gate_unconfirmed(checker, tool, arguments, decision)
+
+
+def _gate_unconfirmed(
+    checker: PermissionChecker | Any, tool: Tool, arguments: dict[str, Any], decision: Decision
+) -> Decision:
+    """Repeating an operation whose last outcome is unknown needs a fresh approval."""
+    operations = getattr(checker, "unconfirmed_operations", None)
+    if decision.effect == "deny" or not isinstance(operations, UnconfirmedOperations):
+        return decision
+    try:
+        unconfirmed = operations.contains(tool, arguments)
+    except Exception:  # noqa: BLE001 - fail closed: ask
+        unconfirmed = True
+    if not unconfirmed:
+        return decision
+    reason = UNCONFIRMED_REASON if decision.effect == "allow" else f"{decision.reason}；{UNCONFIRMED_REASON}"
+    return Decision(
+        "ask", reason, execution_context=decision.execution_context, persistence_allowed=False
+    )
+
+
+def _note_outcome(
+    checker: PermissionChecker | Any,
+    tool: Tool | None,
+    arguments: dict[str, Any],
+    outcome: str | None,
+    idempotency_key: str | None = None,
+) -> None:
+    """Record an unknown outcome of a side-effecting call, or clear a known one."""
+    operations = getattr(checker, "unconfirmed_operations", None)
+    if not isinstance(operations, UnconfirmedOperations) or tool is None:
+        return
+    try:
+        operations.record(tool, arguments, outcome, idempotency_key)
+    except Exception:  # noqa: BLE001 - bookkeeping never fails the call
+        log.warning("Could not record the outcome of %s", tool.name, exc_info=True)
+
+
+def _repeated_idempotency_key(
+    checker: PermissionChecker | Any, tool: Tool, arguments: dict[str, Any]
+) -> str | None:
+    """The key of the unconfirmed operation this call repeats, if any."""
+    operations = getattr(checker, "unconfirmed_operations", None)
+    if not isinstance(operations, UnconfirmedOperations):
+        return None
+    try:
+        return operations.idempotency_key(tool, arguments)
+    except Exception:  # noqa: BLE001 - a fresh key only loses deduplication
+        log.warning("Could not look up the operation of %s", tool.name, exc_info=True)
+        return None
+
+
+def _ignore_ref(ref: Mapping[str, Any]) -> None:
+    """Without a journal there is nothing to recover from; keep no reference."""
+    del ref
+
+
+@dataclass
+class _RunningOperation:
+    journal: ToolJournal | None
+    context: OperationContext
+
+    def finish(self, status: Any, output: str, outcome: str | None) -> None:
+        if self.journal is not None:
+            self.journal.finish(self.context.operation_id, status, output, outcome)
+
+
+def _cancel_outcome(outcome: CancellationResult | None) -> str | None:
+    if outcome is None or outcome.status in (
+        CancellationStatus.UNKNOWN,
+        CancellationStatus.STILL_RUNNING,
+        CancellationStatus.FAILED,
+    ):
+        return "unknown"
+    return None
+
+
+# Wall clock for approval lifetimes; it survives restarts, unlike monotonic time.
+_wall_clock: Callable[[], float] = time.time
+_GIT_PUSH = re.compile(r"\bgit\b[^;&|\n]*\bpush\b")
+
+
+def _approval_description(description: str, decision: Decision) -> str:
+    if UNCONFIRMED_REASON in decision.reason:
+        return f"⚠ {UNCONFIRMED_REASON}\n{description}"
+    return description
+
+
+def _approval_root(checker: PermissionChecker | Any, context: ToolExecutionContext | None) -> str:
+    if context is not None and context.working_directory:
+        return context.working_directory
+    sandbox = getattr(checker, "sandbox", None)
+    return str(getattr(sandbox, "project_root", "."))
+
+
+def _git_identity(root: str) -> dict[str, str] | None:
+    from mewcode.filehistory.git_state import identity
+
+    try:
+        return identity(Path(root))
+    except Exception:  # noqa: BLE001 - treated as "no Git state"
+        return None
+
+
+def _capture_approval_binding(
+    tool_name: str, arguments: Mapping[str, Any], root: str
+) -> dict[str, Any]:
+    """What an approval request is tied to: when it was made and, for a push, the commit."""
+    binding: dict[str, Any] = {"requested_at": _wall_clock()}
+    command = arguments.get("command")
+    if tool_name == "Bash" and isinstance(command, str) and _GIT_PUSH.search(command):
+        state = _git_identity(root)
+        if state is not None:
+            binding["git"] = {"branch": state["branch"], "head": state["head"]}
+    return binding
+
+
+def _approval_binding_problem(
+    binding: Mapping[str, Any] | None, checker: PermissionChecker | Any, root: str
+) -> str | None:
+    """Why an approval no longer covers the call; None while it still does."""
+    if not binding:
+        return None
+    ttl = getattr(checker, "approval_ttl_seconds", None)
+    if not isinstance(ttl, int) or isinstance(ttl, bool):
+        ttl = DEFAULT_APPROVAL_TTL_SECONDS
+    requested = binding.get("requested_at")
+    if ttl > 0 and isinstance(requested, (int, float)):
+        age = _wall_clock() - requested
+        if age > ttl:
+            return (
+                f"Permission denied: 审批已过期（请求发起于 {int(age // 60)} 分钟前，"
+                f"有效期 {max(1, ttl // 60)} 分钟），这次调用没有执行。环境可能已经变化；"
+                "如果仍需执行，请重新发起这次调用，让用户按当前状态确认。"
+            )
+    approved = binding.get("git")
+    if isinstance(approved, Mapping):
+        state = _git_identity(root)
+        current = {"branch": state["branch"], "head": state["head"]} if state else None
+        if current != dict(approved):
+            before = f"{approved.get('branch', '')}@{str(approved.get('head', ''))[:8]}"
+            after = f"{current['branch']}@{current['head'][:8]}" if current else "（无法读取）"
+            return (
+                f"Permission denied: 审批后本地提交已变化（{before} → {after}），"
+                "推送的内容可能和用户批准时不同，这次调用没有执行。请重新发起这次调用，让用户确认新的提交。"
+            )
+    return None
 
 
 def _recheck_permission(
@@ -432,6 +805,23 @@ def _deserialize_execution_context(
     ).with_path_bindings(data.get("authorized_paths", []))
 
 
+ToolJournalProvider = Callable[[], ToolJournal | None]
+
+
+def _file_target(
+    params: BaseModel, context: ToolExecutionContext | None
+) -> Path | None:
+    raw = getattr(params, "file_path", None)
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        if context is not None:
+            return context.resolve_path(raw)
+        return Path(raw).expanduser().resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+
+
 def langchain_tools_from_registry(
     registry: ToolRegistry,
     *,
@@ -441,12 +831,14 @@ def langchain_tools_from_registry(
     execution_scope_id: str | None = None,
     execution_scope_initializer: ExecutionScopeInitializer | None = None,
     include_deferred: bool = False,
+    defer_loading: bool = False,
 ) -> list[BaseTool]:
     """Wrap MewCode tools as executable LangChain tools.
 
     Direct invocation still goes through the same validation, Hook, permission,
     sandbox-context, and post-Hook lifecycle used by the agent middleware.
     Calls requiring approval fail closed unless an approval handler is supplied.
+    ``defer_loading`` marks deferred tools for provider-side tool search.
     """
 
     adapters: list[BaseTool] = []
@@ -491,15 +883,16 @@ def langchain_tools_from_registry(
             )
             return cast(str, update["messages"][0].content)
 
-        adapters.append(
-            StructuredTool.from_function(
-                coroutine=execute_adapter,
-                name=tool.name,
-                description=tool.description,
-                args_schema=tool.params_model,
-                infer_schema=False,
-            )
+        adapter = StructuredTool.from_function(
+            coroutine=execute_adapter,
+            name=tool.name,
+            description=tool.description,
+            args_schema=tool.params_model,
+            infer_schema=False,
         )
+        if defer_loading and getattr(tool, "should_defer", False):
+            adapter.extras = {"defer_loading": True}
+        adapters.append(adapter)
     return adapters
 
 
@@ -582,6 +975,7 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
                 if self.permission_checker is not None
                 else Decision("allow", "no permission checker")
             )
+            _report_permission(call_id, name, decision)
             status: Literal["ready", "approval", "input", "plan", "rejected"]
             if decision.effect == "deny":
                 prepared[call_id] = self._rejected(
@@ -606,18 +1000,29 @@ class MewCodeToolPreparationMiddleware(AgentMiddleware[MewCodeState, None]):
                 "arguments": canonical,
                 "status": status,
                 "reason": decision.reason,
-                "description": MewCodeSecureToolNode(
-                    self.registry,
-                    permission_checker=self.permission_checker,
-                )._permission_description(call, tool, decision.execution_context),
+                "description": _approval_description(
+                    MewCodeSecureToolNode(
+                        self.registry,
+                        permission_checker=self.permission_checker,
+                    )._permission_description(call, tool, decision.execution_context),
+                    decision,
+                ),
                 "allow_session": is_mcp and decision.persistence_allowed,
-                "allow_always": not is_mcp or decision.persistence_allowed,
+                # Destructive and repeated-unconfirmed operations are approved
+                # one run at a time.
+                "allow_always": decision.persistence_allowed,
                 "input_payload": {"questions": canonical.get("questions", [])},
                 "batch_index": 0,
                 "execution_context": _serialize_execution_context(
                     decision.execution_context
                 ),
             }
+            if status == "approval":
+                prepared_call["approval_binding"] = _capture_approval_binding(
+                    name,
+                    canonical,
+                    _approval_root(self.permission_checker, decision.execution_context),
+                )
             prepared[call_id] = prepared_call
             if decision.execution_context is not None:
                 self.execution_contexts[f"{batch_id}:{call_index}"] = (
@@ -835,6 +1240,7 @@ class MewCodeApprovalMiddleware(AgentMiddleware[MewCodeState, None]):
                 "description": prepared["description"],
                 "allow_session": prepared["allow_session"],
                 "allow_always": prepared["allow_always"],
+                "requested_at": prepared.get("approval_binding", {}).get("requested_at"),
             }
             response = interrupt(payload)
             responses[call_id] = response
@@ -842,7 +1248,7 @@ class MewCodeApprovalMiddleware(AgentMiddleware[MewCodeState, None]):
         return {"interrupt_responses": responses}
 
     def _persist_approval(self, prepared: PreparedToolCall, response: Any) -> None:
-        normalized = getattr(response, "value", response)
+        normalized, _feedback = approval_choice(response)
         if normalized not in {"allow_session", "allow_always"}:
             return
         if normalized == "allow_session" and not prepared["allow_session"]:
@@ -885,9 +1291,13 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         execution_contexts: dict[str, ToolExecutionContext] | None = None,
         tool_result_session_dir: Path | None = None,
         cancellation_reporter: CancellationReporter | None = None,
+        native_tool_search: dict[str, Any] | None = None,
+        tool_journal_provider: ToolJournalProvider | None = None,
     ) -> None:
         self.registry = registry
         self.adapters = adapters
+        self.tool_journal_provider = tool_journal_provider
+        self.native_tool_search = native_tool_search
         self.permission_checker = permission_checker
         self.hook_engine = hook_engine
         self.execution_scope_id = execution_scope_id
@@ -910,18 +1320,9 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             execution_scope_id=self.execution_scope_id,
             execution_scope_initializer=self.execution_scope_initializer,
             include_deferred=True,
+            defer_loading=self._native_search_active(),
         )
-        enabled_names = {
-            tool.name
-            for tool in self.registry.list_tools()
-            if self.registry.is_enabled(tool.name)
-            and (
-                not getattr(tool, "should_defer", False)
-                or self.registry.is_discovered(tool.name)
-            )
-        }
-        tools = [tool for tool in adapters if getattr(tool, "name", None) in enabled_names]
-        overrides: dict[str, Any] = {"tools": tools}
+        overrides: dict[str, Any] = {"tools": self._offered_tools(adapters)}
         if self.tool_result_session_dir is not None:
             conversation, _ = langchain_messages_to_conversation(request.messages)
             model_conversation, _ = apply_tool_result_budget(
@@ -947,7 +1348,53 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             overrides["system_message"] = SystemMessage(
                 content=self.system_prompt_provider()
             )
-        return await handler(request.override(**overrides))
+        started = time.monotonic()
+        response = await handler(request.override(**overrides))
+        _stamp_model_duration(response, round((time.monotonic() - started) * 1000))
+        return response
+
+    def _native_search_active(self) -> bool:
+        return self.native_tool_search is not None and bool(
+            self.registry.all_deferred_tool_names()
+        )
+
+    def _offered_tools(self, adapters: list[BaseTool]) -> list[Any]:
+        """Tools for this model call.
+
+        Native search declares every tool on every call, deferred ones marked
+        ``defer_loading``, so discovery never edits the request prefix. The
+        server search tool goes last: prompt caching tags the last BaseTool,
+        and a deferred tool must not carry ``cache_control``.
+        """
+
+        enabled = {
+            tool.name
+            for tool in self.registry.list_tools()
+            if self.registry.is_enabled(tool.name)
+        }
+        if self._native_search_active():
+            assert self.native_tool_search is not None
+            offered = [
+                tool
+                for tool in adapters
+                if tool.name in enabled and tool.name != ToolSearchTool.name
+            ]
+            immediate = [
+                tool for tool in offered if not (tool.extras or {}).get("defer_loading")
+            ]
+            deferred = [
+                tool for tool in offered if (tool.extras or {}).get("defer_loading")
+            ]
+            return [*immediate, *deferred, dict(self.native_tool_search)]
+        return [
+            tool
+            for tool in adapters
+            if tool.name in enabled
+            and (
+                not getattr(self.registry.get(tool.name), "should_defer", False)
+                or self.registry.is_discovered(tool.name)
+            )
+        ]
 
     async def awrap_tool_call(
         self,
@@ -997,15 +1444,28 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         response = request.state.get("interrupt_responses", {}).get(call_id)
         approval_granted = False
         if prepared["status"] == "approval":
-            normalized = getattr(response, "value", response)
+            normalized, _feedback = approval_choice(response)
             if normalized not in {"allow", "allow_session", "allow_always"}:
                 return self._message(
                     request,
-                    "Permission denied: tool call cancelled by user before execution",
+                    denial_message(
+                        response,
+                        "Permission denied: tool call cancelled by user before execution",
+                    ),
                     True,
                     0.0,
                 )
             approval_granted = True
+            problem = _approval_binding_problem(
+                prepared.get("approval_binding"),
+                self.permission_checker,
+                _approval_root(
+                    self.permission_checker,
+                    _deserialize_execution_context(prepared.get("execution_context")),
+                ),
+            )
+            if problem is not None:
+                return self._message(request, problem, True, 0.0)
 
         tool = self.registry.get(prepared["tool_name"])
         if tool is None or not self.registry.is_enabled(prepared["tool_name"]):
@@ -1036,6 +1496,10 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                 prepared["arguments"],
                 execution_context,
             )
+            if decision.effect == "deny" or (
+                decision.effect == "ask" and not approval_granted
+            ):
+                _report_permission(call_id, tool.name, decision, "recheck")
             if decision.effect == "deny":
                 return self._message(
                     request,
@@ -1162,22 +1626,152 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                 execution_context,
                 activity_callback=report_activity,
             )
+        operation = self._begin_operation(
+            request, prepared, tool, params, execution_context
+        )
+        if isinstance(operation, ToolMessage):
+            return operation
+        key = operation.context.idempotency_key if operation is not None else None
+        call_token = current_tool_call_id.set(call_id)
+        # Set even to None: a nested runtime must not inherit its parent's operation.
+        operation_token = current_operation.set(
+            operation.context if operation is not None else None
+        )
         try:
             result = await tool.execute_authorized(params, execution_context)
         except asyncio.CancelledError:
+            outcome = getattr(tool, "last_cancellation", None)
+            if not isinstance(outcome, CancellationResult):
+                outcome = CancellationResult(CancellationStatus.UNKNOWN)
+            cancel_outcome = _cancel_outcome(outcome)
+            _note_outcome(
+                self.permission_checker, tool, prepared["arguments"], cancel_outcome, key
+            )
+            if operation is not None:
+                operation.finish(
+                    "cancelled", outcome.llm_text(call.tool_name), cancel_outcome
+                )
             if self.cancellation_reporter is not None:
-                outcome = getattr(tool, "last_cancellation", None)
-                if not isinstance(outcome, CancellationResult):
-                    outcome = CancellationResult(CancellationStatus.UNKNOWN)
                 self.cancellation_reporter(call_id, call.tool_name, outcome)
             await self._run_cancelled_hook(node, call)
             raise
         except Exception as exc:  # noqa: BLE001 - tool failures become ToolMessages
             result = ToolResult(f"Tool execution error: {exc}", is_error=True)
+        finally:
+            current_operation.reset(operation_token)
+            current_tool_call_id.reset(call_token)
+        if operation is not None:
+            operation.finish(
+                "failed" if result.is_error else "succeeded",
+                result.output,
+                result.outcome,
+            )
         elapsed = time.monotonic() - started
+        _note_outcome(
+            self.permission_checker, tool, prepared["arguments"], result.outcome, key
+        )
         await self._run_post_hook(node, call)
         return self._message(
-            request, result.output, result.is_error, elapsed, executed=True
+            request,
+            result.output,
+            result.is_error,
+            elapsed,
+            executed=True,
+            exit_code=result.exit_code,
+            outcome=result.outcome,
+        )
+
+    def _begin_operation(
+        self,
+        request: ToolCallRequest,
+        prepared: Mapping[str, Any],
+        tool: Tool,
+        params: BaseModel,
+        execution_context: ToolExecutionContext | None,
+    ) -> _RunningOperation | ToolMessage | None:
+        """Identify a side-effecting call and durably record it before it runs.
+
+        Returns the running operation to finish, ``None`` for a call without
+        side effects, or a ToolMessage that replaces execution: the journal is
+        unavailable (fail closed) or this operation already started once and
+        must not run again.
+        """
+
+        effect = effect_kind(tool)
+        if effect is None:
+            return None
+        call_id = str(request.tool_call["id"])
+        operation_id = str(prepared.get("internal_call_id") or call_id)
+        arguments = dict(prepared.get("arguments", {}))
+        idempotency_key = (
+            _repeated_idempotency_key(self.permission_checker, tool, arguments)
+            or operation_id
+        )
+        journal: ToolJournal | None = None
+        if self.tool_journal_provider is not None:
+            try:
+                journal = self.tool_journal_provider()
+            except (JournalUnavailableError, OSError) as exc:
+                return self._journal_unavailable(request, exc)
+        if journal is None:
+            return _RunningOperation(
+                None, OperationContext(operation_id, idempotency_key, _ignore_ref)
+            )
+        pre_state = None
+        if effect == "file":
+            target = _file_target(params, execution_context)
+            if target is not None:
+                pre_state = capture_file_state(target)
+        intent = OperationIntent(
+            operation_id=operation_id,
+            tool_call_id=call_id,
+            tool_name=tool.name,
+            effect=effect,
+            arguments_digest=arguments_digest(arguments),
+            pre_state=pre_state,
+            idempotency_key=idempotency_key,
+        )
+        try:
+            existing = journal.begin(intent)
+        except (JournalUnavailableError, OSError) as exc:
+            return self._journal_unavailable(request, exc)
+        if existing is not None:
+            recovered = recorded_result(existing)
+            _note_outcome(
+                self.permission_checker, tool, arguments, recovered.outcome, existing.key
+            )
+            log.warning(
+                "Tool operation %s was already started; returning its journaled "
+                "outcome instead of running it again",
+                operation_id,
+            )
+            return self._message(
+                request,
+                recovered.content,
+                recovered.is_error,
+                0.0,
+                executed=True,
+                outcome=recovered.outcome,
+            )
+
+        def record_ref(ref: Mapping[str, Any]) -> None:
+            journal.set_effect_ref(operation_id, ref)
+
+        return _RunningOperation(
+            journal, OperationContext(operation_id, idempotency_key, record_ref)
+        )
+
+    def _journal_unavailable(
+        self, request: ToolCallRequest, exc: BaseException
+    ) -> ToolMessage:
+        log.error("Tool journal unavailable: %s", exc)
+        return self._message(
+            request,
+            "Error: MewCode could not record this tool call in its crash-recovery "
+            f"journal ({exc}); side-effecting tools are refused until the "
+            "journal is writable again.",
+            True,
+            0.0,
         )
 
     async def _validate_plan_request(
@@ -1241,6 +1835,8 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         elapsed: float,
         *,
         executed: bool = False,
+        exit_code: int | None = None,
+        outcome: str | None = None,
     ) -> ToolMessage:
         prepared = request.state.get("prepared_calls", {}).get(
             str(request.tool_call["id"]), {}
@@ -1254,6 +1850,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                 "elapsed": elapsed,
                 "executed": executed,
                 "internal_call_id": prepared.get("internal_call_id"),
+                **_result_facts(exit_code, outcome),
             },
         )
 
@@ -1269,11 +1866,112 @@ class MewCodeNotificationMiddleware(AgentMiddleware[MewCodeState, None]):
     async def abefore_model(
         self, state: MewCodeState, runtime: Any
     ) -> dict[str, Any] | None:
-        del state, runtime
+        del runtime
         if self.provider is None:
             return None
-        messages = list(self.provider())
+        if stop_reason(state.get("messages", [])) == TEAM_HANDOFF_STOP:
+            # The lead cannot act in its closing call; leave the reports
+            # queued so they wake it in the next turn instead.
+            return None
+        messages = list(self.provider(state.get("messages", [])))
         return {"messages": messages} if messages else None
+
+
+TeamHandoffProvider = Callable[[], str]
+
+
+class MewCodeTeamHandoffMiddleware(AgentMiddleware[MewCodeState, None]):
+    """End the lead's turn once its teammates have all the work that can start.
+
+    Checked before each model call that follows a tool step, never before the
+    first call of a request: a woken lead must first see what woke it.
+    """
+
+    state_schema = MewCodeState
+
+    def __init__(self, provider: TeamHandoffProvider | None) -> None:
+        self.provider = provider
+
+    async def abefore_model(
+        self, state: MewCodeState, runtime: Any
+    ) -> dict[str, Any] | None:
+        del runtime
+        if self.provider is None:
+            return None
+        messages = state.get("messages", [])
+        if not messages or not isinstance(messages[-1], ToolMessage):
+            return None
+        if stop_reason(messages) is not None:
+            return None
+        in_flight = self.provider()
+        if not in_flight:
+            return None
+        return {"messages": [team_handoff_notice(in_flight)]}
+
+
+class MewCodeTodoReminderMiddleware(AgentMiddleware[MewCodeState, None]):
+    """Show unfinished todo items again when the list has not been updated.
+
+    The reminder goes at the end of the history, so the cached prefix stays.
+    """
+
+    state_schema = MewCodeState
+
+    def __init__(self, config: LoopGuardConfig | None) -> None:
+        self.config = config or LoopGuardConfig()
+
+    async def abefore_model(
+        self, state: MewCodeState, runtime: Any
+    ) -> dict[str, Any] | None:
+        del runtime
+        messages = state.get("messages", [])
+        if stop_reason(messages) is not None:
+            return None
+        reminder = find_todo_reminder(messages, self.config)
+        return {"messages": [reminder]} if reminder is not None else None
+
+
+class MewCodeLoopGuardMiddleware(AgentMiddleware[MewCodeState, None]):
+    """Append a reminder when the agent keeps repeating itself.
+
+    Advisory only: the reminder goes at the end of the history, so the cached
+    prefix is unchanged, and no tool call is blocked.
+    """
+
+    state_schema = MewCodeState
+
+    def __init__(self, config: LoopGuardConfig | None) -> None:
+        self.config = config or LoopGuardConfig()
+
+    async def abefore_model(
+        self, state: MewCodeState, runtime: Any
+    ) -> dict[str, Any] | None:
+        del runtime
+        messages = state.get("messages", [])
+        if stop_reason(messages) is not None:
+            return None
+        reminder = find_reminder(messages, self.config)
+        if reminder is None:
+            return self._stop_if_still_looping(messages)
+        get_stream_writer()(
+            LoopGuardWarning(
+                reminder.kind, reminder.tool_name, reminder.count, reminder.threshold
+            )
+        )
+        return {"messages": [reminder.message()]}
+
+    def _stop_if_still_looping(self, messages: Any) -> dict[str, Any] | None:
+        if not self.config.stop_after_reminders:
+            return None
+        due = find_reminder(messages, self.config, ignore_cap=True)
+        if due is None:
+            return None
+        subject = f" ({due.tool_name})" if due.tool_name else ""
+        detail = (
+            f"the loop guard already reminded you {self.config.max_reminders} "
+            f"time(s) and the {due.kind} pattern{subject} continues"
+        )
+        return {"messages": [stop_notice("loop", detail)]}
 
 
 class MewCodeLifecycleMiddleware(AgentMiddleware[MewCodeState, None]):
@@ -1296,7 +1994,24 @@ class MewCodeLifecycleMiddleware(AgentMiddleware[MewCodeState, None]):
         await self.hook_engine.run_hooks(
             "pre_send", HookContext(event_name="pre_send")
         )
-        return None
+        # Prompt Hooks are appended to the history and kept there, so the
+        # system prompt (and the cached prefix behind it) never changes.
+        drain = getattr(self.hook_engine, "get_prompt_messages", None)
+        prompts = cast(list[str], drain()) if callable(drain) else []
+        if not prompts:
+            return None
+        return {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "<system-reminder>\nHook injected context:\n"
+                        f"{prompt}\n</system-reminder>"
+                    ),
+                    additional_kwargs={RUNTIME_NOTIFICATION_MESSAGE_KEY: True},
+                )
+                for prompt in prompts
+            ]
+        }
 
     async def aafter_model(
         self, state: MewCodeState, runtime: Any
@@ -1314,7 +2029,13 @@ class MewCodeLifecycleMiddleware(AgentMiddleware[MewCodeState, None]):
 
 
 class MewCodeCompactionMiddleware(AgentMiddleware[MewCodeState, None]):
-    """Compact authoritative graph messages immediately before every model call."""
+    """Compact authoritative graph messages immediately before every model call.
+
+    The check before the call works from an estimate. When the provider still
+    rejects the request as larger than its context window, the history is
+    compacted once more, unconditionally, and the call is retried once; a
+    second rejection is reported as it is.
+    """
 
     state_schema = MewCodeState
 
@@ -1340,23 +2061,202 @@ class MewCodeCompactionMiddleware(AgentMiddleware[MewCodeState, None]):
             ]
         }
 
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        try:
+            return await handler(request)
+        except Exception as error:
+            if self.handler is None or not is_context_overflow_error(error):
+                raise
+            overflow = error
+        log.warning("Model input exceeded the context window, compacting: %s", overflow)
+        compaction = await self.handler(
+            list(request.state.get("messages", [])), force=True
+        )
+        if compaction is None or compaction.messages is None:
+            if compaction is not None:
+                get_stream_writer()(compaction.event)
+            raise overflow
+        get_stream_writer()(compaction.event)
+        replacement = list(compaction.messages)
+        response = await handler(request.override(messages=replacement))
+        # Applied after the model response: the compacted history followed by
+        # this call's answer replaces the history that no longer fit.
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(
+                update={
+                    "messages": [
+                        RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                        *replacement,
+                        *response.result,
+                    ]
+                }
+            ),
+        )
+
 
 class MewCodeModelCallLimitMiddleware(AgentMiddleware[MewCodeState, None]):
-    """Count primary model calls independently from LangGraph node steps."""
+    """Count primary model calls independently from LangGraph node steps.
+
+    With ``max_model_calls`` None the calls are only counted, for the report.
+    """
 
     state_schema = MewCodeState
 
-    def __init__(self, max_model_calls: int) -> None:
-        self.max_model_calls = max(0, max_model_calls)
+    def __init__(self, max_model_calls: int | None) -> None:
+        self.max_model_calls = None if max_model_calls is None else max(0, max_model_calls)
 
     async def abefore_model(
         self, state: MewCodeState, runtime: Any
     ) -> dict[str, Any]:
         del runtime
         count = int(state.get("model_call_count", 0) or 0)
-        if count >= self.max_model_calls:
+        if self.max_model_calls is None or count < self.max_model_calls:
+            return {"model_call_count": count + 1}
+        if stop_reason(state.get("messages", [])) is not None:
             raise ModelCallLimitExceeded(self.max_model_calls)
-        return {"model_call_count": count + 1}
+        # One tool-free call beyond the limit lets the model report back.
+        return {
+            "model_call_count": count + 1,
+            "messages": [
+                stop_notice(
+                    "model_calls",
+                    f"it reached the limit of {self.max_model_calls} model calls",
+                )
+            ],
+        }
+
+
+class MewCodeBudgetMiddleware(AgentMiddleware[MewCodeState, None]):
+    """Stop a request once its time or tokens run out.
+
+    Tokens are counted after each model call and checked before the next one.
+    Time is checked before each model call and also bounds the call itself, so
+    a model call that hangs cannot outlive the request's time budget. A model
+    call that timed out in the HTTP client is reported with the setting that
+    controls it.
+    """
+
+    state_schema = MewCodeState
+
+    def __init__(
+        self,
+        budget: BudgetConfig | None,
+        usage_provider: RequestUsageProvider | None,
+    ) -> None:
+        self.budget = budget or BudgetConfig()
+        self.usage_provider = usage_provider
+
+    async def abefore_model(
+        self, state: MewCodeState, runtime: Any
+    ) -> dict[str, Any] | None:
+        del runtime
+        tokens = int(state.get("request_tokens", 0) or 0)
+        limit = self.budget.max_request_tokens
+        if limit is not None and tokens >= limit:
+            raise RequestBudgetExceeded(
+                "tokens", f"已用约 {tokens:,} token，达到本次请求的 token 预算（{limit:,}）"
+            )
+        seconds = self.budget.max_request_seconds
+        if seconds is not None and self.usage_provider is not None:
+            elapsed = self.usage_provider().elapsed_s
+            if elapsed >= seconds:
+                raise RequestBudgetExceeded(
+                    "time", f"已用时 {elapsed:.0f} 秒，达到本次请求的时长上限（{seconds} 秒）"
+                )
+        return None
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        try:
+            seconds = self.budget.max_request_seconds
+            if seconds is None or self.usage_provider is None:
+                return await handler(request)
+            remaining = max(seconds - self.usage_provider().elapsed_s, 0.0)
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    return await handler(request)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                raise RequestBudgetExceeded(
+                    "time",
+                    f"模型调用进行中达到本次请求的时长上限（{seconds} 秒），已中止这次调用",
+                ) from None
+        except MODEL_TIMEOUT_ERRORS as error:
+            raise ModelCallTimedOut() from error
+
+    async def aafter_model(
+        self, state: MewCodeState, runtime: Any
+    ) -> dict[str, Any] | None:
+        del runtime
+        messages = state.get("messages", [])
+        last = messages[-1] if messages else None
+        if not isinstance(last, AIMessage):
+            return None
+        spent = weighted_tokens(last.usage_metadata)
+        if not spent:
+            return None
+        return {"request_tokens": int(state.get("request_tokens", 0) or 0) + spent}
+
+
+class MewCodeWrapUpMiddleware(AgentMiddleware[MewCodeState, None]):
+    """After a stop notice, drop any tool call the model still makes.
+
+    The tool list stays bound, so the cached prompt prefix still applies; the
+    stop notice tells the model not to use it, and this enforces it.
+    """
+
+    state_schema = MewCodeState
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        response = await handler(request)
+        if stop_reason(request.messages) is None:
+            return response
+        return _without_tool_calls(response)
+
+
+_TOOL_CALL_BLOCK_TYPES = frozenset({"tool_use", "tool_call", "function_call"})
+
+
+def _without_tool_calls(response: Any) -> Any:
+    if isinstance(response, AIMessage):
+        return _strip_tool_calls(response)
+    if isinstance(response, ExtendedModelResponse):
+        return ExtendedModelResponse(
+            model_response=_without_tool_calls(response.model_response),
+            command=response.command,
+        )
+    if isinstance(response, ModelResponse):
+        return ModelResponse(
+            result=[
+                _strip_tool_calls(m) if isinstance(m, AIMessage) else m
+                for m in response.result
+            ],
+            structured_response=response.structured_response,
+        )
+    return response
+
+
+def _strip_tool_calls(message: AIMessage) -> AIMessage:
+    if not message.tool_calls and not message.invalid_tool_calls:
+        return message
+    content: Any = message.content
+    if isinstance(content, list):
+        content = [
+            block
+            for block in content
+            if not (isinstance(block, dict) and block.get("type") in _TOOL_CALL_BLOCK_TYPES)
+        ]
+    extra = {k: v for k, v in message.additional_kwargs.items() if k != "tool_calls"}
+    return message.model_copy(
+        update={
+            "content": content,
+            "tool_calls": [],
+            "invalid_tool_calls": [],
+            "additional_kwargs": extra,
+        }
+    )
 
 
 class MewCodeOutputLimitRecoveryMiddleware(AgentMiddleware[MewCodeState, None]):
@@ -1532,6 +2432,7 @@ class MewCodeSecureToolNode:
             decision = _check_permission(
                 permission_checker, tool, canonical_arguments
             )
+            _report_permission(call.tool_call_id, call.tool_name, decision)
             execution_context = self._bind_execution_scope(decision.execution_context)
             denied, approval_granted = await self._resolve_permission(
                 canonical_call, tool, decision, permission_checker
@@ -1562,6 +2463,12 @@ class MewCodeSecureToolNode:
                 prepared.call.arguments,
                 prepared.execution_context,
             )
+            if decision.effect == "deny" or (
+                decision.effect == "ask" and not prepared.approval_granted
+            ):
+                _report_permission(
+                    prepared.call.tool_call_id, prepared.call.tool_name, decision, "recheck"
+                )
             if decision.effect == "deny":
                 return f"Permission denied after revalidation: {decision.reason}"
             if decision.effect == "ask" and not prepared.approval_granted:
@@ -1602,23 +2509,36 @@ class MewCodeSecureToolNode:
             return "Permission denied: no approval handler is configured", False
 
         is_mcp = getattr(tool, "authorization_kind", "generic") == "mcp"
+        root = _approval_root(permission_checker, decision.execution_context)
+        binding = _capture_approval_binding(call.tool_name, call.arguments, root)
         request = ToolApprovalRequest(
             tool_call_id=call.tool_call_id,
             tool_name=call.tool_name,
-            description=self._permission_description(call, tool, decision.execution_context),
+            description=_approval_description(
+                self._permission_description(call, tool, decision.execution_context),
+                decision,
+            ),
             arguments=call.arguments,
             allow_session=is_mcp and decision.persistence_allowed,
-            allow_always=(not is_mcp or decision.persistence_allowed),
+            allow_always=decision.persistence_allowed,
         )
         response = self.approval_handler(request)
         if inspect.isawaitable(response):
             response = await response
-        normalized = getattr(response, "value", response)
+        normalized, _feedback = approval_choice(response)
         if normalized not in {"allow", "allow_session", "allow_always", "deny"}:
             return "Permission denied: invalid approval response", False
         if normalized == "deny":
-            return "Permission denied: user rejected this operation", False
-        if is_mcp and not decision.persistence_allowed:
+            return (
+                denial_message(
+                    response, "Permission denied: user rejected this operation"
+                ),
+                False,
+            )
+        problem = _approval_binding_problem(binding, permission_checker, root)
+        if problem is not None:
+            return problem, False
+        if not decision.persistence_allowed:
             normalized = "allow"
         persistence_error = self._persist_approval(
             tool,
@@ -1660,8 +2580,10 @@ class MewCodeSecureToolNode:
             if rule is not None:
                 permission_checker.rule_engine.append_local_prefix_rule(rule)
         else:
+            # The approved value itself, not a wildcard: "[ab].py" must not
+            # cover "a.py".
             permission_checker.rule_engine.append_local_rule(
-                Rule(tool_name=call.tool_name, pattern=content, effect="allow")
+                Rule(tool_name=call.tool_name, pattern=escape_glob(content), effect="allow")
             )
         return None
 
@@ -1669,17 +2591,45 @@ class MewCodeSecureToolNode:
         if prepared.tool is None or prepared.params is None:
             raise RuntimeError("tool call was not authorized before execution")
         started = time.monotonic()
+        # Direct invocation has no journal, but a repeat of an unconfirmed
+        # operation must still carry the original idempotency key.
+        operation = None
+        key = None
+        if effect_kind(prepared.tool) is not None:
+            key = (
+                _repeated_idempotency_key(
+                    self.permission_checker, prepared.tool, prepared.call.arguments
+                )
+                or prepared.call.tool_call_id
+            )
+            operation = OperationContext(prepared.call.tool_call_id, key, _ignore_ref)
+        call_token = current_tool_call_id.set(prepared.call.tool_call_id)
+        operation_token = current_operation.set(operation)
         try:
             result = await prepared.tool.execute_authorized(
                 prepared.params, prepared.execution_context
             )
         except asyncio.CancelledError:
+            cancellation = getattr(prepared.tool, "last_cancellation", None)
+            _note_outcome(
+                self.permission_checker,
+                prepared.tool,
+                prepared.call.arguments,
+                _cancel_outcome(cancellation if isinstance(cancellation, CancellationResult) else None),
+                key,
+            )
             await self._run_cancelled_hook(prepared.call)
             raise
         except Exception as exc:  # noqa: BLE001 - tool failures become ToolResults
             result = ToolResult(
                 output=f"Tool execution error: {exc}", is_error=True
             )
+        finally:
+            current_operation.reset(operation_token)
+            current_tool_call_id.reset(call_token)
+        _note_outcome(
+            self.permission_checker, prepared.tool, prepared.call.arguments, result.outcome, key
+        )
         return _ExecutedCall(
             call=prepared.call,
             result=result,
@@ -1784,5 +2734,6 @@ class MewCodeSecureToolNode:
             artifact={
                 "elapsed": executed.elapsed,
                 "executed": executed.executed,
+                **_result_facts(executed.result.exit_code, executed.result.outcome),
             },
         )

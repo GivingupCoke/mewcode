@@ -108,6 +108,10 @@ class HookContext:
     file_path: str = ""
     message: str = ""
     error: str = ""
+    # turn_end only: the turn's evidence (TurnEvidence.to_dict()) and whether
+    # this turn already went back to the model once because of a hook.
+    evidence: dict[str, Any] | None = None
+    stop_hook_active: bool = False
 
     def get_field(self, name: str) -> str:
         if name == "tool":
@@ -127,6 +131,9 @@ class HookContext:
         result = result.replace("$FILE_PATH", self.file_path)
         result = result.replace("$MESSAGE", self.message)
         result = result.replace("$ERROR", self.error)
+        result = result.replace(
+            "$EVIDENCE_STATUS", str((self.evidence or {}).get("status", ""))
+        )
         for key, value in self.tool_args.items():
             result = result.replace(f"$TOOL_ARGS.{key}", str(value))
         return result

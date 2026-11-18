@@ -25,7 +25,10 @@ from mewcode.conversation import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from mewcode.langgraph_runtime.state import RUNTIME_NOTIFICATION_MESSAGE_KEY
+from mewcode.langgraph_runtime.state import (
+    PLAN_MODE_MESSAGE_KEY,
+    RUNTIME_NOTIFICATION_MESSAGE_KEY,
+)
 from mewcode.tools.base import (
     StreamEnd,
     StreamEvent,
@@ -96,6 +99,71 @@ def langchain_messages_to_conversation(
         elif isinstance(message, AIMessage):
             _append_ai_message(conversation, message)
     return conversation, "\n\n".join(system_parts)
+
+
+def _graph_message_id(message: BaseMessage) -> str | None:
+    if isinstance(message, ToolMessage):
+        return _tool_result_message_id(message)
+    return message.id
+
+
+def compacted_graph_messages(
+    original: Sequence[BaseMessage],
+    compacted: ConversationManager,
+    *,
+    kept: int,
+) -> list[BaseMessage]:
+    """LangGraph messages for a compacted conversation.
+
+    Only the summary prefix is converted. The ``kept`` most recent messages are
+    the original LangGraph objects, because ``Message`` cannot represent
+    provider blocks (tool search results) or the order of content blocks.
+    Falls back to a full conversion when the tail does not match by id.
+    """
+
+    fallback = conversation_to_langchain_messages(compacted)
+    if kept <= 0 or kept > len(compacted.history):
+        return fallback
+    source = [m for m in original if not isinstance(m, SystemMessage)]
+    if kept > len(source):
+        return fallback
+    reused = source[-kept:]
+    tail = compacted.history[-kept:]
+    if [_graph_message_id(m) for m in reused] != [m.message_id for m in tail]:
+        return fallback
+    prefix = ConversationManager(history=list(compacted.history[:-kept]))
+    return [*conversation_to_langchain_messages(prefix), *reused]
+
+
+def rewound_graph_messages(
+    original: Sequence[BaseMessage], request_id: str
+) -> list[BaseMessage] | None:
+    """The original messages before the user request ``request_id``.
+
+    Rewinding truncates instead of converting, so kept messages stay byte for
+    byte what the model already saw. Returns None unless the request appears
+    exactly once.
+    """
+
+    hits = [
+        index
+        for index, message in enumerate(original)
+        if isinstance(message, HumanMessage) and message.id == request_id
+    ]
+    if len(hits) != 1:
+        return None
+    return list(original[: hits[0]])
+
+
+def announced_plan_mode(messages: Sequence[BaseMessage]) -> bool:
+    """Whether the latest Plan mode notice in ``messages`` announced entry."""
+
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            flag = message.additional_kwargs.get(PLAN_MODE_MESSAGE_KEY)
+            if isinstance(flag, bool):
+                return flag
+    return False
 
 
 def _assistant_message(message: Message) -> AIMessage:
@@ -188,6 +256,8 @@ class ToolResultStreamEvent:
     is_error: bool
     elapsed: float
     executed: bool
+    exit_code: int | None = None
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +306,17 @@ class _StreamTranslator:
             self._stop_reason = stop_reason
             events.extend(self._finish_turn())
         return events
+
+    def discard_partial(self) -> None:
+        """Forget a model call that broke off, so its retry starts clean.
+
+        Without this, a retry's tool call at the same index would be appended
+        to the broken attempt's partial arguments.
+        """
+        self._thinking = {}
+        self._tools = {}
+        self._turn_usage = _Usage()
+        self._turn_open = False
 
     def finish(self) -> list[StreamEvent]:
         events: list[StreamEvent] = []
@@ -481,6 +562,31 @@ def _append_ai_message(conversation: ConversationManager, message: AIMessage) ->
     )
 
 
+def node_updates(update: Any) -> list[Mapping[str, Any]]:
+    """The state updates one graph node produced, in the order applied.
+
+    A node usually streams one mapping; a model node whose middleware returned
+    an extra state update streams a list of them.
+    """
+    if isinstance(update, Mapping):
+        return [update]
+    if isinstance(update, (list, tuple)):
+        return [item for item in update if isinstance(item, Mapping)]
+    return []
+
+
+def replaces_history(messages: Any) -> bool:
+    """Whether an update's ``messages`` start over from an empty history."""
+    if isinstance(messages, BaseMessage):
+        messages = [messages]
+    if not isinstance(messages, list):
+        return False
+    return any(
+        isinstance(message, RemoveMessage) and message.id == REMOVE_ALL_MESSAGES
+        for message in messages
+    )
+
+
 def _apply_update(
     part: Mapping[str, Any], conversation: ConversationManager
 ) -> list[ToolResultStreamEvent]:
@@ -490,9 +596,7 @@ def _apply_update(
     if not isinstance(data, Mapping):
         return []
     result_events: list[ToolResultStreamEvent] = []
-    for update in data.values():
-        if not isinstance(update, Mapping):
-            continue
+    for update in (item for value in data.values() for item in node_updates(value)):
         messages = update.get("messages", [])
         if isinstance(messages, BaseMessage):
             messages = [messages]
@@ -534,13 +638,11 @@ def _apply_update(
                     ],
                     message_id=_tool_result_message_id(message),
                 )
-            elif (
-                isinstance(message, HumanMessage)
-                and message.additional_kwargs.get(RUNTIME_NOTIFICATION_MESSAGE_KEY)
-            ):
-                conversation.add_user_message(
-                    _content_as_text(message.content), message_id=message.id
-                )
+            elif isinstance(message, HumanMessage):
+                if not any(m.message_id == message.id for m in conversation.history):
+                    conversation.add_user_message(
+                        _content_as_text(message.content), message_id=message.id
+                    )
             elif isinstance(message, AIMessage) and not isinstance(
                 message,
                 AIMessageChunk,
@@ -580,6 +682,13 @@ def _apply_update(
                 else str(raw_event.get("output", raw_event.get("output_preview", "")))
             )
             phase = raw_event.get("phase")
+            facts = (
+                tool_message.artifact
+                if tool_message is not None and isinstance(tool_message.artifact, Mapping)
+                else {}
+            )
+            exit_code = facts.get("exit_code")
+            outcome = facts.get("outcome")
             result_events.append(
                 ToolResultStreamEvent(
                     tool_call_id=tool_call_id,
@@ -588,6 +697,8 @@ def _apply_update(
                     is_error=bool(raw_event.get("is_error", False)),
                     elapsed=float(raw_event.get("elapsed", 0.0) or 0.0),
                     executed=phase == "completed",
+                    exit_code=exit_code if isinstance(exit_code, int) else None,
+                    outcome=outcome if isinstance(outcome, str) else None,
                 )
             )
     return result_events

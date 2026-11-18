@@ -492,7 +492,8 @@ class SandboxExecutor:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=environment,
-            cwd=cwd,
+            # Same working directory a foreground run_process() uses.
+            cwd=str(Path(cwd).resolve(strict=False)),
         )
         return SpawnedProcess(process, handle)
 
