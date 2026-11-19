@@ -23,6 +23,24 @@ ActivityCallback = Callable[[str], Awaitable[None] | None]
 ParamsT = TypeVar("ParamsT", bound=BaseModel)
 
 
+FileIdentity = tuple[int | None, int | None]
+
+
+@dataclass(frozen=True)
+class FileIdentityChange:
+    """A file tool replaced or created ``path`` itself.
+
+    MewCode writes by publishing a new file, which gives the path a new
+    (device, inode). ``before`` is the identity the tool opened, or
+    ``(None, None)`` when it created the file; ``after`` is the identity the
+    write verified after publishing.
+    """
+
+    path: str
+    before: FileIdentity
+    after: tuple[int, int]
+
+
 @dataclass
 class ToolResult:
     output: str
@@ -32,6 +50,8 @@ class ToolResult:
     # "unknown" when the tool cannot tell whether it finished (a command that
     # timed out and was killed); None means is_error says it all.
     outcome: str | None = None
+    # Files whose identity this call changed by writing them itself.
+    identity_changes: tuple[FileIdentityChange, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,6 +136,25 @@ class ToolExecutionContext:
             if str(path) == resolved:
                 return device, inode
         return None
+
+    def after_own_writes(self, changes: list[FileIdentityChange]) -> ToolExecutionContext:
+        """The bindings as they are once ``changes`` happened, in order.
+
+        ``changes`` must be MewCode's own writes made after this context was
+        authorized. A binding follows a change only when it is exactly the
+        identity that write replaced; anything else touching the file leaves
+        the binding stale, so the recheck still refuses it.
+        """
+        if not changes or not self.authorized_paths:
+            return self
+        bindings = []
+        for raw, resolved, device, inode in self.authorized_paths:
+            identity: FileIdentity = (device, inode)
+            for change in changes:
+                if change.path == resolved and change.before == identity:
+                    identity = change.after
+            bindings.append((raw, resolved, *identity))
+        return replace(self, authorized_paths=tuple(bindings))
 
     def with_path_bindings(self, data: object) -> ToolExecutionContext:
         if not isinstance(data, (list, tuple)):

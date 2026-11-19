@@ -111,6 +111,10 @@ class FileVersion:
     size: int
     digest: str
 
+    @property
+    def identity(self) -> tuple[int, int]:
+        return self.device, self.inode
+
     @classmethod
     def from_bytes(cls, data: bytes, observed: os.stat_result) -> FileVersion:
         return cls(

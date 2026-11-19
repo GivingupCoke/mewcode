@@ -534,7 +534,14 @@ class FileWorkerServer:
                 result: ToolResult = asyncio.run(
                     tool.execute_authorized(validated, context)
                 )
-                return {"output": result.output, "is_error": result.is_error}
+                return {
+                    "output": result.output,
+                    "is_error": result.is_error,
+                    "identity_changes": [
+                        [change.path, *change.before, *change.after]
+                        for change in result.identity_changes
+                    ],
+                }
         if not method.startswith("history."):
             raise ValueError(f"unsupported method: {method}")
         with self._scope_lease(params) as scope:

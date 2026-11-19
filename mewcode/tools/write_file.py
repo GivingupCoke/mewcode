@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import BaseModel, Field
 
 from mewcode.file_access import FileVersion, detect_newline, encode_text, locked_file
-from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.base import FileIdentity, FileIdentityChange, Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
@@ -96,6 +96,8 @@ class WriteFile(Tool[Params]):
             with locked_file(path, exclusive=True, create=create, preserve_identity=preserve_identity,
                              authorized_identity=authorized_identity) as target:
                 snapshot = target.snapshot()
+                # A created file is published from a private staged file.
+                before: FileIdentity = (None, None) if create else snapshot.version.identity
                 if create:
                     if snapshot.data:
                         return ToolResult("Error: newly created file changed before writing. Read it again.", True)
@@ -130,4 +132,7 @@ class WriteFile(Tool[Params]):
             return ToolResult("Error: file disappeared before writing. Read it again.", True)
         except Exception as e:
             return ToolResult(output=f"Error writing file: {e}", is_error=True)
-        return ToolResult(output=f"Successfully wrote to {params.file_path}")
+        changes = ()
+        if version.identity != before:
+            changes = (FileIdentityChange(str(path), before, version.identity),)
+        return ToolResult(output=f"Successfully wrote to {params.file_path}", identity_changes=changes)

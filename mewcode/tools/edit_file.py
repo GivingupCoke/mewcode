@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import BaseModel, Field
 
 from mewcode.file_access import FileVersion, locked_file, replace_preserving_newlines
-from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.base import FileIdentityChange, Tool, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
     from mewcode.cache import FileCache
@@ -128,4 +128,7 @@ class EditFile(Tool[Params]):
         except Exception as e:
             return ToolResult(output=f"Error editing file: {e}", is_error=True)
 
-        return ToolResult(output=f"Successfully edited {params.file_path}")
+        changes = ()
+        if version.identity != snapshot.version.identity:
+            changes = (FileIdentityChange(str(path), snapshot.version.identity, version.identity),)
+        return ToolResult(output=f"Successfully edited {params.file_path}", identity_changes=changes)

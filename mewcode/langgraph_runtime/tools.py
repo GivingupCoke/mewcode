@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
@@ -86,7 +86,7 @@ from mewcode.runtime.tool_journal import (
 from mewcode.runtime.trace import current_tool_call_id
 from mewcode.sandbox import SandboxMode, SandboxPolicy
 from mewcode.tools import ToolRegistry
-from mewcode.tools.base import Tool, ToolExecutionContext, ToolResult
+from mewcode.tools.base import FileIdentityChange, Tool, ToolExecutionContext, ToolResult
 from mewcode.tools.impl.tool_search import ToolSearchTool
 
 log = logging.getLogger(__name__)
@@ -1078,6 +1078,10 @@ class _BatchRun:
     remaining: list[int]
     interrupt_event: asyncio.Event
     interrupted_batch: int | None = None
+    # Files this reply's calls replaced or created themselves, in order. Every
+    # call of the reply was authorized before the first one ran, so all of
+    # these happened after any of the reply's authorizations.
+    own_writes: list[FileIdentityChange] = field(default_factory=list)
 
 
 class _OrderedBatchScheduler:
@@ -1182,6 +1186,35 @@ class _OrderedBatchScheduler:
             await self.leave(token)
             raise
         return token
+
+    def follow_own_writes(
+        self,
+        token: tuple[tuple[str, ...], int] | None,
+        context: ToolExecutionContext | None,
+    ) -> ToolExecutionContext | None:
+        """Bring a call's file bindings past earlier calls' own writes."""
+        run = self._runs.get(token[0]) if token is not None else None
+        if run is None or context is None:
+            return context
+        return context.after_own_writes(run.own_writes)
+
+    def record_own_writes(
+        self,
+        token: tuple[tuple[str, ...], int] | None,
+        context: ToolExecutionContext | None,
+        result: ToolResult,
+    ) -> None:
+        """Remember the identities a call's own successful writes produced.
+
+        Only a change from exactly the identity the call was authorized for
+        is kept, so a binding can follow MewCode's writes and nothing else.
+        """
+        run = self._runs.get(token[0]) if token is not None else None
+        if run is None or context is None or result.is_error:
+            return
+        for change in result.identity_changes:
+            if context.authorized_identity(Path(change.path)) == change.before:
+                run.own_writes.append(change)
 
     async def interrupt(
         self,
@@ -1416,7 +1449,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             token = await self._scheduler.enter(
                 request.state, call_id, resuming=resuming
             )
-            return await self._execute_prepared(request, resuming=resuming)
+            return await self._execute_prepared(request, resuming=resuming, token=token)
         except GraphInterrupt:
             # Paused calls retain their context and batch slot until resumed.
             if token is not None:
@@ -1430,7 +1463,11 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                     await self._scheduler.leave(token)
 
     async def _execute_prepared(
-        self, request: ToolCallRequest, *, resuming: bool = False
+        self,
+        request: ToolCallRequest,
+        *,
+        resuming: bool = False,
+        token: tuple[tuple[str, ...], int] | None = None,
     ) -> ToolMessage | Command[Any]:
         call_id = str(request.tool_call["id"])
         prepared = request.state.get("prepared_calls", {}).get(call_id)
@@ -1489,6 +1526,12 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                     0.0,
                 )
             execution_context = _deserialize_execution_context(serialized_context)
+        # All calls of a reply are authorized before the first runs. A file an
+        # earlier call wrote has a new identity by now; follow exactly those
+        # writes so the recheck refuses any other change. The tool node
+        # authorizes each write right before running it, so it needs no such
+        # step and both paths accept the same calls.
+        execution_context = self._scheduler.follow_own_writes(token, execution_context)
         if self.permission_checker is not None:
             decision = _recheck_permission(
                 self.permission_checker,
@@ -1639,6 +1682,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         )
         try:
             result = await tool.execute_authorized(params, execution_context)
+            self._scheduler.record_own_writes(token, execution_context, result)
         except asyncio.CancelledError:
             outcome = getattr(tool, "last_cancellation", None)
             if not isinstance(outcome, CancellationResult):

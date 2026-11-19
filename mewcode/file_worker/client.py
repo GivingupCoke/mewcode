@@ -24,7 +24,7 @@ from mewcode.sandbox.executor import (
     terminate_process_tree_nowait,
 )
 from mewcode.sandbox.policy import SandboxMode, SandboxPolicy
-from mewcode.tools.base import ToolExecutionContext, ToolResult
+from mewcode.tools.base import FileIdentityChange, ToolExecutionContext, ToolResult
 from mewcode.locking import async_state_file_lock
 
 log = logging.getLogger(__name__)
@@ -62,6 +62,30 @@ class FileWorkerError(RuntimeError):
 
 class FileWorkerProtocolError(FileWorkerError):
     pass
+
+
+def _identity_changes(rows: object) -> tuple[FileIdentityChange, ...]:
+    """Validate the worker's report of files it replaced or created itself."""
+    if not isinstance(rows, list):
+        raise FileWorkerProtocolError("worker returned invalid file identity changes")
+    changes = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 5:
+            raise FileWorkerProtocolError("worker returned an invalid file identity change")
+        path, before_device, before_inode, after_device, after_inode = row
+        before_absent = before_device is None and before_inode is None
+        if (
+            not isinstance(path, str)
+            or not Path(path).is_absolute()
+            or not (before_absent or (type(before_device) is int and type(before_inode) is int))
+            or type(after_device) is not int
+            or type(after_inode) is not int
+        ):
+            raise FileWorkerProtocolError("worker returned an invalid file identity change")
+        changes.append(
+            FileIdentityChange(path, (before_device, before_inode), (after_device, after_inode))
+        )
+    return tuple(changes)
 
 
 class FileWorkerRemoteError(FileWorkerProtocolError):
@@ -399,7 +423,11 @@ class FileWorkerClient:
                 is_error = result.get("is_error")
                 if not isinstance(output, str) or not isinstance(is_error, bool):
                     raise FileWorkerProtocolError("worker returned an invalid tool result")
-                return ToolResult(output=output, is_error=is_error)
+                return ToolResult(
+                    output=output,
+                    is_error=is_error,
+                    identity_changes=_identity_changes(result.get("identity_changes", [])),
+                )
             except FileWorkerCrashedError as exc:
                 if tool_name not in READ_TOOLS:
                     raise FileWorkerOutcomeUnknownError(

@@ -969,6 +969,84 @@ async def test_file_worker_scope_history_views_are_isolated(
         await worker.close()
 
 
+def _host_identity(path: Path) -> tuple[int, int]:
+    info = path.stat(follow_symlinks=False)
+    return info.st_dev, info.st_ino
+
+
+async def _assert_worker_reports_own_writes(worker: FileWorkerClient, context, root: Path) -> None:
+    target = root / "notes.txt"
+    created = await worker.execute("WriteFile", {"file_path": "notes.txt", "content": "alpha\n"}, context)
+    assert not created.is_error, created.output
+    [change] = created.identity_changes
+    assert (change.path, change.before, change.after) == (str(target), (None, None), _host_identity(target))
+
+    await worker.execute("ReadFile", {"file_path": "notes.txt"}, context)
+    before = _host_identity(target)
+    edited = await worker.execute(
+        "EditFile", {"file_path": "notes.txt", "old_string": "alpha", "new_string": "beta"}, context
+    )
+    assert not edited.is_error, edited.output
+    [change] = edited.identity_changes
+    assert (change.path, change.before, change.after) == (str(target), before, _host_identity(target))
+    assert change.after != before
+
+
+@pytest.mark.asyncio
+async def test_worker_reports_the_identities_its_own_writes_produce(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _context(sandbox_manager, tmp_path)
+    try:
+        await _create_main_scope(worker, context)
+        await _assert_worker_reports_own_writes(worker, context, tmp_path)
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        "not-a-list",
+        [["relative.txt", None, None, 1, 2]],
+        [["/abs.txt", 1, None, 1, 2]],
+        [["/abs.txt", None, None, None, 2]],
+        [["/abs.txt", None, None, True, 2]],
+        [["/abs.txt", None, None, 1]],
+    ],
+)
+def test_client_rejects_malformed_identity_changes(rows) -> None:
+    from mewcode.file_worker.client import _identity_changes
+
+    with pytest.raises(FileWorkerProtocolError):
+        _identity_changes(rows)
+
+
+@pytest.mark.asyncio
+async def test_real_bubblewrap_worker_reports_host_file_identities(tmp_path: Path) -> None:
+    # Bindings are taken on the host and compared inside the sandbox, so the
+    # worker must see the same (device, inode) the host does.
+    manager = SandboxManager(
+        tmp_path,
+        SandboxConfig(enabled=True, required=True, network_access=False),
+    )
+    try:
+        try:
+            manager.initialize()
+        except SandboxUnavailableError as exc:
+            pytest.skip(str(exc))
+        worker = FileWorkerClient(manager.backend)
+        context = _context(manager, tmp_path)
+        try:
+            await _create_main_scope(worker, context)
+            await _assert_worker_reports_own_writes(worker, context, tmp_path)
+        finally:
+            await worker.close()
+    finally:
+        manager.close()
+
+
 @pytest.mark.asyncio
 async def test_real_bubblewrap_worker_can_write_workspace_but_not_outside(
     tmp_path: Path,
