@@ -106,7 +106,9 @@ async def test_status_guard_handles_shell_structure(filtered_repo, command_kind)
     from mewcode.tools.base import ToolExecutionContext
     context = ToolExecutionContext.from_environment(shell_environment(ShellDialect.BASH), working_directory=str(repo))
     result = await Bash(ShellDialect.BASH).execute_authorized(Params(command=commands[command_kind], timeout=10), context)
-    assert result.is_error is (command_kind == "mutation"), result.output
+    # A compound command is no longer refused for reconfiguring Git: the
+    # filters known before it ran stay disabled (see test_git_status_compound).
+    assert not result.is_error, result.output
     assert not marker.exists()
     if command_kind == "redirection":
         assert "note.txt" in (repo / "status.txt").read_text(encoding="utf-8")
