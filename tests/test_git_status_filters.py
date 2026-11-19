@@ -186,11 +186,13 @@ async def test_status_probes_selected_git_directory(filtered_repo, dialect):
 
 @pytest.mark.asyncio
 async def test_cleanup_rejects_undecodable_filter_names(tmp_path, monkeypatch):
-    from mewcode.git_filters import FILTER_CONFIG_QUERY
+    from mewcode.git_filters import FILTER_CONFIG_QUERY, GITLINK_QUERY
     from mewcode.sandbox import ProcessResult
     from mewcode.worktree.models import Worktree
 
     async def bad_config(argv, **kwargs):
+        if tuple(argv[-len(GITLINK_QUERY):]) == GITLINK_QUERY:
+            return ProcessResult(stdout=b"", stderr=b"", returncode=0)  # No submodules.
         assert tuple(argv[-len(FILTER_CONFIG_QUERY):]) == FILTER_CONFIG_QUERY
         return ProcessResult(stdout=b"filter.\xff.clean\0", stderr=b"", returncode=0)
 
@@ -202,9 +204,11 @@ async def test_cleanup_rejects_undecodable_filter_names(tmp_path, monkeypatch):
 
 
 def test_stale_status_rejects_undecodable_filter_names(tmp_path, monkeypatch):
-    from mewcode.git_filters import FILTER_CONFIG_QUERY
+    from mewcode.git_filters import FILTER_CONFIG_QUERY, GITLINK_QUERY
 
     def bad_config(argv, **kwargs):
+        if tuple(argv[-len(GITLINK_QUERY):]) == GITLINK_QUERY:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")  # No submodules.
         assert tuple(argv[1:]) == FILTER_CONFIG_QUERY
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid filter name")
 

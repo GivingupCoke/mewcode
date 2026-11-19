@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from mewcode.git_status import guard_git_status
+from mewcode.git_status import guard_git_reads
 from mewcode.runtime.process_tasks import (
     ManagedProcessTask,
     ProcessStartOutcomeUnknownError,
@@ -150,7 +150,7 @@ class Bash(Tool[Params]):
                     )
             command = params.command
             if context is not None:
-                command = await guard_git_status(
+                command = await guard_git_reads(
                     command, dialect=self.dialect, executor=self.process_executor,
                     policy=policy, cwd=working_directory, environment=environment,
                 )

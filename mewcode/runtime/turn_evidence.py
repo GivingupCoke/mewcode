@@ -437,10 +437,17 @@ def _git_snapshot_sync(workspace: Path) -> dict[str, tuple[str, int, int]] | Non
     """Dirty and untracked files under ``workspace`` with their size and mtime.
 
     Runs Git with executable filters, hooks and fsmonitor disabled and without
-    optional index writes, like the file history does.
+    optional index writes, like the file history does. It does not look inside
+    submodules: their own configuration is writable from the sandbox, and a
+    filter defined there would run here, on the host.
     """
     from mewcode.filehistory.git_state import run_git
-    from mewcode.git_filters import FILTER_CONFIG_QUERY, disabled_filter_args
+    from mewcode.git_filters import (
+        FILTER_CONFIG_QUERY,
+        IGNORE_DIRTY_SUBMODULES,
+        NO_SUBMODULE_SUMMARY,
+        disabled_filter_args,
+    )
 
     try:
         root = Path(run_git(workspace, "rev-parse", "--show-toplevel").decode().strip())
@@ -452,8 +459,9 @@ def _git_snapshot_sync(workspace: Path) -> dict[str, tuple[str, int, int]] | Non
         filter_keys = ""  # No filters configured: `git config` exits 1.
     raw = run_git(
         workspace,
-        *disabled_filter_args(filter_keys),
-        "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".",
+        *disabled_filter_args(filter_keys), *NO_SUBMODULE_SUMMARY,
+        "status", IGNORE_DIRTY_SUBMODULES, "--porcelain=v1", "-z",
+        "--untracked-files=all", "--", ".",
     )
     entries = raw.split(b"\0")
     # Git reports paths under the resolved top level.

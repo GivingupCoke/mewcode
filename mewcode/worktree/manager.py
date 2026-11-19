@@ -7,9 +7,16 @@ import secrets
 import subprocess
 from pathlib import Path
 
-from mewcode.git_filters import FILTER_CONFIG_QUERY, disabled_filter_args
+from mewcode.git_filters import (
+    FILTER_CONFIG_QUERY,
+    GITLINK_QUERY,
+    IGNORE_DIRTY_SUBMODULES,
+    NO_SUBMODULE_SUMMARY,
+    checked_out_submodules,
+    disabled_filter_args,
+)
 from mewcode.sandbox.executor import run_process
-from mewcode.worktree.changes import Changes, CleanupResult
+from mewcode.worktree.changes import Changes, CleanupResult, submodules_not_inspected
 from mewcode.worktree.metadata import (
     WorktreeMetadataError,
     read_managed_metadata,
@@ -91,7 +98,10 @@ class WorktreeManager:
             filters = self._run_git(list(FILTER_CONFIG_QUERY), cwd=cwd)
             if filters.returncode not in {0, 1}:
                 raise WorktreeError(f"cannot inspect Git status filters: {filters.stderr.strip()}")
-            execution_args = disabled_filter_args(filters.stdout) + args
+            execution_args = [
+                *disabled_filter_args(filters.stdout), *NO_SUBMODULE_SUMMARY,
+                "status", IGNORE_DIRTY_SUBMODULES, *args[1:],
+            ]
         return subprocess.run(
             self._git_command(execution_args),
             cwd=cwd or self.repo_root,
@@ -112,7 +122,10 @@ class WorktreeManager:
             filters = await self._run_git_async(list(FILTER_CONFIG_QUERY), cwd=cwd)
             if filters.returncode not in {0, 1}:
                 raise WorktreeError(f"cannot inspect Git status filters: {filters.stderr.strip()}")
-            execution_args = disabled_filter_args(filters.stdout) + args
+            execution_args = [
+                *disabled_filter_args(filters.stdout), *NO_SUBMODULE_SUMMARY,
+                "status", IGNORE_DIRTY_SUBMODULES, *args[1:],
+            ]
         result = await run_process(
             self._git_command(execution_args),
             cwd=cwd or self.repo_root,
@@ -317,6 +330,16 @@ class WorktreeManager:
         )
 
     async def _count_changes_async(self, wt: Worktree) -> Changes:
+        try:
+            listing = await self._run_git_async(list(GITLINK_QUERY), cwd=wt.path)
+        except (OSError, subprocess.SubprocessError, TimeoutError, UnicodeError) as error:
+            return Changes(inspection_error=f"submodule inspection failed: {error}")
+        if listing.returncode != 0:
+            detail = listing.stderr.strip() or f"exit code {listing.returncode}"
+            return Changes(inspection_error=f"submodule inspection failed: {detail}")
+        submodules = checked_out_submodules(Path(wt.path), listing.stdout)
+        if submodules:
+            return Changes(inspection_error=submodules_not_inspected(submodules))
         try:
             # --untracked-files=all overrides status.showUntrackedFiles=no; otherwise
             # new files look clean and a forced worktree removal deletes them.

@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 import subprocess
 from dataclasses import dataclass
 from typing import Literal
 
-from mewcode.git_filters import FILTER_CONFIG_QUERY, disabled_filter_args
+from mewcode.git_filters import (
+    FILTER_CONFIG_QUERY,
+    GITLINK_QUERY,
+    IGNORE_DIRTY_SUBMODULES,
+    NO_SUBMODULE_SUMMARY,
+    checked_out_submodules,
+    disabled_filter_args,
+)
 log = logging.getLogger(__name__)
 
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
@@ -23,7 +31,10 @@ def _run_git(args: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
         )
         if filters.returncode not in {0, 1}:
             return filters
-        execution_args = ["-c", "core.fsmonitor=false", *disabled_filter_args(filters.stdout), *args]
+        execution_args = [
+            "-c", "core.fsmonitor=false", *disabled_filter_args(filters.stdout),
+            *NO_SUBMODULE_SUMMARY, "status", IGNORE_DIRTY_SUBMODULES, *args[1:],
+        ]
     return subprocess.run(
         ["git"] + execution_args,
         cwd=cwd,
@@ -74,8 +85,26 @@ def is_commit_ancestor(
         return False
 
 
+def submodules_not_inspected(paths: list[str]) -> str:
+    # Status does not look inside submodules (see IGNORE_DIRTY_SUBMODULES),
+    # and the worktree is removed with --force: keep it.
+    return "checked-out submodules are not inspected: " + ", ".join(paths)
+
+
 def count_worktree_changes(wt_path: str, head_commit: str) -> Changes:
     changes = Changes()
+    try:
+        listing = _run_git(["-c", "core.fsmonitor=false", *GITLINK_QUERY], cwd=wt_path)
+    except (subprocess.SubprocessError, OSError, UnicodeError) as error:
+        changes.inspection_error = f"submodule inspection failed: {error}"
+        return changes
+    if listing.returncode != 0:
+        changes.inspection_error = _git_failure("submodule inspection", listing)
+        return changes
+    submodules = checked_out_submodules(Path(wt_path), listing.stdout)
+    if submodules:
+        changes.inspection_error = submodules_not_inspected(submodules)
+        return changes
     try:
         # --untracked-files=all overrides status.showUntrackedFiles=no; otherwise
         # new files look clean and a forced worktree removal deletes them.

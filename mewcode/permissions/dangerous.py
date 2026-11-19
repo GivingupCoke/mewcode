@@ -6,6 +6,8 @@ import re
 import shlex
 from typing import TYPE_CHECKING
 
+from mewcode.git_filters import requests_signature_check
+
 if TYPE_CHECKING:
     from mewcode.shell_analysis import ShellDialect
 
@@ -172,7 +174,10 @@ def _is_safe_git(args: list[str]) -> bool:
             rest, frozenset({"--no-ext-diff", "--no-textconv"})
         )
     if subcommand in {"log", "show"}:
-        return _contains_all(rest, frozenset({"--no-ext-diff", "--no-textconv"}))
+        # 执行时会禁用签名校验程序，但命令自己要求校验时保留它，需要审批。
+        return _contains_all(
+            rest, frozenset({"--no-ext-diff", "--no-textconv"})
+        ) and not requests_signature_check(rest)
     if subcommand == "ls-files":
         return fsmonitor_disabled
     if subcommand == "rev-parse":
