@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,6 +16,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -324,7 +327,13 @@ def run_task(
     image: str,
     timeout: int,
     max_calls: int | None,
+    on_container: Callable[[str], None] | None = None,
 ) -> dict:
+    """Run one task in a disposable container.
+
+    ``on_container`` is called with the container name once the container exists,
+    so a parallel run can stop it on cancellation.
+    """
     directory = output / task["instance_id"]
     directory.mkdir()
     name = "mewcode-coding-" + uuid.uuid4().hex[:12]
@@ -364,6 +373,8 @@ def run_task(
                 "-c",
                 "while :; do sleep 3600; done",
             )
+            if on_container is not None:
+                on_container(name)
             docker(
                 "exec",
                 name,
@@ -540,7 +551,15 @@ def run(
     providers: Path,
     timeout: int,
     max_calls: int | None,
+    workers: int = 1,
 ) -> dict:
+    """Run every task of ``split``; ``workers`` tasks at a time.
+
+    Tasks are independent disposable containers, so the order and the
+    number running at once do not change any task's result.
+    """
+    if workers < 1:
+        raise ValueError("workers must be positive")
     manifest = load_manifest(prepared)
     tasks = list(selected(manifest, split))
     if not tasks:
@@ -557,6 +576,7 @@ def run(
             "service": service,
             "timeout": timeout,
             "max_model_calls": max_calls,
+            "workers": workers,
             "permission_mode": "bypassPermissions",
             "isolation": "disposable Docker container",
             "memory": "4g",
@@ -568,81 +588,195 @@ def run(
             "usage_scope": "all_agents",
         },
     )
-    records = []
-    summary = summarize(records, planned_tasks=len(tasks))
-    write_json(output / "summary.json", summary)
-    for task in tasks:
-        image = (
-            "mewcode-coding:"
-            + manifest["source_snapshot_sha256"][:12]
-            + "-"
-            + task["instance_id"].lower()
+    records: list[dict] = []
+    lock = threading.Lock()
+    write_json(output / "summary.json", summarize(records, planned_tasks=len(tasks)))
+
+    def finish(task: dict, record: dict) -> None:
+        with lock:
+            records.append(record)
+            # One row for every attempted task, including failures and empty patches.
+            with (output / "predictions.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "instance_id": task["instance_id"],
+                            "model_name_or_path": "mewcode/" + str(service["model"]),
+                            "model_patch": record["patch"],
+                        }
+                    )
+                    + "\n"
+                )
+            write_json(output / "summary.json", summarize(records, planned_tasks=len(tasks)))
+
+    def attempt(task: dict, **kwargs) -> dict | None:
+        return _attempt(
+            task, manifest, prepared, output,
+            providers=providers, timeout=timeout, max_calls=max_calls, **kwargs,
         )
-        build_log = output / (task["instance_id"] + ".build.log")
+
+    if workers == 1:
+        for task in tasks:
+            record = attempt(task)
+            assert record is not None
+            finish(task, record)
+            if record["status"] == "cancelled":
+                break
+    else:
+        _run_parallel(tasks, attempt, finish, output=output, workers=workers)
+    with lock:
+        return summarize(records, planned_tasks=len(tasks))
+
+
+def _attempt(
+    task: dict,
+    manifest: dict,
+    prepared: Path,
+    output: Path,
+    *,
+    providers: Path,
+    timeout: int,
+    max_calls: int | None,
+    on_container: Callable[[str], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> dict | None:
+    """Build the task image and run the task; None if cancelled before it ran."""
+    image = (
+        "mewcode-coding:"
+        + manifest["source_snapshot_sha256"][:12]
+        + "-"
+        + task["instance_id"].lower()
+    )
+    build_log = output / (task["instance_id"] + ".build.log")
+    try:
+        with build_log.open("w", encoding="utf-8") as log:
+            subprocess.run(
+                [
+                    "docker",
+                    "build",
+                    "--build-arg",
+                    "TASK_IMAGE=" + task["image"],
+                    "-t",
+                    image,
+                    str(prepared / "build"),
+                ],
+                check=True,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=1800,
+            )
+        if cancel is not None and cancel.is_set():
+            return None
+        return run_task(
+            task,
+            prepared,
+            output,
+            providers=providers,
+            image=image,
+            timeout=timeout,
+            max_calls=max_calls,
+            on_container=on_container,
+        )
+    except KeyboardInterrupt:
+        directory = output / task["instance_id"]
+        directory.mkdir(exist_ok=True)
+        record = {
+            "instance_id": task["instance_id"],
+            "status": "cancelled",
+            "patch": "",
+            **event_metrics(directory / "events.jsonl"),
+        }
+        write_json(directory / "record.json", record)
+        return record
+    except (OSError, subprocess.SubprocessError) as exc:
+        record = {
+            "instance_id": task["instance_id"],
+            "status": "environment_error",
+            "patch": "",
+            "error": str(exc),
+        }
+        directory = output / task["instance_id"]
+        directory.mkdir(exist_ok=True)
+        write_json(directory / "record.json", record)
+        return record
+
+
+def _stop_container(name: str) -> None:
+    subprocess.run(
+        ["docker", "stop", "--time", "1", name],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+    )
+
+
+def _run_parallel(
+    tasks: list[dict],
+    attempt: Callable[..., dict | None],
+    finish: Callable[[dict, dict], None],
+    *,
+    output: Path,
+    workers: int,
+) -> None:
+    """Run tasks on ``workers`` threads; Ctrl-C stops every running container.
+
+    Ctrl-C only interrupts the main thread. It then stops the containers that
+    exist, lets their threads collect logs and remove them as usual, and
+    starts no further task. A cancelled task that did not finish is recorded
+    as cancelled; tasks never started are left unattempted, as in a serial run.
+    """
+    cancel = threading.Event()
+    lock = threading.Lock()
+    containers: dict[str, str] = {}
+
+    def register(task_id: str, name: str) -> None:
+        # Registering and checking under one lock: a container started while
+        # cancellation is being handled is stopped by one side or the other.
+        with lock:
+            containers[task_id] = name
+            late = cancel.is_set()
+        if late:
+            _stop_container(name)
+
+    def one(task: dict) -> None:
+        if cancel.is_set():
+            return
+        task_id = task["instance_id"]
+        record = attempt(
+            task, on_container=lambda name: register(task_id, name), cancel=cancel
+        )
+        with lock:
+            containers.pop(task_id, None)
+        if record is None:
+            return
+        if cancel.is_set() and record["status"] != "completed":
+            record["status"] = "cancelled"
+            write_json(output / task_id / "record.json", record)
+        finish(task, record)
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="swebench") as pool:
+        futures = []
+        for task in tasks:
+            futures.append(pool.submit(one, task))
+        pending = set(futures)
         try:
-            with build_log.open("w", encoding="utf-8") as log:
-                subprocess.run(
-                    [
-                        "docker",
-                        "build",
-                        "--build-arg",
-                        "TASK_IMAGE=" + task["image"],
-                        "-t",
-                        image,
-                        str(prepared / "build"),
-                    ],
-                    check=True,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    timeout=1800,
-                )
-            record = run_task(
-                task,
-                prepared,
-                output,
-                providers=providers,
-                image=image,
-                timeout=timeout,
-                max_calls=max_calls,
-            )
+            while pending:
+                # Wake up regularly: Ctrl-C may be delivered to a worker
+                # thread, and the main thread only runs signal handlers
+                # between waits.
+                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
         except KeyboardInterrupt:
-            directory = output / task["instance_id"]
-            directory.mkdir(exist_ok=True)
-            record = {
-                "instance_id": task["instance_id"],
-                "status": "cancelled",
-                "patch": "",
-                **event_metrics(directory / "events.jsonl"),
-            }
-            write_json(directory / "record.json", record)
-        except (OSError, subprocess.SubprocessError) as exc:
-            record = {
-                "instance_id": task["instance_id"],
-                "status": "environment_error",
-                "patch": "",
-                "error": str(exc),
-            }
-            directory = output / task["instance_id"]
-            directory.mkdir(exist_ok=True)
-            write_json(directory / "record.json", record)
-        records.append(record)
-        # One row for every attempted task, including failures and empty patches.
-        with (output / "predictions.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(
-                    {
-                        "instance_id": task["instance_id"],
-                        "model_name_or_path": "mewcode/" + str(service["model"]),
-                        "model_patch": record["patch"],
-                    }
-                )
-                + "\n"
-            )
-        summary = summarize(records, planned_tasks=len(tasks))
-        write_json(output / "summary.json", summary)
-        if record["status"] == "cancelled":
-            break
-    return summary
+            cancel.set()
+            for future in futures:
+                future.cancel()
+            with lock:
+                names = list(containers.values())
+            for name in names:
+                _stop_container(name)
+            wait(futures)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -675,6 +809,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="optional model-call cap per task (default: no cap)",
+    )
+    running.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="tasks run at the same time, each in its own container (default: 1)",
     )
     grading = commands.add_parser("grade", help="preview the official grading command")
     grading.add_argument("--predictions", type=Path, required=True)
@@ -769,6 +909,8 @@ def main(argv=None) -> int:
                 args.max_model_calls is not None and args.max_model_calls < 1
             ):
                 raise ValueError("timeout and model-call budget must be positive")
+            if args.workers < 1:
+                raise ValueError("workers must be positive")
             if not args.execute:
                 print(
                     json.dumps(
@@ -795,6 +937,7 @@ def main(argv=None) -> int:
                 providers=args.providers.resolve(),
                 timeout=args.timeout,
                 max_calls=args.max_model_calls,
+                workers=args.workers,
             )
             print(json.dumps(summary, indent=2))
             if summary["statuses"].get("cancelled"):

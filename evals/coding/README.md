@@ -78,7 +78,7 @@ with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
   --execute
 ```
 
-每题串行执行，容器限制为 4 GiB 内存、1024 个进程；不限制 CPU，因为评测服务器的 rootless Docker 没有 cpu cgroup 控制器，加 `--cpus` 容器无法启动。镜像构建超时为 1800 秒，模型任务时间上限单独计时。默认不限制模型调用次数，需要时用 `--max-model-calls` 设置；`--timeout`（默认 3600 秒）只是防止单题卡死的外层兜底。
+默认每题串行执行；`--workers N` 同时运行 N 题，每题仍在各自的一次性容器中，并发数记录在 `settings.json` 的 `workers` 中。题目之间互不共享状态，并发只改变完成顺序，`predictions.jsonl` 仍是每题一行。并发时按 Ctrl-C 会停止所有正在运行的容器，收集日志并删除容器，未完成的题记为 `cancelled`，尚未开始的题不再启动、计入未尝试。并发数受机器内存（每题 4 GiB）和模型服务限速约束，共用服务器上建议从 4 开始。每个容器限制为 4 GiB 内存、1024 个进程；不限制 CPU，因为评测服务器的 rootless Docker 没有 cpu cgroup 控制器，加 `--cpus` 容器无法启动。镜像构建超时为 1800 秒，模型任务时间上限单独计时。默认不限制模型调用次数，需要时用 `--max-model-calls` 设置；`--timeout`（默认 3600 秒）只是防止单题卡死的外层兜底。
 
 Agent 在容器内使用题目自带的 conda `testbed` 环境：MewCode 会从工具环境中过滤 `BASH_ENV`，镜像里 `/root/.bashrc` 中的 `conda activate testbed` 因此不会生效，所以运行器先读取激活后的 `PATH`，再通过 `docker exec --env PATH=...` 传给 Agent，并记录在 `record.json` 的 `task_path` 中。环境构建耗时与 Agent 执行耗时分开记录。
 

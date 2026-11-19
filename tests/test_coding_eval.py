@@ -657,3 +657,117 @@ def test_run_defaults_are_an_hour_fuse_and_no_call_cap() -> None:
     )
     assert args.timeout == 3600
     assert args.max_model_calls is None
+
+
+# --- running tasks in parallel ----------------------------------------------
+
+
+def _agent_container(command) -> str | None:
+    """The container name of the MewCode launch inside ``docker exec``."""
+    if command[1] == "exec" and "runpy.run_module('mewcode',run_name='__main__')" in command[-1]:
+        return command[command.index("/opt/mewcode-src/.venv/bin/python") - 1]
+    return None
+
+
+def test_parallel_run_attempts_every_task_once(prepared, tmp_path, monkeypatch):
+    import threading
+    import time as clock
+
+    monkeypatch.setattr(bench, "check_runtime", lambda path: {"model": "fixture"})
+    commands = []
+    minimal = _minimal_docker(commands)
+    lock = threading.Lock()
+    running = {"now": 0, "most": 0}
+
+    def fake_docker(command, **kwargs):
+        if _agent_container(command):
+            with lock:
+                running["now"] += 1
+                running["most"] = max(running["most"], running["now"])
+            clock.sleep(0.2)
+            with lock:
+                running["now"] -= 1
+        return minimal(command, **kwargs)
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    output = tmp_path / "run"
+    summary = bench.run(
+        prepared, output, split="test", providers=tmp_path / "p",
+        timeout=10, max_calls=None, workers=3,
+    )
+
+    predictions = [
+        json.loads(line) for line in (output / "predictions.jsonl").read_text().splitlines()
+    ]
+    planned = [task["instance_id"] for task in bench.load_manifest(prepared)["tasks"]
+               if task["split"] == "test"]
+    assert sorted(row["instance_id"] for row in predictions) == sorted(planned)
+    assert summary["statuses"] == {"completed": 4}
+    assert summary["run_complete"] is True
+    assert 1 < running["most"] <= 3
+    assert json.loads((output / "settings.json").read_text())["workers"] == 3
+
+
+def test_parallel_cancellation_stops_running_containers(prepared, tmp_path, monkeypatch):
+    import os
+    import signal
+    import threading
+
+    monkeypatch.setattr(bench, "check_runtime", lambda path: {"model": "fixture"})
+    commands = []
+    minimal = _minimal_docker(commands)
+    lock = threading.Lock()
+    stopped: dict[str, threading.Event] = {}
+    started = []
+
+    def fake_docker(command, **kwargs):
+        name = _agent_container(command)
+        if name:
+            with lock:
+                event = stopped.setdefault(name, threading.Event())
+                started.append(name)
+                if len(started) == 2:
+                    # Ctrl-C goes to the whole process while both agents run.
+                    os.kill(os.getpid(), signal.SIGINT)
+            event.wait(10)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 137)
+        if command[1] == "stop":
+            with lock:
+                stopped.setdefault(command[-1], threading.Event()).set()
+        return minimal(command, **kwargs)
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    output = tmp_path / "run"
+    summary = bench.run(
+        prepared, output, split="test", providers=tmp_path / "p",
+        timeout=60, max_calls=None, workers=2,
+    )
+
+    assert len(started) == 2
+    assert all(stopped[name].is_set() for name in started)
+    assert summary["statuses"] == {"cancelled": 2}
+    assert summary["unattempted_tasks"] == 2
+    assert summary["run_complete"] is False
+    started_runs = [c for c in commands if c[1] == "run"]
+    assert len(started_runs) == 2
+    assert len((output / "predictions.jsonl").read_text().splitlines()) == 2
+    # Each cancelled container was still cleaned up.
+    removed = {c[-1] for c in commands if c[1:3] == ["rm", "-f"]}
+    assert set(started) <= removed
+
+
+def test_workers_must_be_positive(prepared, tmp_path, capsys):
+    assert bench.main([
+        "run", "--prepared", str(prepared), "--output", str(tmp_path / "run"),
+        "--workers", "0",
+    ]) == 1
+    assert "workers must be positive" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="workers"):
+        bench.run(
+            prepared, tmp_path / "direct", split="debug", providers=tmp_path / "p",
+            timeout=1, max_calls=None, workers=0,
+        )
+    assert bench._build_parser().parse_args(
+        ["run", "--prepared", "x", "--output", "y"]
+    ).workers == 1
