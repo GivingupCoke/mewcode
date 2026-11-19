@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -701,6 +703,26 @@ def _attempt(
         return record
 
 
+@contextmanager
+def _terminate_as_interrupt():
+    """Handle SIGTERM like Ctrl-C while a run executes.
+
+    ``kill`` is how a run in the background is ended, as Ctrl-C cannot reach
+    it there. By default SIGTERM ends Python at once: the ``finally`` blocks
+    that stop and remove the task containers never run, and each container,
+    an endless ``sleep``, keeps running.
+    """
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _stop_container(name: str) -> None:
     subprocess.run(
         ["docker", "stop", "--time", "1", name],
@@ -757,10 +779,14 @@ def _run_parallel(
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="swebench") as pool:
         futures = []
-        for task in tasks:
-            futures.append(pool.submit(one, task))
-        pending = set(futures)
         try:
+            # Submitting is inside the try: the first tasks already run while
+            # later ones are queued, and Ctrl-C may arrive in between. Left
+            # outside, leaving the pool would wait for every queued task with
+            # the running containers never stopped.
+            for task in tasks:
+                futures.append(pool.submit(one, task))
+            pending = set(futures)
             while pending:
                 # Wake up regularly: Ctrl-C may be delivered to a worker
                 # thread, and the main thread only runs signal handlers
@@ -930,15 +956,16 @@ def main(argv=None) -> int:
                 return 0
             if args.providers is None:
                 raise ValueError("--execute requires --providers")
-            summary = run(
-                prepared,
-                args.output.resolve(),
-                split=args.split,
-                providers=args.providers.resolve(),
-                timeout=args.timeout,
-                max_calls=args.max_model_calls,
-                workers=args.workers,
-            )
+            with _terminate_as_interrupt():
+                summary = run(
+                    prepared,
+                    args.output.resolve(),
+                    split=args.split,
+                    providers=args.providers.resolve(),
+                    timeout=args.timeout,
+                    max_calls=args.max_model_calls,
+                    workers=args.workers,
+                )
             print(json.dumps(summary, indent=2))
             if summary["statuses"].get("cancelled"):
                 return 130

@@ -739,10 +739,17 @@ def test_parallel_cancellation_stops_running_containers(prepared, tmp_path, monk
 
     monkeypatch.setattr(bench.subprocess, "run", fake_docker)
     output = tmp_path / "run"
-    summary = bench.run(
-        prepared, output, split="test", providers=tmp_path / "p",
-        timeout=60, max_calls=None, workers=2,
-    )
+    # The SIGINT above has to reach the runner as Ctrl-C. A process started
+    # in the background by a non-interactive shell inherits SIGINT ignored,
+    # and Python keeps it ignored; the test then failed there.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        summary = bench.run(
+            prepared, output, split="test", providers=tmp_path / "p",
+            timeout=60, max_calls=None, workers=2,
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
     assert len(started) == 2
     assert all(stopped[name].is_set() for name in started)
@@ -755,6 +762,133 @@ def test_parallel_cancellation_stops_running_containers(prepared, tmp_path, monk
     # Each cancelled container was still cleaned up.
     removed = {c[-1] for c in commands if c[1:3] == ["rm", "-f"]}
     assert set(started) <= removed
+
+
+
+def test_cancellation_while_tasks_are_still_being_submitted(prepared, tmp_path, monkeypatch):
+    # Ctrl-C reached the main thread while it was still queueing tasks
+    # (flaked the test above once on a loaded machine): the running containers
+    # were never stopped and the queued tasks still started.
+    import threading
+
+    monkeypatch.setattr(bench, "check_runtime", lambda path: {"model": "fixture"})
+    commands = []
+    minimal = _minimal_docker(commands)
+    lock = threading.Lock()
+    stopped: dict[str, threading.Event] = {}
+    started = []
+    both_running = threading.Event()
+
+    def fake_docker(command, **kwargs):
+        name = _agent_container(command)
+        if name:
+            with lock:
+                event = stopped.setdefault(name, threading.Event())
+                started.append(name)
+                if len(started) == 2:
+                    both_running.set()
+            event.wait(10)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 137)
+        if command[1] == "stop":
+            with lock:
+                stopped.setdefault(command[-1], threading.Event()).set()
+        return minimal(command, **kwargs)
+
+    class InterruptedPool(bench.ThreadPoolExecutor):
+        submitted = 0
+
+        def submit(self, fn, /, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            InterruptedPool.submitted += 1
+            if InterruptedPool.submitted == 4:
+                # The signal handler runs right after the last task is
+                # queued, before its future is even recorded.
+                both_running.wait(10)
+                raise KeyboardInterrupt
+            return future
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    monkeypatch.setattr(bench, "ThreadPoolExecutor", InterruptedPool)
+    output = tmp_path / "run"
+    try:
+        summary = bench.run(
+            prepared, output, split="test", providers=tmp_path / "p",
+            timeout=60, max_calls=None, workers=2,
+        )
+    except KeyboardInterrupt:
+        # Uncaught, it would also stop the whole pytest session.
+        pytest.fail("Ctrl-C while tasks were being submitted escaped the parallel runner")
+
+    assert len(started) == 2
+    assert all(stopped[name].is_set() for name in started)
+    assert summary["statuses"] == {"cancelled": 2}
+    assert summary["unattempted_tasks"] == 2
+    assert summary["run_complete"] is False
+    removed = {c[-1] for c in commands if c[1:3] == ["rm", "-f"]}
+    assert set(started) <= removed
+
+
+@pytest.mark.parametrize("workers", ["1", "2"])
+def test_sigterm_cancels_a_run_like_ctrl_c(prepared, tmp_path, monkeypatch, capsys, workers):
+    # ``kill`` ends a run in the background, where Ctrl-C cannot reach it.
+    # SIGTERM used to end Python at once, leaving every running container
+    # (an endless sleep) behind; it now goes through the Ctrl-C cleanup.
+    import os
+    import signal
+    import threading
+
+    monkeypatch.setattr(bench, "check_runtime", lambda path: {"model": "fixture"})
+    commands = []
+    minimal = _minimal_docker(commands)
+    lock = threading.Lock()
+    stopped: dict[str, threading.Event] = {}
+    started = []
+    expected = int(workers)
+    unhandled = threading.Event()
+
+    def fake_docker(command, **kwargs):
+        name = _agent_container(command)
+        if name:
+            with lock:
+                event = stopped.setdefault(name, threading.Event())
+                started.append(name)
+                if len(started) == expected:
+                    if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
+                        # Sending it would end the test process itself.
+                        unhandled.set()
+                    else:
+                        os.kill(os.getpid(), signal.SIGTERM)
+            if unhandled.is_set():
+                commands.append(command)
+                return subprocess.CompletedProcess(command, 0)
+            # A serial run is interrupted in this very call, as with Ctrl-C.
+            event.wait(10)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 137)
+        if command[1] == "stop":
+            with lock:
+                stopped.setdefault(command[-1], threading.Event()).set()
+        return minimal(command, **kwargs)
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_docker)
+    before = signal.getsignal(signal.SIGTERM)
+    output = tmp_path / "run"
+    code = bench.main([
+        "run", "--prepared", str(prepared), "--output", str(output), "--split", "test",
+        "--providers", str(tmp_path / "p"), "--execute", "--workers", workers,
+    ])
+
+    assert not unhandled.is_set(), "the run executes without a SIGTERM handler"
+    assert code == 130
+    assert len(started) == expected
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["statuses"] == {"cancelled": expected}
+    assert summary["run_complete"] is False
+    removed = {c[-1] for c in commands if c[1:3] == ["rm", "-f"]}
+    assert set(started) <= removed
+    # The handler is only in place while the run executes.
+    assert signal.getsignal(signal.SIGTERM) is before
 
 
 def test_workers_must_be_positive(prepared, tmp_path, capsys):
