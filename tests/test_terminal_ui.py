@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import asyncio
 import io
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -384,11 +385,13 @@ async def test_prompt_application_shutdown_invokes_renderer_erase(monkeypatch) -
             assert erase_calls == [((), {})]
 
 
-def test_prompt_application_has_dark_multiline_composer_and_transparent_menu() -> None:
+def test_prompt_application_has_tinted_multiline_composer_and_transparent_menu() -> None:
     from prompt_toolkit.layout import ConditionalContainer, HSplit, VSplit, Window
     from mewcode.line_terminal import _create_prompt_application
 
-    app, _buffer, menu = _create_prompt_application(["/help"], {"/help": "Show help"})
+    app, _buffer, menu = _create_prompt_application(
+        ["/help"], {"/help": "Show help"}, terminal_background=(0, 0, 0)
+    )
     root = app.layout.container
     composer, menu_container = root.children
 
@@ -412,10 +415,10 @@ def test_prompt_application_has_dark_multiline_composer_and_transparent_menu() -
     assert content_row.children[3].width == 1
 
     surface = app.style.get_attrs_for_style_str("class:composer.surface")
-    assert f"#{surface.bgcolor.lstrip('#')}" == "#1f1f1f"
-    assert f"#{surface.color.lstrip('#')}" == "#f2f2f2"
+    # 12% white over a black terminal; text keeps the terminal's own colour.
+    assert f"#{surface.bgcolor.lstrip('#')}" == "#1e1e1e"
+    assert not surface.color
     prompt = app.style.get_attrs_for_style_str("class:composer.prompt")
-    assert f"#{prompt.color.lstrip('#')}" == "#a0a0a0"
     assert prompt.bold is True
 
     assert isinstance(menu_container, ConditionalContainer)
@@ -1260,6 +1263,7 @@ async def test_four_row_root_layout_renders_three_composer_rows_and_one_slash_ro
         [f"/command-{index}" for index in range(6)],
         {},
         output=FixedOutput(),
+        terminal_background=(0, 0, 0),
     )
     buffer.text = "/"
     screen = Screen()
@@ -1309,3 +1313,130 @@ def test_empty_statusline_does_not_reduce_short_terminal_picker_rows() -> None:
 
     picker_window = app.layout.container.children[1].content
     assert picker_window.height() == 6
+
+
+@pytest.mark.parametrize("background,expected", [
+    ((0, 0, 0), (30, 30, 30)),
+    ((255, 255, 255), (244, 244, 244)),
+    ((40, 44, 52), (65, 69, 76)),
+    ((253, 246, 227), (242, 236, 217)),
+])
+def test_composer_tint_moves_slightly_away_from_the_terminal_background(background, expected) -> None:
+    from mewcode.line_terminal import _composer_background
+
+    assert _composer_background(background) == expected
+
+
+@pytest.mark.parametrize("reply,expected", [
+    (b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c", (255, 255, 255)),
+    (b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b[?1;2c", (30, 30, 46)),
+    (b"\x1b]11;rgb:28/2c/34\x1b\\", (40, 44, 52)),
+    (b"\x1b]11;rgba:0000/0000/0000/ffff\x1b\\", (0, 0, 0)),
+    (b"\x1b[?62;22c", None),
+    (b"", None),
+    (b"\x1b]11;rgb:zz/00/00\x1b\\", None),
+])
+def test_terminal_background_reply_parsing(reply, expected) -> None:
+    from mewcode.line_terminal import _parse_terminal_background
+
+    assert _parse_terminal_background(reply) == expected
+
+
+def test_composer_without_known_background_uses_rules_instead_of_a_dark_block() -> None:
+    from prompt_toolkit.layout import HSplit, Window
+    from mewcode.line_terminal import _create_prompt_application
+
+    app, _buffer, _menu = _create_prompt_application([], {})
+    composer = app.layout.container.children[0]
+    assert isinstance(composer, HSplit)
+    top_rule, _content, bottom_rule = composer.children
+    for rule in (top_rule, bottom_rule):
+        assert isinstance(rule, Window)
+        assert rule.char == "─"
+        assert "class:composer.rule" in rule.style
+    surface = app.style.get_attrs_for_style_str("class:composer.surface")
+    assert not surface.bgcolor and not surface.color
+
+
+def _probe_in_pty(respond, timeout=0.25):
+    """Run the background probe against a fake terminal on a pseudo-terminal."""
+    import os
+    import pty
+    import select
+    import termios
+    import time
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            from mewcode.line_terminal import _query_terminal_background
+
+            started = time.monotonic()
+            result = _query_terminal_background(0, 1, timeout)
+            elapsed = time.monotonic() - started
+            echo = bool(termios.tcgetattr(0)[3] & termios.ECHO)
+            os.write(1, f"\n<<RESULT {result!r} {elapsed:.3f} {echo}>>\n".encode())
+        finally:
+            os._exit(0)
+    data = b""
+    answered = False
+    try:
+        while b">>" not in data.split(b"<<RESULT", 1)[-1] or b"<<RESULT" not in data:
+            ready, _, _ = select.select([fd], [], [], 3)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+            if not answered and b"\x1b[c" in data:
+                answered = True
+                reply = respond()
+                if reply:
+                    os.write(fd, reply)
+    finally:
+        os.waitpid(pid, 0)
+        os.close(fd)
+    marker = data.split(b"<<RESULT ", 1)[1].split(b">>", 1)[0].decode()
+    result, elapsed, echo = marker.rsplit(" ", 2)
+    return result, float(elapsed), echo == "True", data.split(b"<<RESULT", 1)[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+def test_background_probe_reads_a_responsive_terminal() -> None:
+    result, elapsed, echo, sent = _probe_in_pty(
+        lambda: b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\\x1b[?62;22c"
+    )
+    assert result == "(253, 246, 227)"
+    assert elapsed < 0.2
+    assert echo is True
+    assert sent.count(b"\x1b]11;?") == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+def test_background_probe_stops_at_device_attributes_without_colour_support() -> None:
+    result, elapsed, echo, _sent = _probe_in_pty(lambda: b"\x1b[?1;2c")
+    assert result == "None"
+    assert elapsed < 0.2
+    assert echo is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+def test_background_probe_gives_up_on_a_silent_terminal() -> None:
+    result, elapsed, echo, _sent = _probe_in_pty(lambda: b"", timeout=0.25)
+    assert result == "None"
+    assert 0.2 <= elapsed < 0.5
+    assert echo is True
+
+
+def test_background_probe_is_skipped_without_a_real_terminal() -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from mewcode.line_terminal import _probe_terminal_background
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        assert _probe_terminal_background() is None

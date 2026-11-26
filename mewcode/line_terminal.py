@@ -8,14 +8,16 @@ written as complete lines so the terminal's normal scrollback is usable.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
+import os
 import re
 import sys
 import time
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO, cast
@@ -54,6 +56,14 @@ from mewcode.tools.base import ToolExecutionContext
 from mewcode.terminal_approval import FEEDBACK_PROMPT, ApprovalPanel
 from mewcode.terminal_permissions import MODE_OPTIONS, PermissionModePicker
 
+# Synchronized output (DEC private mode 2026): the terminal holds the screen
+# until the closing sequence, so an erase followed by a redraw is shown as one
+# frame. Terminals without support ignore both sequences.
+_BEGIN_SYNCHRONIZED_UPDATE = "\x1b[?2026h"
+_END_SYNCHRONIZED_UPDATE = "\x1b[?2026l"
+# Completed reply lines stay in the live preview at most this long before they
+# move into scrollback. Moving them erases and redraws the editor once.
+_STREAM_COMMIT_DELAY = 0.25
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 log = logging.getLogger(__name__)
 
@@ -109,6 +119,112 @@ def _keyboard_enhancement(stream) -> Iterator[None]:
                 _write_terminal_sequence(stream, "\x1b[<u")
             except (AttributeError, OSError, TypeError, ValueError):
                 pass
+
+
+# Ask for the terminal's default background (OSC 11), then for its device
+# attributes (DA1). Nearly every terminal answers DA1, and replies arrive in
+# order, so the DA1 reply ends the wait without a timeout.
+_BACKGROUND_QUERY = b"\x1b]11;?\x1b\\\x1b[c"
+_BACKGROUND_REPLY_RE = re.compile(
+    rb"\x1b\]11;rgba?:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})"
+    rb"(?:/[0-9a-fA-F]{1,4})?(?:\x07|\x1b\\)"
+)
+_DEVICE_ATTRIBUTES_REPLY_RE = re.compile(rb"\x1b\[\?[0-9;]*c")
+_BACKGROUND_PROBE_TIMEOUT = 0.25
+
+
+def _parse_terminal_background(reply: bytes) -> tuple[int, int, int] | None:
+    match = _BACKGROUND_REPLY_RE.search(reply)
+    if match is None:
+        return None
+    channels = []
+    for value in match.groups():
+        maximum = 16 ** len(value) - 1
+        channels.append(round(int(value, 16) * 255 / maximum))
+    return channels[0], channels[1], channels[2]
+
+
+def _query_terminal_background(
+    input_fd: int, output_fd: int, timeout: float = _BACKGROUND_PROBE_TIMEOUT
+) -> tuple[int, int, int] | None:
+    """Ask the terminal for its background colour; None when it does not say.
+
+    Runs before the editor reads input. Bytes read here are not replayed, so
+    keys typed during the few milliseconds of the probe are dropped.
+    """
+    import select
+    import termios
+
+    try:
+        saved = termios.tcgetattr(input_fd)
+    except (termios.error, OSError):
+        return None
+    reply = b""
+    answered = False
+    try:
+        attributes = termios.tcgetattr(input_fd)
+        attributes[3] &= ~(termios.ICANON | termios.ECHO)
+        attributes[6][termios.VMIN] = 0
+        attributes[6][termios.VTIME] = 0
+        termios.tcsetattr(input_fd, termios.TCSANOW, attributes)
+        os.write(output_fd, _BACKGROUND_QUERY)
+        deadline = time.monotonic() + timeout
+        while True:
+            answered = _DEVICE_ATTRIBUTES_REPLY_RE.search(reply) is not None
+            remaining = deadline - time.monotonic()
+            if answered or remaining <= 0:
+                break
+            ready, _, _ = select.select([input_fd], [], [], remaining)
+            if not ready:
+                break
+            chunk = os.read(input_fd, 1024)
+            if not chunk:
+                break
+            reply += chunk
+    except (termios.error, OSError, ValueError):
+        return None
+    finally:
+        try:
+            if not answered:
+                # Drop a partial reply; one arriving after this point still
+                # reaches the editor as typed text.
+                termios.tcflush(input_fd, termios.TCIFLUSH)
+            termios.tcsetattr(input_fd, termios.TCSANOW, saved)
+        except (termios.error, OSError):
+            pass
+    return _parse_terminal_background(reply)
+
+
+def _probe_terminal_background() -> tuple[int, int, int] | None:
+    """Probe only the real terminal the editor is about to use."""
+    if sys.platform == "win32" or os.environ.get("TERM", "dumb") == "dumb":
+        return None
+    try:
+        from prompt_toolkit.application.current import get_app_session
+        from prompt_toolkit.output.vt100 import Vt100_Output
+
+        output = get_app_session().output
+        if not isinstance(output, Vt100_Output) or output.stdout is not sys.stdout:
+            return None
+        input_fd = sys.stdin.fileno()
+        output_fd = sys.stdout.fileno()
+        if not (os.isatty(input_fd) and os.isatty(output_fd)):
+            return None
+        sys.stdout.flush()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+    return _query_terminal_background(input_fd, output_fd)
+
+
+def _composer_background(terminal_background: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Shift the terminal background slightly toward contrast, keeping its hue."""
+    red, green, blue = terminal_background
+    light = 0.299 * red + 0.587 * green + 0.114 * blue > 128
+    top, alpha = (0, 0.04) if light else (255, 0.12)
+    return cast(
+        tuple[int, int, int],
+        tuple(int(top * alpha + channel * (1 - alpha)) for channel in terminal_background),
+    )
 
 
 def _truncate_display(text: str, width: int) -> str:
@@ -249,10 +365,12 @@ def _create_prompt_application(
     on_cancel: Callable[[], None] | None = None,
     cancel_enabled: Callable[[], bool] | None = None,
     streaming_text: Callable[[], str] | None = None,
+    streaming_style: Callable[[], str] | None = None,
     working_text: Callable[[], str] | None = None,
     approval_getter: Callable[[], ApprovalPanel | None] | None = None,
     on_approval: Callable[[PermissionResponse], None] | None = None,
     on_internal_error: Callable[[BaseException, str], None] | None = None,
+    terminal_background: tuple[int, int, int] | None = None,
 ) -> tuple[Any, Any, Any]:
     """Construct the line editor with only the custom composer and menu layout.
 
@@ -287,6 +405,7 @@ def _create_prompt_application(
     statusline = guarded(statusline, "", "status line")
     working_text = guarded(working_text, "", "working indicator")
     streaming_text = guarded(streaming_text, "", "streaming text")
+    streaming_style = guarded(streaming_style or (lambda: ""), "", "streaming style")
     picker_preview = guarded(picker_preview, "", "picker preview")
     prompt = guarded(prompt, "❯ ", "prompt")
     from prompt_toolkit.application import Application, get_app
@@ -464,12 +583,15 @@ def _create_prompt_application(
         ),
         height=composer_content_height,
     )
+    def composer_edge() -> Any:
+        # Without a known background a tint could be a dark block on a light
+        # theme, so the composer is outlined with rules instead.
+        if terminal_background is None:
+            return Window(height=1, char="─", style="class:composer.rule")
+        return Window(height=1, style="class:composer.surface")
+
     composer = HSplit(
-        (
-            Window(height=1, style="class:composer.surface"),
-            composer_content,
-            Window(height=1, style="class:composer.surface"),
-        ),
+        (composer_edge(), composer_content, composer_edge()),
         height=composer_height,
     )
     if picker_getter is not None:
@@ -503,7 +625,7 @@ def _create_prompt_application(
             0,
             ConditionalContainer(
                 Window(
-                    FormattedTextControl(streaming_text),
+                    FormattedTextControl(lambda: [(streaming_style(), streaming_text())]),
                     wrap_lines=True,
                     dont_extend_height=True,
                 ),
@@ -613,10 +735,16 @@ def _create_prompt_application(
 
     key_bindings = merge_key_bindings([load_key_bindings(), menu_bindings])
     app_session = get_app_session()
+    if terminal_background is None:
+        composer_surface = ""
+    else:
+        composer_surface = "bg:#{:02x}{:02x}{:02x}".format(*_composer_background(terminal_background))
     style = Style.from_dict(
         {
-            "composer.surface": "bg:#1f1f1f fg:#f2f2f2",
-            "composer.prompt": "fg:#a0a0a0 bold",
+            "composer.surface": composer_surface,
+            "composer.prompt": "bold",
+            "composer.rule": "fg:ansibrightblack",
+            "transcript.thinking": _TRANSCRIPT_STYLE_DEFINITIONS["thinking"],
             "approval.title": "fg:ansiyellow bold",
             "approval.selected": "fg:ansicyan bold",
             "slash-command.name": "bold",
@@ -655,29 +783,127 @@ def _register_terminal_newline_sequences() -> None:
             )
 
 
+# History styles. "fill" pads each row to the terminal width so a background
+# reads as a block. Preview styles use the same look inside the editor layout.
+_TRANSCRIPT_STYLE_DEFINITIONS = {
+    "thinking-title": "dim",
+    "thinking": "dim italic",
+}
+_PREVIEW_STYLE_CLASSES = {"thinking": "class:transcript.thinking"}
+
+
+@dataclass(frozen=True)
+class _TranscriptStyle:
+    sgr: str
+    fill: bool = False
+
+
 @dataclass
 class LineTranscript:
-    """Write terminal-safe, append-only records to a stream."""
+    """Write terminal-safe, append-only records to a stream.
+
+    Text from the model or the user is always stripped of escape sequences.
+    With ``styles`` set (only for a real terminal), the transcript wraps rows
+    in its own SGR sequences; otherwise style names are ignored.
+    """
 
     stream: TextIO = sys.stdout
+    styles: dict[str, _TranscriptStyle] = field(default_factory=dict)
+    width: Callable[[], int] | None = None
+    _tail: str = field(default="\n\n", repr=False)
 
-    def append(self, kind: str | None, text: str = "") -> None:
+    def _write(self, text: str) -> None:
+        self.stream.write(text)
+        if text:
+            self._tail = (self._tail + text)[-2:]
+
+    def _styled_row(self, row: str, style: str | None) -> str:
+        definition = self.styles.get(style) if style else None
+        if definition is None:
+            return row
+        if definition.fill and self.width is not None:
+            from prompt_toolkit.utils import get_cwidth
+
+            row = f" {row}"
+            columns = max(1, self.width())
+            used = get_cwidth(row)
+            row += " " * (-used % columns if used else columns)
+        elif not row:
+            return row
+        return f"{definition.sgr}{row}\x1b[0m"
+
+    def append(self, kind: str | None, text: str = "", style: str | None = None) -> None:
         clean = _ANSI_RE.sub("", str(text)).replace("\r", "")
         lines = clean.splitlines() or [""]
         for line in lines:
             prefix = f"[{kind}] " if kind else ""
-            self.stream.write(f"{prefix}{line}\n")
+            self._write(f"{self._styled_row(prefix + line, style)}\n")
         self.stream.flush()
 
-    def stream_text(self, text: str) -> None:
-        """Write an in-progress model response without adding a log prefix."""
+    def blank_line(self) -> None:
+        """Separate records with one empty row, never two."""
+        if self._tail != "\n\n":
+            self._write("\n")
+            self.stream.flush()
+
+    def mark_blank(self) -> None:
+        """Record that text written around the transcript ended in an empty row."""
+        self._tail = "\n\n"
+
+    def stream_text(self, text: str, style: str | None = None, indent: str = "") -> None:
+        """Write an in-progress model response without adding a log prefix.
+
+        With ``indent`` the text must start at the beginning of a row.
+        """
         clean = _ANSI_RE.sub("", str(text)).replace("\r", "")
-        self.stream.write(clean)
+        if indent or (style and style in self.styles):
+            clean = "\n".join(
+                self._styled_row(indent + row, style) if row else row
+                for row in clean.split("\n")
+            )
+        self._write(clean)
         self.stream.flush()
 
     def end_stream(self) -> None:
-        self.stream.write("\n")
+        self._write("\n")
         self.stream.flush()
+
+
+def _transcript_styles(
+    output: Any, terminal_background: tuple[int, int, int] | None
+) -> dict[str, _TranscriptStyle]:
+    """SGR sequences for history rows, rendered by prompt_toolkit for this output."""
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+    from prompt_toolkit.styles import Style
+
+    definitions = dict(_TRANSCRIPT_STYLE_DEFINITIONS)
+    if terminal_background is None:
+        definitions["user"] = "bold"
+    else:
+        definitions["user"] = "bold bg:#{:02x}{:02x}{:02x}".format(
+            *_composer_background(terminal_background)
+        )
+    style = Style.from_dict(definitions)
+    depth = output.get_default_color_depth()
+    styles = {}
+    for name in definitions:
+        buffer = io.StringIO()
+        renderer = Vt100_Output(buffer, lambda: Size(rows=1, columns=1), term=getattr(output, "term", None))
+        renderer.set_attributes(style.get_attrs_for_style_str(f"class:{name}"), depth)
+        renderer.flush()
+        styles[name] = _TranscriptStyle(
+            buffer.getvalue(), fill=name == "user" and terminal_background is not None
+        )
+    return styles
+
+
+@dataclass(frozen=True)
+class _LiveStreamChunk:
+    """Streamed reply text; it updates the preview without leaving the editor."""
+
+    text: str
+    style: str | None = None
 
 
 @dataclass
@@ -725,6 +951,8 @@ class _LineInput:
         self._approval_future: Any = None
         self._input_enabled = True
         self._streaming_text = ""
+        self._streaming_style = ""
+        self._terminal_background: tuple[int, int, int] | None = None
         self._pending_submissions: deque[str] = deque()
         self.on_background_submit: Callable[[str], bool] | None = None
         # Shows a one-line notice for an internal error; the details go to the log.
@@ -803,10 +1031,12 @@ class _LineInput:
                 on_cancel=self.on_cancel,
                 cancel_enabled=self.cancel_enabled,
                 streaming_text=lambda: self._streaming_text,
+                streaming_style=lambda: self._streaming_style,
                 working_text=self.working_text,
                 approval_getter=lambda: self._approval,
                 on_approval=self._resolve_approval,
                 on_internal_error=self._report_internal_error,
+                terminal_background=self._terminal_background,
             )
         self._current_label = prompt.rstrip()
         if self._application_task is None:
@@ -920,14 +1150,17 @@ class _LineInput:
 
     async def start(self) -> None:
         if self.input_fn is input:
+            if self._application is None and self._terminal_background is None:
+                self._terminal_background = _probe_terminal_background()
             self._get_application("❯")
 
     @property
     def application_running(self) -> bool:
         return self._application_task is not None and not self._application_task.done()
 
-    def set_streaming_text(self, text: str) -> None:
+    def set_streaming_text(self, text: str, style: str = "") -> None:
         self._streaming_text = text
+        self._streaming_style = style
         if self._application is not None:
             self._application.invalidate()
 
@@ -1056,9 +1289,13 @@ class LineTerminalRunner:
         self._stream_active = False
         self._thinking_active = False
         self._live_stream_text = ""
+        self._live_stream_committed = ""
+        self._live_stream_committed_since: float | None = None
         self._cancel_turn_requested = False
         self._run_state = "Ready"
-        self._output_queue: asyncio.Queue[Callable[[], object] | None] = asyncio.Queue()
+        self._output_queue: asyncio.Queue[
+            Callable[[], object] | _LiveStreamChunk | None
+        ] = asyncio.Queue()
         self._output_worker_task: asyncio.Task | None = None
         self._notification_task: asyncio.Task[None] | None = None
         self._turn_task: asyncio.Task[None] | None = None
@@ -1084,34 +1321,126 @@ class LineTerminalRunner:
     def _live_surface_active(self) -> bool:
         return getattr(self, "input", None) is not None and self.input.application_running
 
-    def _append_transcript(self, kind: str | None, text: str = "") -> None:
+    def _append_transcript(self, kind: str | None, text: str = "", style: str | None = None) -> None:
         if not self._live_surface_active:
-            self.transcript.append(kind, text)
+            self.transcript.append(kind, text, style=style)
             return
-        self._enqueue_output(lambda: self.transcript.append(kind, text))
+        self._enqueue_output(lambda: self.transcript.append(kind, text, style=style))
 
     def _stream_transcript(self, text: str) -> None:
         if not self._live_surface_active:
             self.transcript.stream_text(text)
             return
-        self._enqueue_output(lambda: self._write_live_stream_chunk(text))
+        style = "thinking" if getattr(self, "_thinking_active", False) else None
+        self._output_queue.put_nowait(_LiveStreamChunk(text, style))
 
-    def _write_live_stream_chunk(self, text: str) -> None:
-        # Only newline-terminated text belongs in scrollback. Keep the partial
-        # line in the editor layout so redraws cannot erase the streamed reply.
+    def _blank_transcript_line(self) -> None:
+        if not self._live_surface_active:
+            self.transcript.blank_line()
+            return
+        self._enqueue_output(self.transcript.blank_line)
+
+    def _append_user_message(self, text: str) -> None:
+        self._blank_transcript_line()
+        if not self._live_surface_active:
+            self.transcript.append(None, f"❯ {text}", style="user")
+        else:
+            self._enqueue_output(lambda: self.transcript.append(None, f"❯ {text}", style="user"))
+        self._blank_transcript_line()
+
+    @property
+    def _live_stream_indent(self) -> str:
+        return "  " if getattr(self, "_live_stream_style", None) == "thinking" else ""
+
+    def _configure_transcript_styles(self) -> None:
+        """Style history only when it goes to the terminal the editor draws on."""
+        application = getattr(self.input, "_application", None)
+        output = getattr(application, "output", None)
+        try:
+            from prompt_toolkit.output.vt100 import Vt100_Output
+
+            if not isinstance(output, Vt100_Output) or self.transcript.stream is not output.stdout:
+                return
+            self.transcript.styles = _transcript_styles(
+                output, getattr(self.input, "_terminal_background", None)
+            )
+            self.transcript.width = lambda: output.get_size().columns
+        except Exception:
+            log.exception("Could not prepare history styles; history stays plain")
+            self.transcript.styles = {}
+
+    def _apply_live_stream_chunk(self, text: str, style: str | None = None) -> bool:
+        """Show a streamed chunk in the preview; True when the preview must be committed.
+
+        Completed lines wait in the preview and reach scrollback in batches.
+        Writing to scrollback erases and redraws the whole editor, so doing it
+        per chunk makes the editor flicker while the model streams.
+        """
         clean = _ANSI_RE.sub("", str(text)).replace("\r", "")
+        if style != getattr(self, "_live_stream_style", None):
+            # A new stream starts after _end_live_stream emptied the preview.
+            self._live_stream_style = style
         content = getattr(self, "_live_stream_text", "") + clean
         completed, separator, tail = content.rpartition("\n")
         if separator:
-            self.transcript.stream_text(completed + "\n")
+            if not getattr(self, "_live_stream_committed", ""):
+                self._live_stream_committed_since = time.monotonic()
+            self._live_stream_committed = getattr(self, "_live_stream_committed", "") + completed + "\n"
         self._live_stream_text = tail
-        self.input.set_streaming_text(tail)
+        self._show_live_stream_preview()
+        return bool(separator) and self._live_stream_preview_too_tall()
+
+    def _show_live_stream_preview(self) -> None:
+        committed = getattr(self, "_live_stream_committed", "")
+        tail = getattr(self, "_live_stream_text", "")
+        if committed and not tail:
+            committed = committed[:-1]
+        text = committed + tail
+        indent = self._live_stream_indent
+        if indent:
+            text = "\n".join(indent + row if row else row for row in text.split("\n"))
+        style = getattr(self, "_live_stream_style", None)
+        self.input.set_streaming_text(text, _PREVIEW_STYLE_CLASSES.get(style or "", ""))
+
+    def _live_stream_preview_too_tall(self) -> bool:
+        application = getattr(self.input, "_application", None)
+        try:
+            size = application.output.get_size()
+        except Exception:
+            return False
+        committed = getattr(self, "_live_stream_committed", "")
+        rows = composer_display_rows(committed[:-1], size.columns) if committed else 0
+        # Keep the composer and status rows on screen; the preview cannot
+        # scroll inside the non-fullscreen layout.
+        return rows >= max(3, size.rows // 3)
+
+    def _commit_live_stream(self) -> None:
+        """Move completed preview lines into scrollback; runs inside run_in_terminal."""
+        committed = getattr(self, "_live_stream_committed", "")
+        self._live_stream_committed = ""
+        self._live_stream_committed_since = None
+        if not committed:
+            return
+        self.transcript.stream_text(
+            committed, style=getattr(self, "_live_stream_style", None), indent=self._live_stream_indent
+        )
+        self._show_live_stream_preview()
+
+    def _live_stream_commit_timeout(self) -> float | None:
+        since = getattr(self, "_live_stream_committed_since", None)
+        if since is None or not getattr(self, "_live_stream_committed", ""):
+            return None
+        return max(0.0, since + _STREAM_COMMIT_DELAY - time.monotonic())
 
     def _end_live_stream(self) -> None:
+        self._commit_live_stream()
         tail = getattr(self, "_live_stream_text", "")
+        style = getattr(self, "_live_stream_style", None)
+        indent = self._live_stream_indent
         self._live_stream_text = ""
+        self._live_stream_style = None
         self.input.set_streaming_text("")
-        self.transcript.stream_text(tail)
+        self.transcript.stream_text(tail, style=style, indent=indent)
         self.transcript.end_stream()
 
     def _enqueue_output(self, operation: Callable[[], object]) -> None:
@@ -1119,22 +1448,174 @@ class LineTerminalRunner:
 
     def _start_output_worker(self) -> None:
         if self._output_worker_task is None:
+            self._configure_transcript_styles()
             self._output_worker_task = asyncio.create_task(self._output_worker())
 
-    async def _output_worker(self) -> None:
+    def _synchronized_output(self) -> Any:
+        application = getattr(self.input, "_application", None)
+        output = getattr(application, "output", None)
+        from prompt_toolkit.output.vt100 import Vt100_Output
+
+        # Only VT100 outputs understand the sequence; the legacy Windows
+        # console would print it as text.
+        return output if isinstance(output, Vt100_Output) else None
+
+    async def _run_terminal_operation(self, operation: Callable[[], object]) -> None:
+        if await self._insert_above_editor(operation):
+            return
         from prompt_toolkit.application import run_in_terminal
 
+        output = self._synchronized_output()
+        if output is not None:
+            # Buffered: it reaches the terminal together with the erase.
+            output.write_raw(_BEGIN_SYNCHRONIZED_UPDATE)
+        try:
+            await asyncio.wait_for(run_in_terminal(operation), timeout=5.0)
+        except Exception:
+            log.exception("Terminal output operation failed")
+        finally:
+            if output is not None:
+                try:
+                    output.write_raw(_END_SYNCHRONIZED_UPDATE)
+                    output.flush()
+                except Exception:
+                    log.exception("Could not end the synchronized terminal update")
+
+    def _editor_insert_target(self) -> Any:
+        """The running editor when history can be written above it in place."""
+        if sys.platform == "win32":
+            # Console cursor movement is not verified on native Windows.
+            return None
+        application = getattr(self.input, "_application", None)
+        renderer = getattr(application, "renderer", None)
+        output = getattr(application, "output", None)
+        if renderer is None or output is None:
+            return None
+        if not all(hasattr(renderer, name) for name in ("_cursor_pos", "_min_available_height", "reset")):
+            return None
+        if not hasattr(application, "_redraw") or getattr(renderer, "_in_alternate_screen", False):
+            return None
+        stream = getattr(self.transcript, "stream", None)
+        if stream is not output and stream is not getattr(output, "stdout", None):
+            # History goes somewhere other than this terminal.
+            return None
+        if not getattr(application, "_is_running", False) or application.is_done:
+            return None
+        pending = getattr(application, "_running_in_terminal_f", None)
+        if getattr(application, "_running_in_terminal", False) or (
+            pending is not None and not pending.done()
+        ):
+            return None
+        return application
+
+    async def _insert_above_editor(self, operation: Callable[[], object]) -> bool:
+        """Write history above the editor and repaint it in one terminal write.
+
+        run_in_terminal erases the editor, writes and redraws in separate
+        writes, so the terminal can show the editor missing. Here the erase,
+        the history text and the repaint are flushed together. False means the
+        caller must fall back to run_in_terminal.
+        """
+        application = self._editor_insert_target()
+        if application is None:
+            return False
+        renderer = application.renderer
+        output = application.output
+        if output.responds_to_cpr:
+            # A cursor report that arrives after the move would describe the
+            # old layout position.
+            await renderer.wait_for_cpr_responses()
+            application = self._editor_insert_target()
+            if application is None:
+                return False
+        captured = io.StringIO()
+        stream = self.transcript.stream
+        self.transcript.stream = captured
+        try:
+            operation()
+        except Exception:
+            log.exception("Terminal output operation failed")
+        finally:
+            self.transcript.stream = stream
+        text = captured.getvalue()
+        synchronized = self._synchronized_output() is not None
+        try:
+            cursor = renderer._cursor_pos
+            available = renderer._min_available_height
+            # reset() flushes by itself (bracketed paste, cursor shape), so it
+            # runs before anything visible is buffered.
+            renderer.reset(leave_alternate_screen=False)
+            if synchronized:
+                output.write_raw(_BEGIN_SYNCHRONIZED_UPDATE)
+            output.cursor_backward(cursor.x)
+            output.cursor_up(cursor.y)
+            output.erase_down()
+            output.reset_attributes()
+            output.enable_autowrap()
+            if text:
+                text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+                if self.transcript.styles:
+                    # Content was stripped of escapes by the transcript; the
+                    # only sequences left are its own styles.
+                    output.write_raw(text)
+                else:
+                    output.write(text)
+            if available > 0:
+                # The layout now starts below the inserted rows. Asking the
+                # terminal again would need a separate flush before repainting.
+                lines = _ANSI_RE.sub("", text).replace("\r", "").split("\n")
+                if lines and lines[-1] == "":
+                    lines.pop()
+                inserted = (
+                    composer_display_rows("\n".join(lines), output.get_size().columns)
+                    if lines
+                    else 0
+                )
+                renderer._min_available_height = max(0, available - inserted)
+            application._redraw()
+        except Exception:
+            log.exception("Could not write history above the editor")
+        finally:
+            try:
+                if synchronized:
+                    output.write_raw(_END_SYNCHRONIZED_UPDATE)
+                output.flush()
+            except Exception:
+                log.exception("Could not end the synchronized terminal update")
+        return True
+
+    async def _output_worker(self) -> None:
         while True:
-            operation = await self._output_queue.get()
+            timeout = self._live_stream_commit_timeout()
+            try:
+                if timeout is None:
+                    operation = await self._output_queue.get()
+                else:
+                    operation = await asyncio.wait_for(self._output_queue.get(), timeout)
+            except TimeoutError:
+                await self._run_terminal_operation(self._commit_live_stream)
+                continue
             try:
                 if operation is None:
+                    if getattr(self, "_live_stream_committed", ""):
+                        await self._run_terminal_operation(self._commit_live_stream)
                     return
-                try:
-                    await asyncio.wait_for(
-                        run_in_terminal(operation), timeout=5.0
-                    )
-                except Exception:
-                    log.exception("Terminal output operation failed")
+                if isinstance(operation, _LiveStreamChunk):
+                    try:
+                        too_tall = self._apply_live_stream_chunk(operation.text, operation.style)
+                    except Exception:
+                        log.exception("Streamed text could not be shown")
+                        continue
+                    if too_tall:
+                        await self._run_terminal_operation(self._commit_live_stream)
+                    continue
+
+                def commit_then_run(operation=operation) -> None:
+                    # Earlier reply lines must reach scrollback before this record.
+                    self._commit_live_stream()
+                    operation()
+
+                await self._run_terminal_operation(commit_then_run)
             finally:
                 self._output_queue.task_done()
 
@@ -1228,7 +1709,7 @@ class LineTerminalRunner:
             self.add_system_message(f"取消当前一轮并执行 {text}？输入 y 确认，其他输入表示继续当前一轮。")
         else:
             self.agent.steer(text)
-            self._append_transcript(None, f"❯ {text}")
+            self._append_user_message(text)
             self.add_system_message("已收到补充要求，将在下一次模型调用前送入。")
         return True
 
@@ -1539,6 +2020,9 @@ class LineTerminalRunner:
             + "\n\n"
         )
         self.transcript.stream.flush()
+        mark_blank = getattr(self.transcript, "mark_blank", None)
+        if callable(mark_blank):
+            mark_blank()
         conversation = ConversationManager()
         self._conversation = conversation
         await self.input.start()
@@ -1627,7 +2111,7 @@ class LineTerminalRunner:
         # Earlier messages that failed to log go first, keeping the log in order.
         self._persist_new_messages(conversation, persisted_ids)
         if text:
-            self._append_transcript(None, f"❯ {text}")
+            self._append_user_message(text)
             user_message = Message(role="user", content=text)
             # One id for the conversation, the checkpoint and the session log,
             # so a /rewind marker can name this request exactly.
@@ -1644,13 +2128,14 @@ class LineTerminalRunner:
                 if isinstance(event, ThinkingText):
                     if not self._thinking_active:
                         self._finish_stream()
-                        self._append_transcript(None, "思考：")
+                        self._append_transcript(None, "思考", style="thinking-title")
                         self._thinking_active = True
                     self._stream_transcript(event.text)
                     self._stream_active = True
                 elif isinstance(event, StreamText):
                     if self._thinking_active:
                         self._finish_stream()
+                        self._blank_transcript_line()
                         self._thinking_active = False
                     self._stream_transcript(event.text)
                     self._stream_active = True
