@@ -1,11 +1,29 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import cast
 
 from mewcode.commands.registry import Command, CommandContext, CommandType
 from mewcode.conversation import ConversationManager
 from mewcode.memory.session import build_time_gap_message
+
+
+_RESUME_LIST_LIMIT = 15
+
+
+def _resume_candidates(sm, current) -> list:
+    """Sessions offered by ``/session resume``, newest first.
+
+    Computed afresh for both the listing and a later ``/resume <序号>``: the
+    terminal builds a new command config for every command, so nothing the
+    listing stores survives. The current session is left out because its own
+    activity would reorder the list between the two commands, and sessions
+    without messages are left out because there is nothing in them to resume.
+    """
+    current_id = getattr(current, "session_id", None)
+    metas = [m for m in sm.list() if m.id != current_id and m.message_count > 0]
+    return metas[:_RESUME_LIST_LIMIT]
 
 
 async def handle_session(ctx: CommandContext) -> None:
@@ -46,24 +64,26 @@ async def handle_session(ctx: CommandContext) -> None:
 
     elif sub == "resume":
         session_id = parts[1].strip() if len(parts) > 1 else ""
+        candidates = _resume_candidates(sm, ctx.session)
         if not session_id:
-            metas = sm.list()
-            if not metas:
-                ctx.ui.add_system_message("没有已保存的会话。")
+            if not candidates:
+                ctx.ui.add_system_message("没有可恢复的会话。")
                 return
-            lines: list[str] = ["可恢复的会话（使用 /session resume <id> 或 /session resume <序号>）："]
-            for i, m in enumerate(metas[:15], 1):
+            lines: list[str] = ["可恢复的会话（使用 /resume <序号> 或 /resume <id>）："]
+            for i, m in enumerate(candidates, 1):
                 ts = m.last_active.strftime("%Y-%m-%d %H:%M")
                 title = m.title or "(未命名)"
-                lines.append(f"  {i}. [{m.id[:8]}]  {title}  ({m.message_count} msgs, {ts})")
+                lines.append(f"  {i}. {m.id}  {title}  ({m.message_count} msgs, {ts})")
             ctx.ui.add_system_message("\n".join(lines))
-            ctx.config["_resume_candidates"] = [m.id for m in metas[:15]]
             return
-        candidates = ctx.config.get("_resume_candidates", [])
-        if session_id.isdigit() and candidates:
+        if session_id.isdigit():
             idx = int(session_id) - 1
-            if 0 <= idx < len(candidates):
-                session_id = candidates[idx]
+            if not 0 <= idx < len(candidates):
+                ctx.ui.add_system_message(
+                    f"没有序号 {session_id} 的会话，先输入 /resume 查看列表。"
+                )
+                return
+            session_id = candidates[idx].id
         if ctx.session and ctx.session.session_id == session_id:
             ctx.ui.add_system_message("已经是当前会话。")
             return
@@ -172,4 +192,18 @@ SESSION_COMMAND = Command(
     usage="/session [list | resume <id> | new | delete <id>]",
     type=CommandType.LOCAL,
     handler=handle_session,
+)
+
+
+async def handle_resume(ctx: CommandContext) -> None:
+    """``/resume [<id> | <序号>]`` is the same as ``/session resume``."""
+    await handle_session(replace(ctx, args=f"resume {ctx.args}".strip()))
+
+
+RESUME_COMMAND = Command(
+    name="resume",
+    description="恢复已保存的会话（同 /session resume）",
+    usage="/resume [<id> | <序号>]",
+    type=CommandType.LOCAL,
+    handler=handle_resume,
 )

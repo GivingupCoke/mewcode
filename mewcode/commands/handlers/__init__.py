@@ -10,7 +10,7 @@ from mewcode.commands.handlers.mcp import MCP_COMMAND
 from mewcode.commands.handlers.memory import MEMORY_COMMAND
 from mewcode.commands.handlers.permission import PERMISSION_COMMAND
 from mewcode.commands.handlers.plan import PLAN_COMMAND
-from mewcode.commands.handlers.session import SESSION_COMMAND
+from mewcode.commands.handlers.session import RESUME_COMMAND, SESSION_COMMAND
 from mewcode.commands.handlers.skill import SKILL_COMMAND
 from mewcode.commands.handlers.rewind import REWIND_COMMAND
 from mewcode.commands.handlers.status import STATUS_COMMAND
@@ -27,6 +27,7 @@ ALL_COMMANDS = [
     DO_COMMAND,
     PLAN_COMMAND,
     SESSION_COMMAND,
+    RESUME_COMMAND,
     MCP_COMMAND,
     MEMORY_COMMAND,
     PERMISSION_COMMAND,

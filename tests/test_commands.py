@@ -550,7 +550,7 @@ class TestRegisterAllCommands:
         names = {c.name for c in cmds}
         expected = {
             "help", "compact", "clear", "plan", "do", "goal",
-            "session", "mcp", "memory", "permissions",
+            "session", "resume", "mcp", "memory", "permissions",
             "rewind", "status", "skill", "diff", "processes", "tools",
         }
         assert names == expected
@@ -662,6 +662,69 @@ class TestSessionResumeHandler:
 
         ctx.agent.replace_session.assert_not_awaited()
         assert "SQLite" in ui.messages[-1]
+
+    @pytest.mark.asyncio
+    async def test_resume_command_resolves_number_in_a_later_command(self) -> None:
+        """The terminal builds a fresh config for every command, so the number
+        typed after a listing must not depend on state the listing stored."""
+        from mewcode.commands.handlers import register_all_commands
+
+        registry = CommandRegistry()
+        register_all_commands(registry)
+        command = registry.find("resume")
+        assert command is not None
+
+        now = datetime.now(timezone.utc)
+
+        def meta(session_id: str, title: str, count: int, minutes_ago: int):
+            return SimpleNamespace(
+                id=session_id,
+                title=title,
+                message_count=count,
+                last_active=now - timedelta(minutes=minutes_ago),
+            )
+
+        session_manager = MagicMock()
+        session_manager.list.return_value = [
+            meta("session_20261126_100000_cur0", "", 0, 0),
+            meta("session_20261126_090000_emp1", "", 0, 1),
+            meta("session_20261126_080000_aaaa", "修复登录", 6, 2),
+            meta("session_20261126_070000_bbbb", "补测试", 4, 3),
+        ]
+        session_manager.resume.return_value = SimpleNamespace(
+            session=MagicMock(),
+            messages=[],
+            last_active=now,
+        )
+        current = MagicMock()
+        current.session_id = "session_20261126_100000_cur0"
+
+        def fresh_context(args: str, ui: MockUI) -> CommandContext:
+            ctx = _make_context(args=args, ui=ui)
+            ctx.session = current
+            ctx.session_manager = session_manager
+            ctx.agent = MagicMock()
+            ctx.agent.has_session = AsyncMock(return_value=False)
+            ctx.agent.replace_session = AsyncMock()
+            ctx.config = {}
+            return ctx
+
+        ui = MockUI()
+        await command.handler(fresh_context("", ui))
+        listing = ui.messages[-1]
+        assert "可恢复的会话" in listing
+        assert "1. session_20261126_080000_aaaa  修复登录" in listing
+        assert "2. session_20261126_070000_bbbb  补测试" in listing
+        assert "cur0" not in listing
+        assert "emp1" not in listing
+
+        await command.handler(fresh_context("2", ui))
+        session_manager.resume.assert_called_once_with("session_20261126_070000_bbbb")
+
+        session_manager.resume.reset_mock()
+        await command.handler(fresh_context("3", ui))
+        session_manager.resume.assert_not_called()
+        assert "没有序号 3" in ui.messages[-1]
 
 
 @pytest.mark.asyncio
