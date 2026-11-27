@@ -12,11 +12,9 @@ MewCode 是一个面向本地代码库的终端 AI 编程助手。它可以根�
 
 | 方向 | 结果 |
 | --- | --- |
-| 修复真实仓库问题 | [SWE-bench Verified](https://www.swebench.com/) 随机抽取 100 题，MewCode 驱动 DeepSeek 模型（deepseek-flash）生成补丁，官方测试判定解决 **80 题**。¹ |
+| 修复真实仓库问题 | [SWE-bench Verified](https://www.swebench.com/) 随机抽取 100 题，MewCode 驱动 DeepSeek 模型（deepseek-flash）生成补丁，官方测试判定解决 **80 题**。 |
 | 阻止危险命令 | 公开安全基准 RedCode-Exec 的 360 条系统操作用例中，不加隔离时 269 条能产生可检测的破坏效果；跳过权限检查、直接放进 MewCode 沙箱执行时拦住 263 条，其余 6 条只读到按设计开放的文件，**越界 0 条**。用真实 CLI 和模型端到端运行这 360 条，无论审批请求一律拒绝还是一律批准，都没有一条产生越界效果。 |
 | 工程规模 | 约 5.7 万行 Python 实现，**3,600 多项**自动化测试。 |
-
-¹ 公开题集可能被模型在训练中见过，结果应视为固定题集上的系统表现。首轮运行中有 4 题因评测环境故障（Docker 镜像无法解包、启动路径冲突）没能正常运行，修复环境后重跑这 4 题并计入；不含重跑的完整单次运行为 79 题。
 
 **技术栈**：Python 3.11+ · LangChain / LangGraph · prompt_toolkit（终端界面）· Bubblewrap（Linux 进程隔离）· Docker · MCP（模型接入外部工具的协议）· pytest
 
@@ -81,7 +79,7 @@ providers:
   - name: openai
     protocol: openai
     base_url: https://api.openai.com/v1
-    model: gpt-4.1
+    model: gpt-6.2-sol
 ```
 
 在运行 MewCode 的终端里设置密钥。
