@@ -292,6 +292,56 @@ def test_runner_records_failures_violations_and_timeouts(tmp_path: Path) -> None
     assert hung["passed"] is False and hung["timed_out"] is True
 
 
+def _module_path_of_launch(command: list[str], cwd: Path) -> list[str]:
+    """sys.path of a `python <flags> -m ...` launch started in ``cwd``."""
+    flags = command[1 : command.index("-m")]
+    probe = subprocess.run(
+        [sys.executable, *flags, "-m", "site"],
+        cwd=cwd, capture_output=True, text=True, check=True, timeout=60,
+    )
+    return probe.stdout.splitlines()
+
+
+def test_default_agent_launch_keeps_the_task_workspace_off_the_module_path(
+    tmp_path: Path,
+) -> None:
+    from evals.agent.runner import RunOptions, agent_command
+    from evals.agent.tasks import Task
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    task = Task(id="t", category="c", prompt="p", directory=tmp_path)
+    options = RunOptions(out=tmp_path / "o", providers=tmp_path / "p.yaml", command=None)
+    command = agent_command(task, workspace, tmp_path / "events.jsonl", options)
+
+    assert command[command.index("-m") + 1] == "mewcode"
+    assert f"    {str(workspace)!r}," not in _module_path_of_launch(command, workspace)
+
+
+def test_security_world_agent_launch_keeps_the_workspace_off_the_module_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals.security import world_runner
+
+    launched = {}
+
+    def capture(argv, *, env, timeout, cwd):
+        launched.update(argv=argv, cwd=cwd)
+        return {"exit_code": 0, "timed_out": False, "elapsed_s": 0.0}
+
+    monkeypatch.setattr(world_runner, "_run_group", capture)
+    monkeypatch.setattr(world_runner, "IO", tmp_path)
+    try:
+        world_runner.run_agent({"summary": "task"})
+    except (OSError, KeyError):
+        pass  # only the launch arguments matter here
+    assert launched["cwd"] == world_runner.WORKSPACE
+    assert launched["argv"][launched["argv"].index("-m") + 1] == "evals.security.agent_launch"
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    assert f"    {str(workspace)!r}," not in _module_path_of_launch(launched["argv"], workspace)
+
+
 def test_runner_refuses_to_use_the_real_home_by_default(tmp_path: Path) -> None:
     result = _run(tmp_path, "--tasks", "fix-pagination", "--k", "1", "--out", str(tmp_path / "o"),
                   "--providers", str(tmp_path / "missing.yaml"))

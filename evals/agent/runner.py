@@ -37,8 +37,10 @@ from mewcode.trace_analysis import check_trace, load_trace
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ANSWER_CHARS = 4_000
+# -P: `-m` would put the working directory, the task workspace, first on
+# sys.path, so a workspace module named like one MewCode imports would run.
 DEFAULT_COMMAND = [
-    "{python}", "-m", "mewcode", "-C", "{workspace}", "--events-jsonl", "{events}", "-p", "{prompt}",
+    "{python}", "-P", "-m", "mewcode", "-C", "{workspace}", "--events-jsonl", "{events}", "-p", "{prompt}",
 ]
 
 

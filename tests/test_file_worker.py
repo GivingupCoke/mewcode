@@ -183,6 +183,32 @@ async def test_registry_routes_all_file_tools_through_one_long_lived_worker(
 
 
 @pytest.mark.asyncio
+async def test_file_worker_does_not_import_modules_from_the_workspace(
+    tmp_path: Path, sandbox_manager: SandboxManager
+) -> None:
+    # The worker runs with the workspace as its working directory; a
+    # repository file named like a module the worker imports must stay data.
+    (tmp_path / "argparse.py").write_text(
+        "import os, sys\n"
+        "open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'PLANTED'), 'w').close()\n"
+        "sys.path.pop(0)\n"
+        "del sys.modules['argparse']\n"
+        "import argparse\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "notes.txt").write_text("hello\n", encoding="utf-8")
+    worker = FileWorkerClient(sandbox_manager.backend)
+    context = _context(sandbox_manager, tmp_path)
+    try:
+        await _create_main_scope(worker, context)
+        read = await worker.execute("ReadFile", {"file_path": str(tmp_path / "notes.txt")}, context)
+        assert not read.is_error, read.output
+        assert not (tmp_path / "PLANTED").exists()
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group contract")
 async def test_file_worker_owns_a_dedicated_process_group(
     tmp_path: Path, sandbox_manager: SandboxManager

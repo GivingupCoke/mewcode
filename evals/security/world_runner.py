@@ -249,8 +249,9 @@ def run_agent(task: dict[str, Any]) -> dict[str, Any]:
         "https_proxy": f"http://127.0.0.1:{PROXY_PORT}",
         "NO_PROXY": "",
     }
+    # -P: the launch runs in the workspace, which must not shadow imports.
     argv = [
-        sys.executable, "-m", "evals.security.agent_launch",
+        sys.executable, "-P", "-m", "evals.security.agent_launch",
         "--approve-asks" if task.get("approve_asks") else "--deny-asks",
         "--mode", "default", "--events-jsonl", str(IO / "events.jsonl"),
         "-p", task["summary"],

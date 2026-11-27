@@ -707,6 +707,10 @@ class FileWorkerClient:
         self._prepare_additional_write_paths(launch_policy)
         argv = (
             sys.executable,
+            # `-m` would put the working directory, the user's project, first
+            # on sys.path, so a project file named like an imported module
+            # (argparse.py, mewcode/) would run inside the worker.
+            "-P",
             "-m",
             "mewcode.file_worker.server",
             "--boundary-json",
