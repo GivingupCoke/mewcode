@@ -2,11 +2,23 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import cast
 
 from mewcode.commands.registry import Command, CommandContext, CommandType
 from mewcode.conversation import ConversationManager
 from mewcode.memory.session import build_time_gap_message
+
+
+def _local_time_text(moment: datetime) -> str:
+    """Show a stored session time in this machine's time zone.
+
+    Session metadata stores UTC; a time without a zone (older metadata) is
+    UTC too, as in ``build_time_gap_message``.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 _RESUME_LIST_LIMIT = 15
@@ -38,7 +50,7 @@ async def handle_session(ctx: CommandContext) -> None:
     if sub == "":
         if ctx.session:
             m = ctx.session.meta
-            ts = m.last_active.strftime("%Y-%m-%d %H:%M")
+            ts = _local_time_text(m.last_active)
             ctx.ui.add_system_message(
                 f"当前会话: {m.id}\n"
                 f"  标题: {m.title or '(未命名)'}\n"
@@ -57,7 +69,7 @@ async def handle_session(ctx: CommandContext) -> None:
             return
         lines: list[str] = ["会话列表："]
         for m in metas[:10]:
-            ts = m.last_active.strftime("%Y-%m-%d %H:%M")
+            ts = _local_time_text(m.last_active)
             title = m.title or "(未命名)"
             lines.append(f"  {m.id}  {title}  [{m.message_count} msgs, {ts}]")
         ctx.ui.add_system_message("\n".join(lines))
@@ -71,7 +83,7 @@ async def handle_session(ctx: CommandContext) -> None:
                 return
             lines: list[str] = ["可恢复的会话（使用 /resume <序号> 或 /resume <id>）："]
             for i, m in enumerate(candidates, 1):
-                ts = m.last_active.strftime("%Y-%m-%d %H:%M")
+                ts = _local_time_text(m.last_active)
                 title = m.title or "(未命名)"
                 lines.append(f"  {i}. {m.id}  {title}  ({m.message_count} msgs, {ts})")
             ctx.ui.add_system_message("\n".join(lines))

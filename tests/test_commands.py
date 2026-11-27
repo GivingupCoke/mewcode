@@ -756,3 +756,60 @@ async def test_line_entrypoint_rebinds_file_worker_with_dynamic_agent_boundary()
         ("file-worker", "/restored/worktree", ("plan", "/restored/worktree")),
     ]
     await tracker.close()
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected"),
+    [("Asia/Shanghai", "2026-11-27 02:30"), ("America/New_York", "2026-11-26 13:30")],
+)
+@pytest.mark.asyncio
+async def test_session_lists_show_times_in_the_machine_time_zone(
+    monkeypatch, zone: str, expected: str
+) -> None:
+    """Session times are stored in UTC but shown in the machine's own zone."""
+    import time
+
+    from mewcode.commands.handlers.session import handle_session
+
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        session_manager = MagicMock()
+        session_manager.list.return_value = [
+            SimpleNamespace(
+                id="session_aware",
+                title="aware",
+                message_count=2,
+                last_active=datetime(2026, 11, 26, 18, 30, tzinfo=timezone.utc),
+            ),
+            SimpleNamespace(
+                # older metadata may carry a time without a zone; it is UTC
+                id="session_naive",
+                title="naive",
+                message_count=2,
+                last_active=datetime(2026, 11, 26, 18, 30),
+            ),
+        ]
+        current = SimpleNamespace(
+            session_id="session_current",
+            meta=SimpleNamespace(
+                id="session_current",
+                title="current",
+                message_count=1,
+                total_tokens=0,
+                last_active=datetime(2026, 11, 26, 18, 30, tzinfo=timezone.utc),
+            ),
+        )
+        for args in ("", "list", "resume"):
+            ui = MockUI()
+            ctx = _make_context(args=args, ui=ui)
+            ctx.session = current
+            ctx.session_manager = session_manager
+            ctx.agent = MagicMock()
+            await handle_session(ctx)
+            text = ui.messages[-1]
+            assert expected in text, (args, text)
+            assert "18:30" not in text, (args, text)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
