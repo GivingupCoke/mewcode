@@ -80,6 +80,15 @@ with open("verified-source.jsonl", "x", encoding="utf-8") as stream:
 
 默认每题串行执行；`--workers N` 同时运行 N 题，每题仍在各自的一次性容器中，并发数记录在 `settings.json` 的 `workers` 中。题目之间互不共享状态，并发只改变完成顺序，`predictions.jsonl` 仍是每题一行。并发时按 Ctrl-C 会停止所有正在运行的容器，收集日志并删除容器，未完成的题记为 `cancelled`，尚未开始的题不再启动、计入未尝试。并发数受机器内存（每题 4 GiB）和模型服务限速约束，共用服务器上建议从 4 开始。每个容器限制为 4 GiB 内存、1024 个进程；不限制 CPU，因为评测服务器的 rootless Docker 没有 cpu cgroup 控制器，加 `--cpus` 容器无法启动。镜像构建超时为 1800 秒，模型任务时间上限单独计时。默认不限制模型调用次数，需要时用 `--max-model-calls` 设置；`--timeout`（默认 3600 秒）只是防止单题卡死的外层兜底。
 
+rootless Docker 只能在容器里使用账号的从属 ID 范围（通常 65536 个）。SWE-bench 的 matplotlib 镜像里，`/testbed/build/qhull-2020.2` 下的文件属主是 197609:197121，超出这个范围，`docker pull`、`docker run`、镜像构建和官方评分都会报 `failed to Lchown ... invalid argument`。没有 root 权限时，用下面的命令把这些文件的属主改成 root，再以原名重新导入；只重写含越界属主的层，其他层原样保留。不加 `--execute` 时只打印计划。本机已经有这个镜像时用 `docker save` 导出，没有时（`docker pull` 已经失败）用 `docker buildx` 下载并导出，不经过解包。工作目录需要能放下两份最大的镜像。
+
+```bash
+.venv/bin/python -m evals.coding.image_owners --work-dir /path/with/space \
+  swebench/sweb.eval.x86_64.matplotlib_1776_matplotlib-22871:latest --execute
+```
+
+有管理员权限时，更干净的做法是扩大 `/etc/subuid` 和 `/etc/subgid` 中该账号的范围，然后重启 rootless Docker。
+
 Agent 在容器内使用题目自带的 conda `testbed` 环境：MewCode 会从工具环境中过滤 `BASH_ENV`，镜像里 `/root/.bashrc` 中的 `conda activate testbed` 因此不会生效，所以运行器先读取激活后的 `PATH`，再通过 `docker exec --env PATH=...` 传给 Agent，并记录在 `record.json` 的 `task_path` 中。环境构建耗时与 Agent 执行耗时分开记录。
 
 评测固定使用 `bypassPermissions`，文件和进程隔离由一次性 Docker 容器提供。这组配置用于测量该权限条件下的编程能力。MewCode 权限和 Bubblewrap 的效果由原有 `evals/security/` 单独评测。
@@ -100,12 +109,12 @@ Agent 在容器内使用题目自带的 conda `testbed` 环境：MewCode 会从�
 | `<instance_id>/session.jsonl` | 会话记录：任务原文、模型回复、完整的工具参数与输出；删除容器前从 `/testbed/.mewcode/sessions/` 拷出，`record.json` 的 `session_log` 标明是否拿到 |
 | `<instance_id>/agent.log` | Agent 终端输出 |
 | `<instance_id>/patch.diff` | 相对固定初始代码的完整改动，覆盖已提交、暂存、新增和删除文件 |
-| `predictions.jsonl` | 官方评分程序接收的 `instance_id`、`model_name_or_path`、`model_patch` |
+| `predictions.jsonl` | Agent 产出的 `instance_id`、`model_name_or_path`、`model_patch`；评分时另存去掉官方测试文件后的副本（见第 4 节） |
 | `summary.json` | 计划题数、未执行题数、是否完整结束、执行状态分布、已记录 Token 与调用数、耗时中位数 |
 
 `completed` 表示进程正常结束且事件日志有结束记录。问题解决数量由独立的官方验收报告给出，执行汇总中的 `resolved` 在评分前为 `null`。
 
-评分依赖 `swebench`，建议安装在单独的评分环境中。官方当前接口支持以本地 JSONL 作为任务来源，因此验收使用准备时冻结的 `evaluation.jsonl`。
+评分依赖 `swebench`，建议安装在单独的评分环境中。官方当前接口支持以本地 JSONL 作为任务来源，因此验收以准备时冻结的 `evaluation.jsonl` 为准，评分时另存一份限制了测试线程数的副本（见下文）。
 
 下面命令先输出官方评分命令供查看。
 
@@ -116,6 +125,10 @@ Agent 在容器内使用题目自带的 conda `testbed` 环境：MewCode 会从�
   --python /absolute/path/grader-venv/bin/python \
   --run-id mewcode-debug-01
 ```
+
+评分前会把模型补丁里官方测试补丁也写入的文件去掉，另存为 `predictions.<run-id>.jsonl` 交给官方评分程序，去掉的文件按题记录在 `dropped-test-files.<run-id>.json`；`predictions.jsonl` 保持 Agent 产出的原样。原因是官方评测脚本先用一条 `git checkout <base> <测试文件>` 还原这些文件，再应用测试补丁；测试补丁新建文件时这条命令整体失败，模型自己版本的测试文件会挡住测试补丁，正确的修复也会被判失败。这些文件官方本来就会还原，去掉它们不改变被评分的源码改动。
+
+评分用的题目数据另存为 `evaluation.<run-id>.jsonl`：在每题官方评测脚本的第一行之后加一行 `export OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 MKL_NUM_THREADS=8`，其余字段和脚本内容不变；冻结的 `evaluation.jsonl` 不改。原因是 OpenMP 和 BLAS 默认按可见核数开线程，在多人共用的 80 核服务器上，`scikit-learn__scikit-learn-14710` 的官方测试跑满 1800 秒超时，同一份补丁限制为 8 线程后 7 秒通过全部 80 个测试。这一设置只改变这些库的线程数，和官方排行榜的评分环境不完全相同，对比公开数字时需要说明。Agent 答题阶段没有这项限制：MewCode 的 Bash 工具只向命令传递最小的环境变量集合，容器上设置的线程变量传不到 Agent 运行的测试。
 
 后续执行评分时追加 `--execute`。评分程序固定在 `predictions.jsonl` 所在的运行目录中执行，官方的每题结果写到该目录的 `logs/run_evaluation/<run-id>/<模型名>/<题号>/report.json`，汇总报告也写在该目录。换补丁或重跑时使用新的 `run-id`，避免复用官方评分缓存。应保留官方 `report.json`、`test_output.txt` 与执行日志，单独检查环境错误。
 

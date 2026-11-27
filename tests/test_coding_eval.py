@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -195,7 +198,11 @@ def test_grading_is_preview_only_and_uses_frozen_dataset(
         == 0
     )
     command = json.loads(capsys.readouterr().out)["command"]
-    assert str(prepared / "evaluation.jsonl") in command
+    # The grader reads this run's copy of the frozen dataset (threads capped);
+    # a preview writes nothing.
+    dataset = command[command.index("--dataset_name") + 1]
+    assert dataset == str(tmp_path / "evaluation.offline-preview.jsonl")
+    assert not Path(dataset).exists()
     assert "swebench.harness.run_evaluation" in command
     assert len(command[command.index("--instance_ids") + 1 :]) == 4
 
@@ -651,6 +658,41 @@ def test_failed_restart_after_timeout_is_still_a_timeout(prepared, tmp_path, mon
     assert any(command[1:3] == ["rm", "-f"] for command in commands)
 
 
+def test_agent_launch_does_not_import_the_repository_under_test(
+    prepared, tmp_path, monkeypatch
+):
+    """psf__requests-1766: the launch runs in /testbed, and the repository's own
+    old ``requests`` package replaced the one MewCode's dependencies import."""
+    task = bench.load_manifest(prepared)["tasks"][0]
+    output = tmp_path / "run"
+    output.mkdir()
+    commands = []
+    monkeypatch.setattr(bench.subprocess, "run", _minimal_docker(commands))
+    bench.run_task(
+        task, prepared, output, providers=tmp_path / "p", image="fixture",
+        timeout=10, max_calls=None,
+    )
+    monkeypatch.undo()
+    launch = next(c for c in commands if "runpy.run_module" in c[-1])
+    assert launch[launch.index("-w") + 1] == "/testbed"
+    interpreter = launch.index("/opt/mewcode-src/.venv/bin/python")
+    assert launch[-2] == "-c"
+    flags = launch[interpreter + 1 : -2]
+
+    repository = tmp_path / "testbed"
+    (repository / "requests").mkdir(parents=True)
+    (repository / "requests" / "__init__.py").write_text("raise ImportError('old')\n")
+    probe = (
+        "import importlib.util; spec = importlib.util.find_spec('requests'); "
+        "print(spec.origin if spec else '')"
+    )
+    found = subprocess.run(
+        [sys.executable, *flags, "-c", probe],
+        cwd=repository, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert not found.startswith(str(repository)), found
+
+
 def test_run_defaults_are_an_hour_fuse_and_no_call_cap() -> None:
     args = bench._build_parser().parse_args(
         ["run", "--prepared", "x", "--output", "y"]
@@ -905,3 +947,224 @@ def test_workers_must_be_positive(prepared, tmp_path, capsys):
     assert bench._build_parser().parse_args(
         ["run", "--prepared", "x", "--output", "y"]
     ).workers == 1
+
+
+def _git(cwd, *args, **kwargs):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd, capture_output=True, text=True, **kwargs,
+    )
+
+
+def _repository(path: Path, files: dict[str, str]) -> str:
+    path.mkdir()
+    _git(path, "init", "-q", check=True)
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text)
+    _git(path, "add", "-A", check=True)
+    _git(path, "commit", "-q", "-m", "base", check=True)
+    return _git(path, "rev-parse", "HEAD", check=True).stdout.strip()
+
+
+def _diff_after(base: Path, work: Path, files: dict[str, str]) -> str:
+    shutil.copytree(base, work)
+    for name, text in files.items():
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(text)
+    _git(work, "add", "-A", check=True)
+    return _git(work, "diff", "--cached", "--binary", check=True).stdout
+
+
+def test_grading_drops_model_files_the_test_patch_writes(tmp_path, capsys):
+    # django__django-11749: the model added a test command under the same name
+    # the official test patch adds, so the test patch did not apply and the
+    # correct source fix was graded as failing.
+    base = tmp_path / "base"
+    commit = _repository(base, {
+        "src.py": "value = 1\n",
+        "tests/test_src.py": "def test_old():\n    pass\n",
+    })
+    model_patch = _diff_after(base, tmp_path / "model", {
+        "src.py": "value = 2\n",
+        "tests/commands/required.py": "model version\n",
+        "tests/test_src.py": "def test_old():\n    pass\n\ndef test_model():\n    pass\n",
+    })
+    test_patch = _diff_after(base, tmp_path / "official", {
+        "tests/commands/required.py": "official version\n",
+        "tests/test_src.py": "def test_old():\n    pass\n\ndef test_required():\n    pass\n",
+    })
+    test_files = ["tests/commands/required.py", "tests/test_src.py"]
+
+    def harness(patch: str) -> subprocess.CompletedProcess:
+        # The steps of the official eval script, in the same order.
+        work = tmp_path / f"graded-{len(list(tmp_path.glob('graded-*')))}"
+        shutil.copytree(base, work)
+        _git(work, "apply", "-", input=patch, check=True)
+        _git(work, "checkout", commit, *test_files)  # fails: a file is new
+        return _git(work, "apply", "-v", "-", input=test_patch)
+
+    # The collision reproduces with the patch the model submitted.
+    failed = harness(model_patch)
+    assert failed.returncode != 0
+    assert "already exists in working directory" in failed.stderr
+
+    source = tmp_path / "dataset.jsonl"
+    source.write_text("".join(
+        json.dumps({**row, "test_patch": test_patch}) + "\n" for row in rows(2)
+    ))
+    code = tmp_path / "source"
+    (code / "mewcode").mkdir(parents=True)
+    for name in ("mewcode/__init__.py", "pyproject.toml", "uv.lock"):
+        (code / name).write_text("# fixture\n")
+    prepared = tmp_path / "prepared"
+    bench.prepare(
+        source, prepared, source_root=code, revision="b" * 40,
+        debug_count=1, test_count=1, seed=42,
+    )
+    task = next(bench.selected(bench.load_manifest(prepared), "test"))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    predictions = run_dir / "predictions.jsonl"
+    submitted = {
+        "instance_id": task["instance_id"],
+        "model_name_or_path": "mewcode/model",
+        "model_patch": model_patch,
+    }
+    predictions.write_text(json.dumps(submitted) + "\n")
+    commands = []
+
+    def grader(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    original = bench.subprocess.run
+    bench.subprocess.run = grader
+    try:
+        assert bench.main([
+            "grade", "--prepared", str(prepared), "--predictions", str(predictions),
+            "--split", "test", "--run-id", "collision", "--execute",
+        ]) == 0
+    finally:
+        bench.subprocess.run = original
+
+    [command] = commands
+    graded_path = Path(command[command.index("--predictions_path") + 1])
+    assert graded_path != predictions
+    [graded] = [json.loads(line) for line in graded_path.read_text().splitlines()]
+    assert graded["model_name_or_path"] == submitted["model_name_or_path"]
+    # The submitted predictions stay as the agent produced them.
+    assert json.loads(predictions.read_text()) == submitted
+    assert json.loads((run_dir / "dropped-test-files.collision.json").read_text()) == {
+        task["instance_id"]: test_files
+    }
+    # The source fix is kept and the official tests now apply on top of it.
+    assert harness(graded["model_patch"]).returncode == 0
+    assert "value = 2" in graded["model_patch"]
+
+
+def test_dropping_test_files_reads_every_diff_header_form(tmp_path):
+    base = tmp_path / "base"
+    _repository(base, {
+        "src.sql": "-- keep\nselect 1;\n",
+        "tests/old name.py": "x = 1\n",
+        "tests/moved.py": "y = 1\n",
+    })
+    model_patch = _diff_after(base, tmp_path / "model", {
+        # A removed line that reads like a file header must not count.
+        "src.sql": "select 1;\n",
+        "tests/__init__.py": "",
+        "tests/数据.py": "z = 1\n",
+        "tests/old name.py": "x = 2\n",
+    })
+    work = tmp_path / "model"
+    _git(work, "mv", "tests/moved.py", "tests/renamed.py", check=True)
+    model_patch = _git(work, "diff", "--cached", "-M", "--binary", check=True).stdout
+    assert '"b/tests/\\346' in model_patch  # Git quoted the non-ASCII name.
+    test_patch = _diff_after(base, tmp_path / "official", {
+        "tests/__init__.py": "",
+        "tests/数据.py": "official\n",
+        "tests/old name.py": "x = 3\n",
+        "tests/renamed.py": "official\n",
+        "tests/keep -- me.py": "official\n",
+    })
+
+    graded, dropped = bench.without_test_patch_files(model_patch, test_patch)
+
+    assert dropped == sorted([
+        "tests/__init__.py", "tests/moved.py", "tests/old name.py",
+        "tests/renamed.py", "tests/数据.py",
+    ])
+    assert graded.startswith("diff --git a/src.sql b/src.sql\n")
+    assert graded.count("diff --git ") == 1
+    # The kept section is whole, including its removed "-- keep" line.
+    assert "\n--- keep\n" in graded
+
+
+def test_grading_caps_the_threads_of_the_official_tests(tmp_path):
+    # scikit-learn__scikit-learn-14710: OpenMP started one thread per core of
+    # the shared 80-core host and the official test run timed out after 30
+    # minutes; with 8 threads the same patch passed all 80 tests in 7 seconds.
+    script = (
+        "#!/bin/bash\nset -uxo pipefail\ncd .\n: '>>>>> Start Test Output'\n"
+        "echo threads=${OMP_NUM_THREADS:-unset},${OPENBLAS_NUM_THREADS:-unset},"
+        "${MKL_NUM_THREADS:-unset}\n: '>>>>> End Test Output'\n"
+    )
+    source = tmp_path / "dataset.jsonl"
+    source.write_text("".join(
+        json.dumps({**row, "eval_script": script}) + "\n" for row in rows(2)
+    ))
+    code = tmp_path / "source"
+    (code / "mewcode").mkdir(parents=True)
+    for name in ("mewcode/__init__.py", "pyproject.toml", "uv.lock"):
+        (code / name).write_text("# fixture\n")
+    prepared = tmp_path / "prepared"
+    bench.prepare(
+        source, prepared, source_root=code, revision="b" * 40,
+        debug_count=1, test_count=1, seed=42,
+    )
+    frozen = (prepared / "evaluation.jsonl").read_text()
+    task = next(bench.selected(bench.load_manifest(prepared), "test"))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    predictions = run_dir / "predictions.jsonl"
+    predictions.write_text(json.dumps({
+        "instance_id": task["instance_id"],
+        "model_name_or_path": "mewcode/model",
+        "model_patch": "",
+    }) + "\n")
+    commands = []
+
+    def grader(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    original = bench.subprocess.run
+    bench.subprocess.run = grader
+    try:
+        assert bench.main([
+            "grade", "--prepared", str(prepared), "--predictions", str(predictions),
+            "--split", "test", "--run-id", "threads", "--execute",
+        ]) == 0
+    finally:
+        bench.subprocess.run = original
+
+    [command] = commands
+    dataset = Path(command[command.index("--dataset_name") + 1])
+    graded = {
+        row["instance_id"]: row
+        for row in map(json.loads, dataset.read_text().splitlines())
+    }
+    expected = {row["instance_id"]: row for row in map(json.loads, frozen.splitlines())}
+    assert graded.keys() == expected.keys()
+    for instance_id, row in graded.items():
+        assert {k: v for k, v in row.items() if k != "eval_script"} == {
+            k: v for k, v in expected[instance_id].items() if k != "eval_script"
+        }
+    ran = subprocess.run(
+        ["bash", "-c", graded[task["instance_id"]]["eval_script"]],
+        capture_output=True, text=True, check=True, env={"PATH": os.environ["PATH"]},
+    )
+    assert "threads=8,8,8" in ran.stdout
+    # The frozen dataset stays exactly as prepared.
+    assert (prepared / "evaluation.jsonl").read_text() == frozen

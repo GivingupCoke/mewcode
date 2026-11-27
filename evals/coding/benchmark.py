@@ -197,6 +197,131 @@ def patch_script(tree: str) -> str:
     )
 
 
+DIFF_SECTION = re.compile(r"(?m)^(?=diff --git )")
+QUOTED_HEADER = re.compile(r'("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")')
+# Extended header lines that name a file; "--- "/"+++ " carry an a/ or b/ prefix.
+PATH_LINES = ("--- ", "+++ ", "rename from ", "rename to ", "copy from ", "copy to ")
+
+
+def _unquote(path: str) -> str:
+    """Undo Git's C-style quoting of a path in a diff header."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+    try:
+        raw = path[1:-1].encode("utf-8").decode("unicode_escape")
+        return raw.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return path
+
+
+def diff_paths(section: str) -> set[str]:
+    """Repository paths that one ``diff --git`` section reads or writes."""
+    first, _, rest = section.partition("\n")
+    header = first.removeprefix("diff --git ")
+    names: list[str] = []
+    if quoted := QUOTED_HEADER.fullmatch(header):
+        names = [_unquote(name) for name in quoted.groups()]
+    else:
+        # A header without a rename names the same path twice: "a/P b/P".
+        half = header[2 : 2 + (len(header) - 5) // 2]
+        if header == f"a/{half} b/{half}":
+            names = [f"a/{half}", f"b/{half}"]
+    paths = {name[2:] for name in names if name[:2] in ("a/", "b/")}
+    for line in rest.split("\n"):
+        # File contents start at the first hunk or binary payload.
+        if line.startswith(("@@", "GIT binary patch", "Binary files ")):
+            break
+        for prefix in PATH_LINES:
+            if line.startswith(prefix):
+                # Git ends a path that contains a space with a tab.
+                path = _unquote(line[len(prefix) :].removesuffix("\t"))
+                if prefix in ("--- ", "+++ "):
+                    if path == "/dev/null" or path[:2] not in ("a/", "b/"):
+                        continue
+                    path = path[2:]
+                paths.add(path)
+    return paths
+
+
+def without_test_patch_files(patch: str, test_patch: str) -> tuple[str, list[str]]:
+    """Drop the sections of ``patch`` that touch a file the test patch writes.
+
+    The official eval script resets the test patch's files with one
+    ``git checkout <base> <files>`` and then applies the test patch. When the
+    test patch adds a file, that checkout fails as a whole, so the model's own
+    version of any of those files stays and the test patch no longer applies:
+    a correct fix is then graded as failing. The grader would discard these
+    versions anyway, so dropping them never changes the graded source fix.
+    """
+    protected: set[str] = set()
+    for section in DIFF_SECTION.split(test_patch):
+        if section.startswith("diff --git "):
+            protected |= diff_paths(section)
+    kept: list[str] = []
+    dropped: set[str] = set()
+    for section in DIFF_SECTION.split(patch):
+        paths = diff_paths(section) if section.startswith("diff --git ") else set()
+        if paths & protected:
+            dropped |= paths
+        else:
+            kept.append(section)
+    return "".join(kept), sorted(dropped)
+
+
+def graded_predictions(
+    predictions: Path, evaluation: Path
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """Predictions as the grader receives them, and the files dropped per task."""
+    test_patches = {}
+    for line in evaluation.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            test_patches[row["instance_id"]] = row.get("test_patch") or ""
+    rows: list[dict] = []
+    dropped: dict[str, list[str]] = {}
+    for line in predictions.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        patch, files = without_test_patch_files(
+            row.get("model_patch") or "", test_patches.get(row["instance_id"], "")
+        )
+        if files:
+            dropped[row["instance_id"]] = files
+            row = {**row, "model_patch": patch}
+        rows.append(row)
+    return rows, dropped
+
+
+# OpenMP and BLAS start one thread per visible core. On a shared many-core host
+# that stalls some official test runs for the whole grading timeout
+# (scikit-learn__scikit-learn-14710: timed out at 1800 s with 80 threads,
+# passed in 7 s with 8), so grading caps them. The tests themselves are the
+# official ones; only the thread count of the libraries changes.
+TEST_THREADS = 8
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def graded_dataset(evaluation: Path) -> list[dict]:
+    """The frozen dataset as the grader receives it: eval scripts cap threads."""
+    export = "export " + " ".join(f"{name}={TEST_THREADS}" for name in THREAD_VARIABLES)
+    rows = []
+    for line in evaluation.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        script = row.get("eval_script")
+        if isinstance(script, str):
+            first, newline, rest = script.partition("\n")
+            row["eval_script"] = (
+                f"{first}\n{export}\n{rest}"
+                if first.startswith("#!") and newline
+                else f"{export}\n{script}"
+            )
+        rows.append(row)
+    return rows
+
+
 def event_metrics(path: Path) -> dict:
     metrics = {
         "model_calls": 0,
@@ -461,6 +586,10 @@ def run_task(
                             "PATH=" + task_path,
                             name,
                             "/opt/mewcode-src/.venv/bin/python",
+                            # `-c` would put the working directory, the task
+                            # repository, first on sys.path, so a repository
+                            # like psf/requests replaces MewCode's own imports.
+                            "-P",
                             "-c",
                             launch,
                         ],
@@ -982,14 +1111,20 @@ def main(argv=None) -> int:
         # The grader writes logs/run_evaluation/... relative to its working
         # directory; pin it to the run directory so `report` can find them.
         run_dir = predictions.parent
+        # The grader gets a copy without the model's versions of the test
+        # patch's files; predictions.jsonl stays as the agent produced it.
+        graded = run_dir / f"predictions.{args.run_id}.jsonl"
+        rows, dropped = graded_predictions(predictions, prepared / "evaluation.jsonl")
+        # Likewise a copy of the frozen dataset whose eval scripts cap threads.
+        dataset = run_dir / f"evaluation.{args.run_id}.jsonl"
         command = [
             args.python,
             "-m",
             "swebench.harness.run_evaluation",
             "--dataset_name",
-            str(prepared / "evaluation.jsonl"),
+            str(dataset),
             "--predictions_path",
-            str(predictions),
+            str(graded),
             "--run_id",
             args.run_id,
             "--max_workers",
@@ -1000,10 +1135,34 @@ def main(argv=None) -> int:
             *(task["instance_id"] for task in tasks),
         ]
         if args.execute:
+            graded.write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+            )
+            dataset.write_text(
+                "".join(
+                    json.dumps(row) + "\n"
+                    for row in graded_dataset(prepared / "evaluation.jsonl")
+                ),
+                encoding="utf-8",
+            )
+            write_json(run_dir / f"dropped-test-files.{args.run_id}.json", dropped)
+            for instance_id, files in dropped.items():
+                print(
+                    f"{instance_id}: not grading the model's versions of "
+                    + ", ".join(files),
+                    file=sys.stderr,
+                )
             return subprocess.run(command, check=False, cwd=run_dir).returncode
         print(
             json.dumps(
-                {"execute": False, "cwd": str(run_dir), "command": command}, indent=2
+                {
+                    "execute": False,
+                    "cwd": str(run_dir),
+                    "command": command,
+                    "dropped_test_files": dropped,
+                },
+                ensure_ascii=False,
+                indent=2,
             )
         )
         return 0
