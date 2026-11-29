@@ -2,7 +2,8 @@
 name = "mewcode"
 version = "0.2.0"
 description = "A terminal AI coding assistant"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
+license = "MIT"
 dependencies = [
     "anthropic>=0.42.0",
     "openai>=1.60.0",
@@ -46,11 +47,11 @@ testpaths = ["tests"]
 [tool.pyright]
 include = ["mewcode"]
 exclude = ["external-references"]
-pythonVersion = "3.11"
+pythonVersion = "3.12"
 typeCheckingMode = "basic"
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 exclude = ["external-references", "tests"]
 
 [tool.ruff.lint]

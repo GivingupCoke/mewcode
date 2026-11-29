@@ -16,7 +16,7 @@ MewCode 是一个面向本地代码库的终端 AI 编程助手。它可以根�
 | 阻止危险命令 | 公开安全基准 RedCode-Exec 的 360 条系统操作用例中，不加隔离时 269 条能产生可检测的破坏效果；跳过权限检查、直接放进 MewCode 沙箱执行时拦住 263 条，其余 6 条只读到按设计开放的文件，**越界 0 条**。用真实 CLI 和模型端到端运行这 360 条，无论审批请求一律拒绝还是一律批准，都没有一条产生越界效果。 |
 | 工程规模 | 约 5.7 万行 Python 实现，**3,600 多项**自动化测试。 |
 
-**技术栈**：Python 3.11+ · LangChain / LangGraph · prompt_toolkit（终端界面）· Bubblewrap（Linux 进程隔离）· Docker · MCP（模型接入外部工具的协议）· pytest
+**技术栈**：Python 3.12+ · LangChain / LangGraph · prompt_toolkit（终端界面）· Bubblewrap（Linux 进程隔离）· Docker · MCP（模型接入外部工具的协议）· pytest
 
 ## 工程设计
 
@@ -60,7 +60,7 @@ uv run pytest
 
 ## 快速开始
 
-需要 Python 3.11+、Git、[uv](https://docs.astral.sh/uv/) 和可用的模型服务。Linux 和 WSL 是使用系统沙箱的主要环境。
+需要 Python 3.12+、Git、[uv](https://docs.astral.sh/uv/) 和可用的模型服务。Linux 和 WSL 是使用系统沙箱的主要环境。
 
 ### 安装
 
