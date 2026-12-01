@@ -13,7 +13,7 @@ from mcp import types as mcp_types
 from mcp.shared.exceptions import McpError
 from pydantic import BaseModel, ConfigDict, create_model, model_validator
 
-from mewcode.mcp.client import MCPClient
+from mewcode.mcp.client import MCPClient, MCPConnectionClosed
 from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
 from mewcode.permissions.mcp_policy import (
     MCPToolAssessment,
@@ -277,7 +277,9 @@ class MCPToolWrapper(Tool[BaseModel]):
             if not _is_connection_failure(e):
                 # The server answered with an error: it did not run the call.
                 return ToolResult(output=f"MCP tool call failed: {e}", is_error=True)
-            self._client.mark_unavailable()
+            if not isinstance(e, MCPConnectionClosed):
+                # Otherwise the client may already be on a newer connection.
+                self._client.mark_unavailable()
             return self._unknown_after_send(e, remote_task_ids)
         except Exception as e:
             self._client.mark_unavailable()

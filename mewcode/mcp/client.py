@@ -3,14 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
 
 from mewcode.config import MCPServerConfig, build_child_env, resolve_env_vars
 from mewcode.runtime.cancellation import CancellationResult, CancellationStatus
@@ -22,6 +23,21 @@ DEFAULT_TOOL_DISCOVERY_TIMEOUT = 30.0
 DEFAULT_CONNECT_TIMEOUT = 30.0
 DEFAULT_CLOSE_TIMEOUT = 5.0
 DEFAULT_CANCEL_TIMEOUT = 3.0
+
+
+_T = TypeVar("_T")
+
+
+class MCPConnectionClosed(McpError):
+    """The connection a request was sent on ended before the server answered."""
+
+    def __init__(self, server: str) -> None:
+        super().__init__(
+            types.ErrorData(
+                code=types.CONNECTION_CLOSED,
+                message=f"connection to MCP server '{server}' was closed",
+            )
+        )
 
 
 class MCPClient:
@@ -47,6 +63,10 @@ class MCPClient:
         self._session: ClientSession | None = None
         self._stack: AsyncExitStack | None = None
         self._alive = False
+        self._lifecycle_lock = asyncio.Lock()
+        self._connection: asyncio.Task[None] | None = None
+        self._stop_requested: asyncio.Event | None = None
+        self._opened: asyncio.Future[None] | None = None
         self._sandbox_backend = sandbox_backend
         self._sandbox_policy = sandbox_policy
         self._tool_discovery_timeout = tool_discovery_timeout
@@ -86,47 +106,89 @@ class MCPClient:
 
 
     async def connect(self) -> None:
-        if self._alive:
-            return
+        async with self._lifecycle_lock:
+            if self._alive:
+                return
+            # A connection marked unavailable still holds its server process.
+            await self._stop_connection()
+            opened: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            stop = asyncio.Event()
+            self._stop_requested = stop
+            self._opened = opened
+            self._connection = asyncio.create_task(
+                self._own_connection(opened, stop),
+                name=f"mcp-connection-{self.name}",
+            )
+            try:
+                await asyncio.shield(opened)
+            except BaseException:
+                await self._stop_connection()
+                raise
 
-        if self._stack is not None:
-            # 被标记为不可用的旧连接仍持有服务进程和传输任务。必须在当前任务中
-            # 显式关闭；直接覆盖会让垃圾回收在其他任务里退出 anyio 取消范围，
-            # 进而把 CancelledError 注入后续工具调用。
-            self._session = None
+    async def _own_connection(
+        self, opened: asyncio.Future[None], stop: asyncio.Event
+    ) -> None:
+        """Open the connection, hold it, and close it, all in this task.
+
+        anyio cancel scopes must be left by the task that entered them; leaving
+        one elsewhere cancels whichever task opened the connection.
+        """
+        try:
+            await self._open()
+            if not opened.done():
+                opened.set_result(None)
+            await stop.wait()
+        except asyncio.CancelledError:
+            # Either connect() was cancelled or the transport failed.
+            opened.cancel()
+        except BaseException as exc:
+            if opened.done():
+                raise
+            opened.set_exception(exc)
+        finally:
+            self._alive = False
             await self._cleanup_stack(timeout=self._close_timeout)
 
+    async def _stop_connection(self) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        assert self._stop_requested is not None and self._opened is not None
+        self._stop_requested.set()
+        if not self._opened.done():
+            connection.cancel()
+        # wait() leaves the owner running to finish closing if we are cancelled.
+        await asyncio.wait({connection})
+        if not connection.cancelled() and connection.exception() is not None:
+            logger.debug(
+                "MCP server '%s' connection ended with an error",
+                self.name,
+                exc_info=connection.exception(),
+            )
+        self._connection = None
+
+    async def _open(self) -> None:
         self._stack = AsyncExitStack()
         await self._stack.__aenter__()
 
-        try:
-            async with asyncio.timeout(self._connect_timeout):
-                if self.config.is_stdio:
-                    read, write = await self._connect_stdio()
-                else:
-                    read, write = await self._connect_http()
+        async with asyncio.timeout(self._connect_timeout):
+            if self.config.is_stdio:
+                read, write = await self._connect_stdio()
+            else:
+                read, write = await self._connect_http()
 
-                session = await self._stack.enter_async_context(
-                    ClientSession(read, write)
-                )
-                initialized = await session.initialize()
-                self._session = session
-                tasks = getattr(initialized.capabilities, "tasks", None)
-                requests = getattr(tasks, "requests", None)
-                tools = getattr(requests, "tools", None)
-                self._task_tools_supported = (
-                    getattr(tools, "call", None) is not None
-                )
-                self._task_cancel_supported = (
-                    getattr(tasks, "cancel", None) is not None
-                )
-                self._alive = True
-                logger.info("MCP server '%s' connected", self.name)
-        except BaseException:
-            self._alive = False
-            self._session = None
-            await self._cleanup_stack(timeout=self._close_timeout)
-            raise
+            session = await self._stack.enter_async_context(
+                ClientSession(read, write)
+            )
+            initialized = await session.initialize()
+            self._session = session
+            tasks = getattr(initialized.capabilities, "tasks", None)
+            requests = getattr(tasks, "requests", None)
+            tools = getattr(requests, "tools", None)
+            self._task_tools_supported = getattr(tools, "call", None) is not None
+            self._task_cancel_supported = getattr(tasks, "cancel", None) is not None
+            self._alive = True
+            logger.info("MCP server '%s' connected", self.name)
 
 
     async def _connect_stdio(self) -> tuple[Any, Any]:
@@ -207,6 +269,26 @@ class MCPClient:
         return read, write
 
 
+    async def _while_connected(self, request: Awaitable[_T]) -> _T:
+        """Await *request*, but do not outlive the connection it was sent on."""
+        connection = self._connection
+        if connection is None:
+            return await request
+        pending = asyncio.ensure_future(request)
+        try:
+            await asyncio.wait(
+                {pending, connection}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except asyncio.CancelledError:
+            pending.cancel()
+            await asyncio.wait({pending})
+            raise
+        if pending.done() and not pending.cancelled():
+            return pending.result()
+        pending.cancel()
+        await asyncio.wait({pending}, timeout=self._cancel_timeout)
+        raise MCPConnectionClosed(self.name)
+
     async def list_tools(self) -> list[types.Tool]:
         assert self._session is not None
         tools: list[types.Tool] = []
@@ -265,7 +347,7 @@ class MCPClient:
         if meta:
             options["meta"] = meta
         request = self._session.call_tool(name, arguments, **options)
-        call_task = asyncio.create_task(request)
+        call_task = asyncio.create_task(self._while_connected(request))
         try:
             return await asyncio.shield(call_task)
         except asyncio.CancelledError:
@@ -306,19 +388,21 @@ class MCPClient:
         on_task_created: Callable[[str], None] | None = None,
     ) -> types.CallToolResult:
         assert self._session is not None
-        created = await self._session.send_request(
-            types.ClientRequest(
-                types.CallToolRequest(
-                    params=types.CallToolRequestParams(
-                        name=name,
-                        arguments=arguments,
-                        task=types.TaskMetadata(),
-                        _meta=types.RequestParams.Meta(**meta) if meta else None,
+        created = await self._while_connected(
+            self._session.send_request(
+                types.ClientRequest(
+                    types.CallToolRequest(
+                        params=types.CallToolRequestParams(
+                            name=name,
+                            arguments=arguments,
+                            task=types.TaskMetadata(),
+                            _meta=types.RequestParams.Meta(**meta) if meta else None,
+                        )
                     )
-                )
-            ),
-            types.CreateTaskResult,
-            progress_callback=progress_callback,
+                ),
+                types.CreateTaskResult,
+                progress_callback=progress_callback,
+            )
         )
         remote = created.task
         self._remote_tasks[remote.taskId] = remote
@@ -348,13 +432,15 @@ class MCPClient:
     async def query_remote_task(self, task_id: str) -> types.GetTaskResult:
         assert self._session is not None
         async with asyncio.timeout(self._tool_discovery_timeout):
-            result = await self._session.send_request(
-                types.ClientRequest(
-                    types.GetTaskRequest(
-                        params=types.GetTaskRequestParams(taskId=task_id)
-                    )
-                ),
-                types.GetTaskResult,
+            result = await self._while_connected(
+                self._session.send_request(
+                    types.ClientRequest(
+                        types.GetTaskRequest(
+                            params=types.GetTaskRequestParams(taskId=task_id)
+                        )
+                    ),
+                    types.GetTaskResult,
+                )
             )
         self._remote_tasks[task_id] = types.Task.model_validate(
             result.model_dump(by_alias=True)
@@ -364,13 +450,15 @@ class MCPClient:
     async def _task_result(self, task_id: str) -> types.GetTaskPayloadResult:
         assert self._session is not None
         async with asyncio.timeout(self._tool_discovery_timeout):
-            return await self._session.send_request(
-                types.ClientRequest(
-                    types.GetTaskPayloadRequest(
-                        params=types.GetTaskPayloadRequestParams(taskId=task_id)
-                    )
-                ),
-                types.GetTaskPayloadResult,
+            return await self._while_connected(
+                self._session.send_request(
+                    types.ClientRequest(
+                        types.GetTaskPayloadRequest(
+                            params=types.GetTaskPayloadRequestParams(taskId=task_id)
+                        )
+                    ),
+                    types.GetTaskPayloadResult,
+                )
             )
 
     async def _finished_task_result(self, remote: Any) -> types.CallToolResult | None:
@@ -475,9 +563,10 @@ class MCPClient:
         )
 
     async def close(self) -> None:
-        self._alive = False
-        self._session = None
-        await self._cleanup_stack(timeout=self._close_timeout)
+        async with self._lifecycle_lock:
+            self._alive = False
+            self._session = None
+            await self._stop_connection()
 
     async def _cleanup_stack(self, *, timeout: float | None = None) -> None:
         stack = self._stack
