@@ -64,6 +64,14 @@ _END_SYNCHRONIZED_UPDATE = "\x1b[?2026l"
 # Completed reply lines stay in the live preview at most this long before they
 # move into scrollback. Moving them erases and redraws the editor once.
 _STREAM_COMMIT_DELAY = 0.25
+# A resize rebuilds history after the terminal stops reporting new sizes for
+# this long, so a drag-resize causes one rebuild rather than one per step.
+_REFLOW_DEBOUNCE = 0.075
+# Logical lines of history kept for that rebuild.
+_REPLAY_MAX_LINES = 5000
+_REPLAY_TRUNCATED_NOTICE = "（更早的输出不再随窗口尺寸重新排版）"
+# Cursor home, clear the screen, then purge scrollback (the `clear` command's order).
+_CLEAR_SCREEN_AND_SCROLLBACK = "\x1b[H\x1b[2J\x1b[3J"
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 log = logging.getLogger(__name__)
 
@@ -810,7 +818,45 @@ class LineTranscript:
     stream: TextIO = sys.stdout
     styles: dict[str, _TranscriptStyle] = field(default_factory=dict)
     width: Callable[[], int] | None = None
+    # Oldest records are dropped once the newest ones span more lines; a
+    # rebuild after a resize replays only what is kept.
+    max_replay_lines: int = _REPLAY_MAX_LINES
     _tail: str = field(default="\n\n", repr=False)
+    _records: deque[tuple[str, tuple[Any, ...], int]] = field(
+        default_factory=deque, repr=False
+    )
+    _recorded_lines: int = field(default=0, repr=False)
+    _records_dropped: bool = field(default=False, repr=False)
+    _replaying: bool = field(default=False, repr=False)
+
+    def _record(self, operation: str, args: tuple[Any, ...], lines: int) -> None:
+        """Keep the call, not its output, so a replay can wrap for a new width."""
+        if self._replaying:
+            return
+        self._records.append((operation, args, lines))
+        self._recorded_lines += lines
+        while self._recorded_lines > self.max_replay_lines and len(self._records) > 1:
+            _operation, _args, dropped = self._records.popleft()
+            self._recorded_lines -= dropped
+            self._records_dropped = True
+
+    def replay(self, stream: TextIO) -> None:
+        """Write the kept records again to ``stream`` at the current width."""
+        saved_stream, saved_tail = self.stream, self._tail
+        self.stream, self._tail, self._replaying = stream, "\n\n", True
+        try:
+            if self._records_dropped:
+                self._write(f"{self._styled_row(_REPLAY_TRUNCATED_NOTICE, 'thinking-title')}\n")
+            for operation, args, _lines in list(self._records):
+                getattr(self, operation)(*args)
+        finally:
+            self.stream, self._tail, self._replaying = saved_stream, saved_tail, False
+
+    def write_raw(self, text: str) -> None:
+        """Write trusted program text, such as the welcome card, unchanged."""
+        self._record("write_raw", (text,), text.count("\n"))
+        self._write(text)
+        self.stream.flush()
 
     def _write(self, text: str) -> None:
         self.stream.write(text)
@@ -835,6 +881,7 @@ class LineTranscript:
     def append(self, kind: str | None, text: str = "", style: str | None = None) -> None:
         clean = _ANSI_RE.sub("", str(text)).replace("\r", "")
         lines = clean.splitlines() or [""]
+        self._record("append", (kind, text, style), len(lines))
         for line in lines:
             prefix = f"[{kind}] " if kind else ""
             self._write(f"{self._styled_row(prefix + line, style)}\n")
@@ -842,12 +889,14 @@ class LineTranscript:
 
     def blank_line(self) -> None:
         """Separate records with one empty row, never two."""
+        self._record("blank_line", (), 1)
         if self._tail != "\n\n":
             self._write("\n")
             self.stream.flush()
 
     def mark_blank(self) -> None:
         """Record that text written around the transcript ended in an empty row."""
+        self._record("mark_blank", (), 0)
         self._tail = "\n\n"
 
     def stream_text(self, text: str, style: str | None = None, indent: str = "") -> None:
@@ -856,6 +905,7 @@ class LineTranscript:
         With ``indent`` the text must start at the beginning of a row.
         """
         clean = _ANSI_RE.sub("", str(text)).replace("\r", "")
+        self._record("stream_text", (text, style, indent), clean.count("\n"))
         if indent or (style and style in self.styles):
             clean = "\n".join(
                 self._styled_row(indent + row, style) if row else row
@@ -865,6 +915,7 @@ class LineTranscript:
         self.stream.flush()
 
     def end_stream(self) -> None:
+        self._record("end_stream", (), 1)
         self._write("\n")
         self.stream.flush()
 
@@ -904,6 +955,10 @@ class _LiveStreamChunk:
 
     text: str
     style: str | None = None
+
+
+class _ReflowRequest:
+    """Queued after a resize: rebuild history in order with other output."""
 
 
 @dataclass
@@ -955,6 +1010,8 @@ class _LineInput:
         self._terminal_background: tuple[int, int, int] | None = None
         self._pending_submissions: deque[str] = deque()
         self.on_background_submit: Callable[[str], bool] | None = None
+        # Called after prompt_toolkit has handled a terminal size change.
+        self.on_resize: Callable[[], None] | None = None
         # Shows a one-line notice for an internal error; the details go to the log.
         self.on_internal_error: Callable[[str], None] | None = None
         self._reported_errors: set[tuple[str, str]] = set()
@@ -1038,10 +1095,31 @@ class _LineInput:
                 on_internal_error=self._report_internal_error,
                 terminal_background=self._terminal_background,
             )
+            self._watch_resizes(self._application)
         self._current_label = prompt.rstrip()
         if self._application_task is None:
             self._application_task = asyncio.create_task(self._run_application())
         return self._application, self._buffer
+
+    def _watch_resizes(self, application: Any) -> None:
+        """Notify ``on_resize`` after each size change prompt_toolkit handles.
+
+        Its own handling erases the editor by the rows it last drew, which
+        misses rows the terminal re-wrapped, so a full rebuild must follow.
+        SIGWINCH and the size poll both look the handler up on the instance
+        when the application starts.
+        """
+        handle_resize = application._on_resize
+
+        def on_resize() -> None:
+            handle_resize()
+            if self.on_resize is not None:
+                try:
+                    self.on_resize()
+                except Exception:
+                    log.exception("Could not schedule the history rebuild after a resize")
+
+        application._on_resize = on_resize
 
     async def _run_application(self) -> None:
         # prompt_toolkit's handler would catch every unhandled exception of the
@@ -1294,13 +1372,16 @@ class LineTerminalRunner:
         self._cancel_turn_requested = False
         self._run_state = "Ready"
         self._output_queue: asyncio.Queue[
-            Callable[[], object] | _LiveStreamChunk | None
+            Callable[[], object] | _LiveStreamChunk | _ReflowRequest | None
         ] = asyncio.Queue()
         self._output_worker_task: asyncio.Task | None = None
         self._notification_task: asyncio.Task[None] | None = None
         self._turn_task: asyncio.Task[None] | None = None
         self._running_command: str | None = None
         self.input.on_background_submit = self._accept_running_input_safely
+        self.input.on_resize = self._schedule_reflow
+        self._reflow_timer: asyncio.TimerHandle | None = None
+        self._reflow_queued = False
         self.input.on_internal_error = self.add_system_message
         self._tool_status_task: asyncio.Task[None] | None = None
         self._active_tool_name = ""
@@ -1584,6 +1665,90 @@ class LineTerminalRunner:
                 log.exception("Could not end the synchronized terminal update")
         return True
 
+    def _schedule_reflow(self) -> None:
+        """Rebuild history once the terminal size has stopped changing."""
+        timer = getattr(self, "_reflow_timer", None)
+        if timer is not None:
+            timer.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._reflow_timer = loop.call_later(_REFLOW_DEBOUNCE, self._enqueue_reflow)
+
+    def _enqueue_reflow(self) -> None:
+        self._reflow_timer = None
+        if getattr(self, "_reflow_queued", False):
+            return
+        self._reflow_queued = True
+        self._output_queue.put_nowait(_ReflowRequest())
+
+    async def _reflow_history(self) -> None:
+        """Clear screen and scrollback, replay history, then redraw the editor.
+
+        A terminal re-wraps rows it already shows when its width changes, so
+        the editor rows prompt_toolkit erases by count no longer match what is
+        on screen and old copies stay behind. History written as terminal
+        rows cannot be repaired in place; it is written again from records.
+        """
+        application = self._editor_insert_target()
+        if application is None:
+            app = getattr(self.input, "_application", None)
+            if app is not None and getattr(app, "_is_running", False) and not app.is_done:
+                # Busy with run_in_terminal; try again once it is done.
+                self._schedule_reflow()
+            return
+        renderer = application.renderer
+        output = application.output
+        if output.responds_to_cpr:
+            # A position report requested before the clear would describe the
+            # old layout and move the editor.
+            await renderer.wait_for_cpr_responses()
+            application = self._editor_insert_target()
+            if application is None:
+                return
+        captured = io.StringIO()
+        try:
+            self.transcript.replay(captured)
+        except Exception:
+            log.exception("Could not rebuild history after a resize")
+            return
+        text = captured.getvalue().replace("\r\n", "\n")
+        synchronized = self._synchronized_output() is not None
+        try:
+            renderer.reset(leave_alternate_screen=False)
+            if synchronized:
+                output.write_raw(_BEGIN_SYNCHRONIZED_UPDATE)
+            output.write_raw(_CLEAR_SCREEN_AND_SCROLLBACK)
+            output.reset_attributes()
+            output.enable_autowrap()
+            if text:
+                text = text.replace("\n", "\r\n")
+                if self.transcript.styles:
+                    # Replayed text was stripped of escapes; only the
+                    # transcript's own styles remain.
+                    output.write_raw(text)
+                else:
+                    output.write(text)
+            lines = _ANSI_RE.sub("", text).replace("\r", "").split("\n")
+            if lines and lines[-1] == "":
+                lines.pop()
+            size = output.get_size()
+            used = composer_display_rows("\n".join(lines), size.columns) if lines else 0
+            # The cursor is now `used` rows below the top of the screen, or on
+            # its last row when history filled it.
+            renderer._min_available_height = max(1, size.rows - used)
+            application._redraw()
+        except Exception:
+            log.exception("Could not rebuild history after a resize")
+        finally:
+            try:
+                if synchronized:
+                    output.write_raw(_END_SYNCHRONIZED_UPDATE)
+                output.flush()
+            except Exception:
+                log.exception("Could not end the synchronized terminal update")
+
     async def _output_worker(self) -> None:
         while True:
             timeout = self._live_stream_commit_timeout()
@@ -1600,6 +1765,10 @@ class LineTerminalRunner:
                     if getattr(self, "_live_stream_committed", ""):
                         await self._run_terminal_operation(self._commit_live_stream)
                     return
+                if isinstance(operation, _ReflowRequest):
+                    self._reflow_queued = False
+                    await self._reflow_history()
+                    continue
                 if isinstance(operation, _LiveStreamChunk):
                     try:
                         too_tall = self._apply_live_stream_chunk(operation.text, operation.style)
@@ -1623,6 +1792,10 @@ class LineTerminalRunner:
         await asyncio.wait_for(self._output_queue.join(), timeout=10.0)
 
     async def _stop_output_worker(self) -> None:
+        timer = getattr(self, "_reflow_timer", None)
+        if timer is not None:
+            timer.cancel()
+            self._reflow_timer = None
         if self._output_worker_task is None:
             return
         await self.drain_output()
@@ -2015,11 +2188,14 @@ class LineTerminalRunner:
         return True
 
     async def run(self) -> None:
-        self.transcript.stream.write(
-            render_welcome(self.project_path, self.model, self.permission_mode)
-            + "\n\n"
-        )
-        self.transcript.stream.flush()
+        welcome = render_welcome(self.project_path, self.model, self.permission_mode) + "\n\n"
+        write_raw = getattr(self.transcript, "write_raw", None)
+        if callable(write_raw):
+            # Recorded, so a rebuild after a resize shows the card again.
+            write_raw(welcome)
+        else:
+            self.transcript.stream.write(welcome)
+            self.transcript.stream.flush()
         mark_blank = getattr(self.transcript, "mark_blank", None)
         if callable(mark_blank):
             mark_blank()

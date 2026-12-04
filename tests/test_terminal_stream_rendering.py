@@ -780,3 +780,120 @@ def test_history_stays_plain_text_without_a_terminal():
     transcript.append(None, "❯ 普通", style="user")
     transcript.stream_text("思考内容\n", style="thinking", indent="  ")
     assert output.getvalue() == "❯ 普通\n  思考内容\n"
+
+
+def test_transcript_replay_refills_rows_for_the_new_width():
+    import io
+
+    from mewcode.line_terminal import _TranscriptStyle
+
+    columns = [20]
+    output = io.StringIO()
+    transcript = LineTranscript(
+        output,
+        styles={"user": _TranscriptStyle("<U>", fill=True)},
+        width=lambda: columns[0],
+    )
+    transcript.write_raw("WELCOME\n\n")
+    transcript.mark_blank()
+    transcript.blank_line()
+    transcript.append(None, "❯ hi", style="user")
+    transcript.blank_line()
+    transcript.stream_text("partial ")
+    transcript.stream_text("reply\n")
+    transcript.end_stream()
+    assert f"<U> ❯ hi{' ' * 15}\x1b[0m\n" in output.getvalue()
+
+    columns[0] = 10
+    replayed = io.StringIO()
+    transcript.replay(replayed)
+    assert replayed.getvalue() == (
+        "WELCOME\n\n"
+        f"<U> ❯ hi{' ' * 5}\x1b[0m\n"
+        "\npartial reply\n\n"
+    )
+    # Replaying neither records itself again nor redirects later writes.
+    again = io.StringIO()
+    transcript.replay(again)
+    assert again.getvalue() == replayed.getvalue()
+    transcript.append("tool", "next")
+    assert output.getvalue().endswith("[tool] next\n")
+    assert "[tool] next" not in replayed.getvalue()
+
+
+def test_transcript_replay_keeps_only_the_newest_lines():
+    import io
+
+    transcript = LineTranscript(io.StringIO(), max_replay_lines=3)
+    for index in range(5):
+        transcript.append(None, f"line {index}")
+    replayed = io.StringIO()
+    transcript.replay(replayed)
+    lines = replayed.getvalue().splitlines()
+    assert lines[1:] == ["line 2", "line 3", "line 4"]
+    assert "更早" in lines[0]
+
+
+class ClearingCellOutput(CellOutput):
+    """Cell surface that also understands the clear-screen-and-scrollback sequence."""
+
+    def __init__(self):
+        super().__init__()
+        self.clears = 0
+
+    def write_raw(self, data):
+        from mewcode.line_terminal import _CLEAR_SCREEN_AND_SCROLLBACK
+
+        if _CLEAR_SCREEN_AND_SCROLLBACK in data:
+            self.clears += 1
+            self.cells = {}
+            self.x = self.y = 0
+            data = data.split(_CLEAR_SCREEN_AND_SCROLLBACK, 1)[1]
+        if not data.startswith("\x1b"):
+            self.write(data)
+
+
+@pytest.mark.asyncio
+async def test_resize_rebuilds_history_once_without_stale_editor_copies():
+    surface = ClearingCellOutput()
+    runner = LineTerminalRunner.__new__(LineTerminalRunner)
+    runner.transcript = LineTranscript(surface)
+    runner._output_queue = asyncio.Queue()
+    runner._output_worker_task = None
+    runner._stream_active = False
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=surface):
+        runner.input = _LineInput(
+            runner.transcript, statusline=lambda: "STATUS",
+            pre_run=runner._start_output_worker,
+        )
+        runner.input.on_resize = runner._schedule_reflow
+        await runner.input.start()
+        await asyncio.sleep(0)
+        runner._append_transcript(None, "first record")
+        runner._append_transcript("tool", "second record")
+        await runner.drain_output()
+        try:
+            pipe.send_text("draft")
+            await asyncio.sleep(0.03)
+            # What a reflowing terminal leaves behind: old editor rows the
+            # renderer can no longer reach.
+            for row in range(3):
+                surface.cells[surface.y + 2 + row, 0] = "X"
+            application = runner.input._application
+            for _ in range(4):
+                application._on_resize()
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.2)
+            await runner.drain_output()
+            await asyncio.sleep(0.03)
+            visible = surface.visible()
+            assert surface.clears == 1
+            assert "X" not in visible.replace("❯", "")
+            assert visible.count("first record") == 1
+            assert visible.count("[tool] second record") == 1
+            assert visible.count("STATUS") == 1
+            assert visible.index("second record") < visible.index("draft")
+            assert runner.input._buffer.text == "draft"
+        finally:
+            await runner._stop_output_worker()
+            await runner.input.close()
