@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from mewcode.teams.mailbox import consume_messages
+from mewcode.teams.mailbox import MailboxBatch, consume_messages
 
 import asyncio
 import inspect
@@ -310,11 +310,15 @@ class TaskManager:
                     team_manager.on_teammate_stopped(bg.agent.agent_id)
                     return
 
-                prompt = "\n\n".join(
-                    f"[Message from {message.from_agent}] {message.content}"
-                    for message in messages
-                )
                 team_manager.set_member_running(bg.agent.agent_id)
+                if isinstance(messages, MailboxBatch):
+                    bg.agent.stage_mailbox_notifications(messages)
+                    prompt = ""
+                else:
+                    prompt = "\n\n".join(
+                        f"[Message from {message.from_agent}] {message.content}"
+                        for message in messages
+                    )
                 result = await self._run_turn(bg, prompt)
                 bg.result = result
                 team_manager.on_teammate_turn_completed(

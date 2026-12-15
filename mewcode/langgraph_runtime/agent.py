@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mewcode.teams.mailbox import consume_messages
+from mewcode.teams.mailbox import MailboxBatch, MailboxMessage
 
 import asyncio
 import inspect
@@ -381,6 +381,8 @@ class LangChainRuntimeAgent:
         self.team_name = ""
         self._team_manager: Any = None
         self.notification_fn: Callable[[], list[str]] | None = None
+        self.lead_mailbox_manager: Any = None
+        self._mailbox_notifications: list[tuple[MailboxBatch, list[BaseMessage]]] = []
         self.execution_boundary_changed: (
             Callable[[str, PermissionMode], None] | None
         ) = None
@@ -700,6 +702,7 @@ class LangChainRuntimeAgent:
             execution_scope_initializer=self._initialize_execution_scope,
             plan_path_provider=lambda: str(self._get_plan_path()),
             notification_provider=self._drain_model_notifications,
+            acknowledge_mailbox=self._acknowledge_mailbox_notifications,
             system_prompt_provider=self._system_prompt,
             tool_result_session_dir=self.session_dir,
             compaction_handler=self._compact_before_model,
@@ -850,11 +853,13 @@ class LangChainRuntimeAgent:
         except Exception as exc:
             log.exception("LangChain runtime failed")
             trace_status = "error"
+            self._retry_mailbox_notifications()
             error = ErrorEvent(str(exc))
             self._trace_event(trace, error)
             yield error
             finished = True
         finally:
+            self._retry_mailbox_notifications()
             if trace is not None:
                 if not finished and trace_status == "ok":
                     # The consumer stopped iterating before the run ended.
@@ -2390,6 +2395,76 @@ class LangChainRuntimeAgent:
             return ""
         return str(reason(self.agent_id) or "")
 
+    def stage_mailbox_notifications(
+        self,
+        batch: MailboxBatch,
+        *,
+        history: Sequence[BaseMessage] = (),
+        render: Callable[[MailboxMessage], str] | None = None,
+    ) -> None:
+        if not batch:
+            return
+        existing = {message.id: message for message in history}
+        notifications = []
+        try:
+            for message in batch:
+                message_id = f"mailbox:{message.id}"
+                if message_id in existing:
+                    notifications.append(existing[message_id])
+                    continue
+                text = (
+                    render(message) if render is not None
+                    else f"[{message.message_type} from {message.from_agent}] {message.content}"
+                )
+                notifications.append(HumanMessage(
+                    id=message_id, content=text,
+                    additional_kwargs={RUNTIME_NOTIFICATION_MESSAGE_KEY: True},
+                ))
+        except BaseException:
+            batch.retry()
+            raise
+        self._mailbox_notifications.append((batch, notifications))
+
+    def _acknowledge_mailbox_notifications(self, history: Sequence[BaseMessage]) -> None:
+        if not self._mailbox_notifications:
+            return
+        persisted = {message.id for message in history}
+        while self._mailbox_notifications:
+            batch, notifications = self._mailbox_notifications[0]
+            if not all(message.id in persisted for message in notifications):
+                return
+            batch.acknowledge()
+            self._mailbox_notifications.pop(0)
+
+    def _retry_mailbox_notifications(self) -> None:
+        batches, self._mailbox_notifications = self._mailbox_notifications, []
+        for batch, _ in batches:
+            try:
+                batch.retry()
+            except OSError:
+                log.warning("Recovering a team mailbox on the next read", exc_info=True)
+
+    def has_pending_lead_mail(self) -> bool:
+        manager = self.lead_mailbox_manager
+        return manager is not None and manager.has_lead_mail()
+
+    def _stage_lead_mail(self, history: Sequence[BaseMessage]) -> None:
+        manager = self.lead_mailbox_manager
+        if manager is None:
+            return
+        known = {message.id for message in history}
+        for team, mailbox in manager.lead_mailboxes():
+            batch = mailbox.consume(team.lead_agent_id)
+            last_new = next((m for m in reversed(batch) if f"mailbox:{m.id}" not in known), None)
+
+            def render(message: MailboxMessage) -> str:
+                note = manager.render_lead_notifications(
+                    team, [message], include_snapshot=message is last_new,
+                )
+                return f"<system-reminder>\n{note}\n</system-reminder>"
+
+            self.stage_mailbox_notifications(batch, history=history, render=render)
+
     def _drain_model_notifications(
         self, history: Sequence[BaseMessage] = ()
     ) -> list[BaseMessage]:
@@ -2419,7 +2494,10 @@ class LangChainRuntimeAgent:
         if self.team_name and self._team_manager is not None:
             mailbox = self._team_manager.get_mailbox(self.team_name)
             if mailbox is not None:
-                with consume_messages(mailbox, self.agent_id) as batch:
+                batch = mailbox.consume(self.agent_id)
+                if isinstance(batch, MailboxBatch):
+                    self.stage_mailbox_notifications(batch, history=history)
+                else:
                     messages.extend(
                         HumanMessage(
                             content=(
@@ -2430,6 +2508,13 @@ class LangChainRuntimeAgent:
                         )
                         for message in batch
                     )
+        self._stage_lead_mail(history)
+        if self._mailbox_notifications:
+            known_ids = {message.id for message in history}
+            messages.extend(
+                message for _, notifications in self._mailbox_notifications
+                for message in notifications if message.id not in known_ids
+            )
         if self.notification_fn:
             messages.extend(
                 HumanMessage(

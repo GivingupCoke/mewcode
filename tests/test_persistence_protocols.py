@@ -212,6 +212,43 @@ def test_mailbox_claim_is_exclusive_and_failed_processing_requeues(tmp_path):
     assert list((tmp_path / "mailbox" / "b").rglob("*.json")) == []
 
 
+def _hold_mailbox_claim(path, ready):
+    from mewcode.teams.mailbox import Mailbox
+
+    mailbox = Mailbox(path)
+    batch = mailbox.consume("b")
+    ready.send([message.id for message in batch])
+    ready.recv()
+
+
+def test_mailbox_reclaims_only_after_other_consumer_exits(tmp_path):
+    from mewcode.teams.mailbox import Mailbox, consume_messages, create_message
+
+    mailbox_path = tmp_path / "mailbox"
+    mailbox = Mailbox(mailbox_path)
+    message = create_message("a", "b", "work")
+    mailbox.write("b", message)
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    process = context.Process(target=_hold_mailbox_claim, args=(mailbox_path, child))
+    process.start()
+    try:
+        assert parent.poll(10)
+        assert parent.recv() == [message.id]
+        assert mailbox.read("b") == []
+        assert mailbox.consume("b") == []
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(10)
+        parent.close()
+        child.close()
+    assert [queued.id for queued in mailbox.read("b")] == [message.id]
+    with consume_messages(mailbox, "b") as batch:
+        assert [queued.id for queued in batch] == [message.id]
+    assert mailbox.read("b") == []
+
+
 def test_failed_mailbox_claim_returns_previously_claimed_messages(tmp_path, monkeypatch):
     from mewcode.teams import mailbox as module
 

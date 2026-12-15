@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from mewcode.path_security import ensure_no_link_components, ensure_secure_direc
 from mewcode.teams.backend_detect import detect_backend
 from mewcode.teams.mailbox import (
     Mailbox,
+    MailboxMessage,
     consume_messages,
     create_message,
     operation_message_id,
@@ -774,39 +776,48 @@ class TeamManager:
                     return name
         return None
 
-    def drain_lead_mailbox(self) -> list[str]:
-        notes: list[str] = []
+    def lead_mailboxes(self) -> Iterator[tuple[AgentTeam, Mailbox]]:
         for team_name in list(self._teams.keys()):
             team = self.get_team(team_name)
             if team is None or team._read_only:
                 continue
             mailbox = self.get_mailbox(team_name)
-            if mailbox is None:
-                continue
+            if mailbox is not None:
+                yield team, mailbox
+
+    def has_lead_mail(self) -> bool:
+        return any(mailbox.read(team.lead_agent_id) for team, mailbox in self.lead_mailboxes())
+
+    def drain_lead_mailbox(self) -> list[str]:
+        notes: list[str] = []
+        for team, mailbox in self.lead_mailboxes():
             with consume_messages(mailbox, team.lead_agent_id) as msgs:
-                if not msgs:
-                    continue
-                parts = [f'<team-notification team="{team_name}">']
-                for m in msgs:
-                    if m.message_type == "teammate_event":
-                        self._apply_teammate_event(team, m.metadata)
-                        result = str(m.metadata.get("result", m.content))
-                        event_type = str(m.metadata.get("event_type", "teammate_event"))
-                        parts.append(
-                            f"from={m.from_agent} event={event_type}: {result}"
-                        )
-                        if event_type == "turn_failed":
-                            note = self._failed_tasks_note(team, m.metadata, result)
-                            if note:
-                                parts.append(note)
-                    else:
-                        parts.append(f"from={m.from_agent}: {m.content}")
-                snapshot = self.dispatch_snapshot(team_name)
-                if snapshot:
-                    parts.append(snapshot)
-                parts.append("</team-notification>")
-                notes.append("\n".join(parts))
+                if msgs:
+                    notes.append(self.render_lead_notifications(team, msgs))
         return notes
+
+    def render_lead_notifications(
+        self, team: AgentTeam, messages: Sequence[MailboxMessage], *, include_snapshot: bool = True,
+    ) -> str:
+        parts = [f'<team-notification team="{team.name}">']
+        for message in messages:
+            if message.message_type == "teammate_event":
+                self._apply_teammate_event(team, message.metadata)
+                result = str(message.metadata.get("result", message.content))
+                event_type = str(message.metadata.get("event_type", "teammate_event"))
+                parts.append(f"from={message.from_agent} event={event_type}: {result}")
+                if event_type == "turn_failed":
+                    note = self._failed_tasks_note(team, message.metadata, result)
+                    if note:
+                        parts.append(note)
+            else:
+                parts.append(f"from={message.from_agent}: {message.content}")
+        if include_snapshot:
+            snapshot = self.dispatch_snapshot(team.name)
+            if snapshot:
+                parts.append(snapshot)
+        parts.append("</team-notification>")
+        return "\n".join(parts)
 
     def _apply_teammate_event(
         self, team: AgentTeam, metadata: dict[str, Any]

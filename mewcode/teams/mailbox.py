@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from mewcode.locking import SidecarLock
 from mewcode.runtime.tool_journal import derived_id
 from mewcode.path_security import (
     absolute_path,
@@ -72,33 +73,53 @@ def _is_operation_message(message: MailboxMessage) -> bool:
 class MailboxBatch(list[MailboxMessage]):
     """Claimed messages stay recoverable until the handler confirms success."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, lock: SidecarLock | None = None) -> None:
         super().__init__()
         self._root = root
+        self._lock = lock
         # (original, claimed, id of an operation message or None)
         self._claimed: list[tuple[Path, Path, str | None]] = []
 
     def acknowledge(self) -> None:
-        while self._claimed:
-            original, claimed, operation_message = self._claimed[0]
-            if operation_message is not None:
-                # Recorded before the message disappears, so a sender that
-                # recovers after a crash can still prove the delivery. If the
-                # record cannot be written the claimed file stays: it is the
-                # proof instead.
-                record_dir = original.parent / _DELIVERED_DIR
-                ensure_secure_directory(record_dir, root=self._root)
-                secure_atomic_write_text(
-                    record_dir / operation_message, "", root=self._root
-                )
-            secure_unlink(claimed, root=self._root)
-            self._claimed.pop(0)
+        try:
+            while self._claimed:
+                original, claimed, operation_message = self._claimed[0]
+                if operation_message is not None:
+                    # Keep evidence for a sender recovering after consumption.
+                    record_dir = original.parent / _DELIVERED_DIR
+                    ensure_secure_directory(record_dir, root=self._root)
+                    secure_atomic_write_text(
+                        record_dir / operation_message, "", root=self._root
+                    )
+                secure_unlink(claimed, root=self._root)
+                self._claimed.pop(0)
+        finally:
+            self._release()
 
     def retry(self) -> None:
-        while self._claimed:
-            original, claimed, _ = self._claimed[0]
-            secure_move(claimed, original, root=self._root, exclusive=True)
-            self._claimed.pop(0)
+        try:
+            while self._claimed:
+                original, claimed, _ = self._claimed[0]
+                _return_to_inbox(claimed, original, self._root)
+                self._claimed.pop(0)
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        self._claimed.clear()
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.close()
+
+
+def _return_to_inbox(claimed: Path, original: Path, root: Path) -> None:
+    try:
+        secure_move(claimed, original, root=root, exclusive=True)
+    except FileExistsError:
+        # On POSIX a crash between link and unlink leaves both names present.
+        if secure_read_text(claimed, root=root) != secure_read_text(original, root=root):
+            raise
+        secure_unlink(claimed, root=root)
 
 
 @contextmanager
@@ -174,7 +195,10 @@ class Mailbox:
                 ):
                     return True
         record = d / _DELIVERED_DIR / message_id
-        return record.is_file() and not is_link_like(record)
+        if record.is_file() and not is_link_like(record):
+            return True
+        # A consumer may have returned a claim to the inbox during the scan.
+        return any(f.name.endswith(suffix) for f in d.iterdir() if f.is_file())
 
     def read(self, agent_id: str) -> list[MailboxMessage]:
         d = self._agent_dir(agent_id)
@@ -182,6 +206,12 @@ class Mailbox:
             ensure_no_link_components(d, root=self._root, allow_missing=False)
         except OSError:
             return []
+        lock = self._consumer_lock(d)
+        if lock is not None:
+            try:
+                self._recover_claims(d)
+            finally:
+                lock.close()
         messages: list[MailboxMessage] = []
         for f in sorted(d.iterdir()):
             if f.suffix != ".json" or is_link_like(f) or not f.is_file():
@@ -193,14 +223,51 @@ class Mailbox:
                 continue
         return messages
 
+    def _consumer_lock(self, directory: Path) -> SidecarLock | None:
+        lock = SidecarLock(directory / ".consume.lock", root=self._root, timeout=0)
+        try:
+            return lock.acquire()
+        except TimeoutError:
+            return None
+
+    def _recover_claims(self, directory: Path) -> None:
+        processing = directory / ".processing"
+        if is_link_like(processing) or not processing.is_dir():
+            return
+        for consumer in sorted(processing.iterdir()):
+            if not _OPERATION_MESSAGE_ID.fullmatch(consumer.name):
+                continue
+            if is_link_like(consumer) or not consumer.is_dir():
+                continue
+            for claimed in sorted(consumer.iterdir()):
+                if claimed.suffix != ".json" or is_link_like(claimed) or not claimed.is_file():
+                    continue
+                claim_id, _, original = claimed.name.partition("_")
+                if not _OPERATION_MESSAGE_ID.fullmatch(claim_id):
+                    continue
+                message_id = Path(original).stem.rpartition("_")[2]
+                if _OPERATION_MESSAGE_ID.fullmatch(message_id):
+                    receipt = directory / _DELIVERED_DIR / message_id
+                    if (not is_link_like(receipt.parent) and not is_link_like(receipt)
+                            and receipt.is_file()):
+                        secure_unlink(claimed, root=self._root)
+                        continue
+                _return_to_inbox(claimed, directory / original, self._root)
+            if not any(consumer.iterdir()):
+                consumer.rmdir()
+
     def consume(self, agent_id: str) -> MailboxBatch:
         d = self._agent_dir(agent_id)
         try:
             ensure_no_link_components(d, root=self._root, allow_missing=False)
         except OSError:
             return MailboxBatch(self._root)
-        messages = MailboxBatch(self._root)
+        lock = self._consumer_lock(d)
+        if lock is None:
+            return MailboxBatch(self._root)
+        messages = MailboxBatch(self._root, lock)
         try:
+            self._recover_claims(d)
             for f in sorted(d.iterdir()):
                 if f.suffix != ".json" or is_link_like(f) or not f.is_file():
                     continue
@@ -208,7 +275,6 @@ class Mailbox:
                 ensure_secure_directory(processing, root=self._root)
                 claimed = processing / f"{uuid.uuid4().hex}_{f.name}"
                 try:
-                    # Rename arbitrates consumers before either one reads the file.
                     secure_move(f, claimed, root=self._root)
                 except FileNotFoundError:
                     continue
@@ -225,6 +291,8 @@ class Mailbox:
         except BaseException:
             messages.retry()
             raise
+        if not messages:
+            messages.acknowledge()
         return messages
 
     def broadcast(

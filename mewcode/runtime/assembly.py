@@ -137,7 +137,7 @@ def configure_agent_notifications(
     *,
     consume_lead_mailbox: bool,
 ) -> Callable[[], list[str]]:
-    """Bind task notifications and, for the lead only, team mailbox delivery."""
+    """Bind background notices and enable checkpointed mailbox delivery for the lead."""
 
     def drain_notifications() -> list[str]:
         notes = [
@@ -151,11 +151,10 @@ def configure_agent_notifications(
             stalled = poll_stalled()
             if isinstance(stalled, list):
                 notes.extend(note for note in stalled if isinstance(note, str))
-        if consume_lead_mailbox:
-            notes.extend(team_manager.drain_lead_mailbox())
         return notes
 
     agent.notification_fn = drain_notifications
+    agent.lead_mailbox_manager = team_manager if consume_lead_mailbox else None
     return drain_notifications
 
 

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from langchain.agents import create_agent
+from langchain_core.messages import BaseMessage
 
 from mewcode.config import BudgetConfig, LoopGuardConfig
 from mewcode.langgraph_runtime.native_tool_search import native_tool_search_tool
@@ -21,6 +22,7 @@ from mewcode.langgraph_runtime.tools import (
     MewCodeTodoReminderMiddleware,
     MewCodeModelCallLimitMiddleware,
     MewCodeModelStreamRetryMiddleware,
+    MewCodeMailboxAckMiddleware,
     MewCodeNotificationMiddleware,
     MewCodeOutputLimitRecoveryMiddleware,
     MewCodeTeamHandoffMiddleware,
@@ -74,6 +76,7 @@ def build_mewcode_graph(
     execution_scope_initializer: ExecutionScopeInitializer | None = None,
     plan_path_provider: Callable[[], str] | None = None,
     notification_provider: NotificationProvider | None = None,
+    acknowledge_mailbox: Callable[[Sequence[BaseMessage]], None] | None = None,
     system_prompt_provider: Callable[[], str] | None = None,
     tool_result_session_dir: Path | None = None,
     compaction_handler: ModelCompactionHandler | None = None,
@@ -136,6 +139,7 @@ def build_mewcode_graph(
             # Before notifications, so a closing call leaves reports queued.
             MewCodeTeamHandoffMiddleware(team_handoff_provider),
             notifications,
+            MewCodeMailboxAckMiddleware(acknowledge_mailbox),
             compaction,
             # A spent budget stops the request before anything else is added.
             MewCodeBudgetMiddleware(budget, usage_provider),

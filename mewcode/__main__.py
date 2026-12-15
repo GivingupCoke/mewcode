@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from mewcode.teams.mailbox import consume_messages
+from mewcode.teams.mailbox import MailboxBatch, consume_messages
 
 import argparse
 import asyncio
@@ -888,10 +888,6 @@ async def _run_team_child_mailbox_loop(
                     result="Teammate stopped",
                 )
                 return
-            prompt = "\n\n".join(
-                f"[Message from {message.from_agent}] {message.content}"
-                for message in messages
-            )
             _write_team_child_event(
                 team_manager,
                 child_context,
@@ -899,6 +895,14 @@ async def _run_team_child_mailbox_loop(
                 result="",
             )
             try:
+                if isinstance(messages, MailboxBatch):
+                    agent.stage_mailbox_notifications(messages)
+                    prompt = ""
+                else:
+                    prompt = "\n\n".join(
+                        f"[Message from {message.from_agent}] {message.content}"
+                        for message in messages
+                    )
                 result = await _run_prompt_logged(agent, prompt, conversation, recorder)
             except BaseException as error:
                 _write_team_child_event(
@@ -1448,9 +1452,10 @@ async def _serve_team_notifications(
     """
     deadline = None if limit_s is None else clock() + limit_s
     last: str | None = None
+    pending_lead_mail = getattr(agent, "has_pending_lead_mail", None)
     while True:
         notes = drain()
-        if notes:
+        if notes or (callable(pending_lead_mail) and pending_lead_mail() is True):
             for note in notes:
                 conv.add_system_reminder(note)
             last = await _run_prompt_logged(

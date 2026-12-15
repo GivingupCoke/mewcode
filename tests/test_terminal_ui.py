@@ -682,7 +682,6 @@ def test_agent_notifications_are_owned_by_the_lead_agent() -> None:
     task_manager = MagicMock()
     task_manager.poll_completed.return_value = [completed]
     team_manager = MagicMock()
-    team_manager.drain_lead_mailbox.return_value = ["team update"]
     lead = SimpleNamespace(notification_fn=None)
 
     configure_agent_notifications(
@@ -696,9 +695,9 @@ def test_agent_notifications_are_owned_by_the_lead_agent() -> None:
         "<task-notification>\n<task_id>task-1</task_id>\n"
         "<status>completed</status>\n<result>done</result>\n"
         "</task-notification>",
-        "team update",
     ]
-    team_manager.drain_lead_mailbox.assert_called_once_with()
+    assert lead.lead_mailbox_manager is team_manager
+    team_manager.drain_lead_mailbox.assert_not_called()
 
 
 def test_independent_teammate_does_not_consume_lead_mailbox() -> None:
@@ -717,6 +716,7 @@ def test_independent_teammate_does_not_consume_lead_mailbox() -> None:
     )
 
     assert child.notification_fn() == []
+    assert child.lead_mailbox_manager is None
     team_manager.drain_lead_mailbox.assert_not_called()
 
 

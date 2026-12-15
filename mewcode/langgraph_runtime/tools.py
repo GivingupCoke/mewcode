@@ -1921,6 +1921,17 @@ class MewCodeNotificationMiddleware(AgentMiddleware[MewCodeState, None]):
         return {"messages": messages} if messages else None
 
 
+class MewCodeMailboxAckMiddleware(AgentMiddleware[MewCodeState, None]):
+    """A separate graph step after the notification checkpoint, before compaction."""
+
+    def __init__(self, acknowledge: Callable[[Sequence[BaseMessage]], None] | None) -> None:
+        self.acknowledge = acknowledge
+
+    async def abefore_model(self, state: MewCodeState, runtime: Any) -> None:
+        if self.acknowledge is not None:
+            self.acknowledge(state.get("messages", []))
+
+
 TeamHandoffProvider = Callable[[], str]
 
 

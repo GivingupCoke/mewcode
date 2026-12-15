@@ -2409,11 +2409,12 @@ class LineTerminalRunner:
         notification_fn: Any = getattr(self.agent, "notification_fn", None)
         if not callable(notification_fn) or self._turn_active or self._turn_lock.locked():
             return False
+        pending_lead_mail: Any = getattr(self.agent, "has_pending_lead_mail", None)
         async with self._turn_lock:
             if self._turn_active:
                 return False
             notes: Any = notification_fn()
-            if not notes:
+            if not notes and not (callable(pending_lead_mail) and pending_lead_mail() is True):
                 return False
             for note in notes:
                 conversation.add_system_reminder(note)

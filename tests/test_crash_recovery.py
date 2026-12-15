@@ -9,15 +9,19 @@ checkpoint, which is what ``/resume`` does.
 
 from __future__ import annotations
 
+import asyncio
+import multiprocessing
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 
@@ -25,7 +29,12 @@ from mewcode.conversation import ConversationManager
 from mewcode.langgraph_runtime.agent import LangChainRuntimeAgent
 from mewcode.permissions import Decision
 from mewcode.runtime.events import ErrorEvent
+from mewcode.runtime.assembly import configure_agent_notifications
 from mewcode.runtime.tool_journal import ToolJournal
+from mewcode.teams.mailbox import Mailbox, create_message
+from mewcode.teams.manager import TeamManager
+from mewcode.teams.models import AgentTeam
+from mewcode.teams.shared_task import SharedTaskStore
 from mewcode.tools import ToolRegistry
 from mewcode.tools.base import Tool, ToolResult
 
@@ -160,6 +169,128 @@ class _RecordingModel:
         del kwargs
         self.requests.append(list(messages))
         return AIMessage(content="done")
+
+
+_MAILBOX_NOTICE = "continue with the assigned task"
+
+
+def _mailbox_runtime(
+    work_dir: Path, mailbox: Mailbox, recipient: str = "worker",
+) -> LangChainRuntimeAgent:
+    runtime = LangChainRuntimeAgent(
+        model=_RecordingModel(),
+        registry=ToolRegistry(),
+        protocol="anthropic",
+        work_dir=str(work_dir),
+        checkpoint_path=work_dir / "checkpoints.sqlite",
+        session_id=SESSION_ID,
+        completion_check="off",
+    )
+    runtime.agent_id = recipient
+    if recipient == "lead":
+        manager = TeamManager()
+        manager._teams["team"] = AgentTeam(name="team", lead_agent_id=recipient)
+        manager._mailboxes["team"] = mailbox
+        manager._task_stores["team"] = SharedTaskStore(work_dir / "tasks.json")
+        runtime._team_manager = manager
+        configure_agent_notifications(
+            runtime, SimpleNamespace(poll_completed=list), manager, consume_lead_mailbox=True,
+        )
+    else:
+        runtime.team_name = "team"
+        runtime._team_manager = SimpleNamespace(get_mailbox=lambda _team: mailbox)
+    return runtime
+
+
+def _records_mailbox_notice(checkpoint: dict[str, Any]) -> bool:
+    return any(
+        _MAILBOX_NOTICE in str(message.content)
+        for message in checkpoint["channel_values"].get("messages", [])
+    )
+
+
+def _crash_during_mailbox_checkpoint(work_dir: Path, after_commit: bool, recipient: str) -> None:
+    save = AsyncSqliteSaver.aput
+
+    async def crash(self, config, checkpoint, metadata, new_versions):
+        if _records_mailbox_notice(checkpoint):
+            if after_commit:
+                await save(self, config, checkpoint, metadata, new_versions)
+            os._exit(CRASH_EXIT_CODE)
+        return await save(self, config, checkpoint, metadata, new_versions)
+
+    AsyncSqliteSaver.aput = crash
+    runtime = _mailbox_runtime(work_dir, Mailbox(work_dir / "mailbox"), recipient)
+    asyncio.run(runtime.run_to_completion("Read team messages"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_commit", [False, True])
+@pytest.mark.parametrize("recipient", ["worker", "lead"])
+async def test_mailbox_survives_crash_on_either_side_of_checkpoint(
+    tmp_path: Path, after_commit: bool, recipient: str,
+) -> None:
+    mailbox = Mailbox(tmp_path / "mailbox")
+    notice = create_message("sender", recipient, _MAILBOX_NOTICE)
+    mailbox.write(recipient, notice)
+    process = multiprocessing.get_context("spawn").Process(
+        target=_crash_during_mailbox_checkpoint, args=(tmp_path, after_commit, recipient)
+    )
+    process.start()
+    try:
+        process.join(20)
+        assert process.exitcode == CRASH_EXIT_CODE
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+    # Even after the checkpoint commits, the dying process has not sent its ACK.
+    inbox = tmp_path / "mailbox" / recipient
+    assert len(list((inbox / ".processing").rglob("*.json"))) == 1
+    runtime = _mailbox_runtime(tmp_path, mailbox, recipient)
+    try:
+        before_resume = await runtime.get_state()
+        assert any(
+            _MAILBOX_NOTICE in str(message.content)
+            for message in before_resume.get("messages", [])
+        ) is after_commit
+        await runtime.run_to_completion("Continue")
+        messages = (await runtime.get_state())["messages"]
+        [received] = [message for message in messages if _MAILBOX_NOTICE in str(message.content)]
+        assert notice.id in received.id
+        assert any(message.id == received.id for message in runtime.model.requests[0])
+    finally:
+        await runtime.close()
+    assert not list(inbox.rglob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_mailbox_checkpoint_write_error_leaves_notice_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mailbox = Mailbox(tmp_path / "mailbox")
+    notice = create_message("lead", "worker", _MAILBOX_NOTICE)
+    mailbox.write("worker", notice)
+    runtime = _mailbox_runtime(tmp_path, mailbox)
+    save = AsyncSqliteSaver.aput
+
+    async def fail_notice_write(self, config, checkpoint, metadata, new_versions):
+        if _records_mailbox_notice(checkpoint):
+            raise OSError("test checkpoint write failed")
+        return await save(self, config, checkpoint, metadata, new_versions)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSqliteSaver, "aput", fail_notice_write)
+            with pytest.raises(RuntimeError, match="test checkpoint write failed"):
+                await runtime.run_to_completion("Read team messages")
+        assert [message.id for message in mailbox.read("worker")] == [notice.id]
+        assert runtime.model.requests == []
+        await runtime.run_to_completion("Retry")
+        assert mailbox.read("worker") == []
+    finally:
+        await runtime.close()
 
 
 def _crash(work_dir: Path, *, effect: str, category: str) -> None:
