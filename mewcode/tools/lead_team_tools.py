@@ -49,17 +49,6 @@ class _LeadTeam:
         return name
 
 
-class _LeadDispatch(_LeadTeam):
-    """After handing out a task, remind the lead to end its turn and wait."""
-
-    async def execute(self, params: BaseModel) -> ToolResult:
-        result = await super().execute(params)  # type: ignore[misc]
-        assignee = getattr(params, "assignee", None)
-        if result.is_error or not assignee or assignee == LEAD_NAME:
-            return result
-        return ToolResult(output=f"{result.output}\n{LEAD_WAIT_HINT}")
-
-
 class LeadTaskCreateParams(TaskCreateParams):
     team_name: str = Field(default="", description=_TEAM_NAME_DESCRIPTION)
 
@@ -80,7 +69,8 @@ class LeadSendMessageParams(SendMessageParams):
     team_name: str = Field(default="", description=_TEAM_NAME_DESCRIPTION)
 
 
-class LeadTaskCreateTool(_LeadDispatch, TaskCreateTool):
+class LeadTaskCreateTool(_LeadTeam, TaskCreateTool):
+    dispatch_hint = LEAD_WAIT_HINT
     description = (
         "Add a task to your team's task board. Put the whole plan on the board "
         "before spawning teammates: one task per independently checkable piece "
@@ -115,7 +105,8 @@ class LeadTaskGetTool(_LeadTeam, TaskGetTool):
         super().__init__(team_manager, "")
 
 
-class LeadTaskUpdateTool(_LeadDispatch, TaskUpdateTool):
+class LeadTaskUpdateTool(_LeadTeam, TaskUpdateTool):
+    dispatch_hint = LEAD_WAIT_HINT
     description = (
         "Change a task on your team's board: assign or reassign it (the "
         "teammate is notified once the task can start), rewrite its "

@@ -246,8 +246,10 @@ async def test_mailbox_survives_crash_on_either_side_of_checkpoint(
             process.join(5)
 
     # Even after the checkpoint commits, the dying process has not sent its ACK.
-    inbox = tmp_path / "mailbox" / recipient
-    assert len(list((inbox / ".processing").rglob("*.json"))) == 1
+    with mailbox.db.transaction(write=False) as conn:
+        assert conn.execute(
+            "SELECT id FROM messages WHERE recipient=? AND claim IS NOT NULL", (recipient,)
+        ).fetchall() == [(notice.id,)]
     runtime = _mailbox_runtime(tmp_path, mailbox, recipient)
     try:
         before_resume = await runtime.get_state()
@@ -262,7 +264,7 @@ async def test_mailbox_survives_crash_on_either_side_of_checkpoint(
         assert any(message.id == received.id for message in runtime.model.requests[0])
     finally:
         await runtime.close()
-    assert not list(inbox.rglob("*.json"))
+    assert not mailbox.read(recipient)
 
 
 @pytest.mark.asyncio

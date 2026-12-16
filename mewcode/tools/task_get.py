@@ -1,36 +1,22 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from pydantic import BaseModel, Field
 
 from mewcode.teams.shared_task import evidence_label
 from mewcode.tools.base import Tool, ToolResult
-
-if TYPE_CHECKING:
-    from mewcode.teams.manager import TeamManager
+from mewcode.tools.team_tool import TeamBinding
 
 
 class TaskGetParams(BaseModel):
     task_id: str = Field(description="ID of the shared task to retrieve.")
 
 
-class TaskGetTool(Tool[TaskGetParams]):
+class TaskGetTool(TeamBinding, Tool[TaskGetParams]):
     name = "TaskGet"
     description = "Get details of a shared task by ID, including dependency information."
     params_model = TaskGetParams
     category = "read"
     is_concurrency_safe = True
-
-
-    def __init__(self, team_manager: TeamManager, team_name: str) -> None:
-        self._team_manager = team_manager
-        self._team_name = team_name
-
-
-    def _team(self, params: BaseModel) -> str | ToolResult:
-        return self._team_name
-
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: TaskGetParams = params  # type: ignore[assignment]
@@ -49,6 +35,7 @@ class TaskGetTool(Tool[TaskGetParams]):
         lines = [
             f"Task {task.id}:",
             f"  Title:      {task.title}",
+            f"  Version:    {task.version}",
             f"  Status:     {task.status}",
             f"  Assignee:   {task.assignee or '(unassigned)'}",
             f"  Created by: {task.created_by or '(unknown)'}",

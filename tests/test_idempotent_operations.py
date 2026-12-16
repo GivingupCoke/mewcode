@@ -493,7 +493,8 @@ def _op_message(key: str, to: str = "worker-1") -> Any:
 def test_operation_message_is_delivered_once_even_after_it_was_consumed(tmp_path: Path) -> None:
     mailbox = Mailbox(tmp_path / "mailbox")
     message = _op_message("op-1")
-    mailbox._agent_dir("worker-1").mkdir()
+    with mailbox.db.transaction() as conn:
+        conn.execute("INSERT INTO recipients VALUES('worker-1')")
 
     assert mailbox.delivered("worker-1", message.id) is False
     assert mailbox.write("worker-1", message) is True
@@ -510,6 +511,40 @@ def test_operation_message_is_delivered_once_even_after_it_was_consumed(tmp_path
     assert mailbox.read("worker-1") == []
 
 
+def test_simultaneous_senders_only_publish_one_copy(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    rendezvous = Barrier(2)
+    path = tmp_path / "mailbox"
+    boxes = [Mailbox(path), Mailbox(path)]
+
+    def send(i):
+        msg = _op_message("op-1")
+        rendezvous.wait(timeout=5)
+        msg.timestamp = 1.0 + i
+        return boxes[i].write("worker-1", msg)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(send, (0, 1))) == [False, True]
+    assert len(boxes[0].read("worker-1")) == 1
+
+
+def test_sending_while_receiving_does_not_wait_for_acknowledgement(tmp_path: Path) -> None:
+    inbox = Mailbox(tmp_path / "mailbox")
+    sender = Mailbox(tmp_path / "mailbox")
+    inbox.write("worker-1", _op_message("first"))
+    batch = inbox.consume("worker-1")
+    try:
+        assert not sender.write("worker-1", _op_message("first"))
+        assert sender.write("worker-1", _op_message("next"))
+        assert sender.write("worker-2", _op_message("first", "worker-2"))
+    finally:
+        batch.retry()
+    assert not sender.write("worker-1", _op_message("first"))
+    assert len(inbox.read("worker-1")) == 2
+
+
 def test_ordinary_messages_leave_no_delivery_record(tmp_path: Path) -> None:
     from mewcode.teams.mailbox import create_message
 
@@ -517,7 +552,8 @@ def test_ordinary_messages_leave_no_delivery_record(tmp_path: Path) -> None:
     mailbox.write("worker-1", create_message("lead", "worker-1", "hi"))
     with consume_messages(mailbox, "worker-1") as batch:
         assert len(batch) == 1
-    assert not (tmp_path / "mailbox" / "worker-1" / ".delivered").exists()
+    with mailbox.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT * FROM deliveries").fetchall() == []
 
 
 def test_absence_proves_nothing_without_a_mailbox_directory(tmp_path: Path) -> None:
@@ -586,7 +622,8 @@ async def test_task_create_repeat_with_the_same_key_adds_no_second_task(tmp_path
     assert [t.title for t in store.list_tasks()] == ["实现登录"]
     # The assignment notice went out once.
     assert len(mailbox.read("worker-1")) == 1
-    assert refs.refs[0] == {"team": "alpha", "board": store.current_board_id()}
+    assert refs.refs[0]["team"] == "alpha" and refs.refs[0]["board"] == store.current_board_id()
+    assert refs.refs[0]["digest"]
 
 
 @pytest.mark.asyncio
@@ -603,7 +640,9 @@ async def test_task_create_recovery_reads_the_board(tmp_path: Path) -> None:
     missing = await tool.recover_operation("op-2", ref)
 
     assert found is not None and found.is_error is False
-    assert "created task [1]" in found.content and "worker was notified" in found.content
+    assert "ID: 1" in found.content and "已通知 worker" in found.content
+    legacy = await tool.recover_operation("op-1", {"team": "alpha", "board": ref["board"]})
+    assert "created task [1]" in legacy.content and "worker was notified" in legacy.content
     assert missing is not None and missing.is_error is True and missing.outcome is None
     assert "did not take effect" in missing.content
 
@@ -634,8 +673,8 @@ async def test_send_message_recovery_reports_each_recipient(tmp_path: Path) -> N
     manager, _store, mailbox = _team(tmp_path)
     tool = SendMessageTool(manager, "alpha", "lead", "lead")
     message_id = operation_message_id("op-1", "send")
-    for agent in ("worker-1", "worker-2"):
-        mailbox._agent_dir(agent).mkdir()
+    with mailbox.db.transaction() as conn:
+        conn.executemany("INSERT INTO recipients VALUES(?)", [("worker-1",), ("worker-2",)])
     ref = {"team": "alpha", "message": message_id, "recipients": ["worker-1", "worker-2"]}
 
     none = await tool.recover_operation("op-1", ref)
@@ -830,3 +869,175 @@ async def test_mcp_recovery_query_is_bounded(monkeypatch: pytest.MonkeyPatch) ->
     runtime = SimpleNamespace(permission_checker=None)
     answer = await LangChainRuntimeAgent._ask_receiver(runtime, _Silent(), "op", None)  # type: ignore[arg-type]
     assert answer is None
+
+
+@pytest.mark.asyncio
+async def test_update_replay_after_later_change_preserves_result_and_notifications(tmp_path: Path) -> None:
+    from mewcode.tools.task_update import TaskUpdateParams, TaskUpdateTool
+
+    manager, store, mailbox = _team(tmp_path)
+    task = store.create(title="work")
+    params = TaskUpdateParams(task_id=task.id, assignee="worker", expected_version=1)
+    tool = TaskUpdateTool(manager, "alpha", "lead")
+    refs = _Refs()
+    first = await _as_operation("assign", refs, lambda: tool.execute(params))
+    assert not first.is_error and len(mailbox.read("worker-1")) == 1
+    store.update(task.id, assignee="other", description="later")
+    manager._task_stores["alpha"] = SharedTaskStore(tmp_path / "tasks.json")
+    again = await _as_operation("assign", refs, lambda: tool.execute(params))
+    assert again == first
+    assert store.get(task.id).assignee == "other" and store.get(task.id).version == 3
+    assert len(mailbox.read("worker-1")) == 1
+    mismatch = params.model_copy(update={"description": "different"})
+    assert (await _as_operation("assign", refs, lambda: tool.execute(mismatch))).is_error
+    recovered = await tool.recover_operation("assign", refs.refs[0])
+    assert recovered and not recovered.is_error and first.output in recovered.content
+    store.init_empty()
+    assert await tool.recover_operation("assign", refs.refs[0]) is None
+
+
+@pytest.mark.asyncio
+async def test_interrupted_update_rolls_back_even_after_enqueuing_dependents(tmp_path, monkeypatch):
+    from mewcode.tools.task_update import TaskUpdateParams, TaskUpdateTool
+
+    manager, store, mailbox = _team(tmp_path)
+    task = store.create(title="prerequisite")
+    store.create(title="dependent", blocked_by=[task.id], assignee="worker")
+    params = TaskUpdateParams(task_id=task.id, status="completed")
+    tool = TaskUpdateTool(manager, "alpha", "lead")
+    refs = _Refs()
+    original = manager.release_dependents
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        raise Interrupted
+
+    monkeypatch.setattr(manager, "release_dependents", interrupt)
+    with pytest.raises(Interrupted):
+        await _as_operation("complete", refs, lambda: tool.execute(params))
+    manager._task_stores["alpha"] = SharedTaskStore(tmp_path / "tasks.json")
+    recovered = await tool.recover_operation("complete", refs.refs[0])
+    assert recovered and recovered.is_error and "did not commit" in recovered.content
+    assert store.get(task.id).version == 1
+    assert not mailbox.read("worker-1")
+    monkeypatch.setattr(manager, "release_dependents", original)
+    again = await _as_operation("complete", refs, lambda: tool.execute(params))
+    assert not again.is_error and "version 2" in again.output
+    assert store.get(task.id).version == 2
+    assert len(mailbox.read("worker-1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_task_update_refuses_unjournaled_effect(tmp_path):
+    from mewcode.tools.task_update import TaskUpdateParams, TaskUpdateTool
+
+    manager, store, mailbox = _team(tmp_path)
+    task = store.create(title="work")
+    tool = TaskUpdateTool(manager, "alpha", "lead")
+    def refuse(ref):
+        raise JournalUnavailableError("disk full")
+
+    token = current_operation.set(OperationContext("c", "k", refuse))
+    try:
+        result = await tool.execute(TaskUpdateParams(task_id=task.id, assignee="worker"))
+    finally:
+        current_operation.reset(token)
+    assert result.is_error and store.get(task.id).assignee == ""
+    assert not mailbox.read("worker-1")
+
+
+@pytest.mark.asyncio
+async def test_completing_one_task_notifies_same_worker_for_each_dependent_once(tmp_path):
+    from mewcode.tools.task_update import TaskUpdateParams, TaskUpdateTool
+
+    manager, store, mailbox = _team(tmp_path)
+    parent = store.create(title="prerequisite")
+    for title in ("one", "two"):
+        store.create(title=title, blocked_by=[parent.id], assignee="worker")
+    tool = TaskUpdateTool(manager, "alpha", "lead")
+    params = TaskUpdateParams(task_id=parent.id, status="completed")
+    for _ in range(2):
+        result = await _as_operation("finish", _Refs(), lambda: tool.execute(params))
+        assert not result.is_error
+    messages = mailbox.read("worker-1")
+    assert len({m.id for m in messages}) == len(messages) == 2
+    assert {m.summary for m in messages} == {"task 2 assigned", "task 3 assigned"}
+
+
+def test_concurrent_update_retries_commit_one_version_and_one_notice(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from mewcode.tools.task_update import TaskUpdateParams, TaskUpdateTool
+
+    manager, store, mailbox = _team(tmp_path)
+    task = store.create(title="shared")
+    start = Barrier(2)
+
+    def submit(_):
+        tool = TaskUpdateTool(manager, "alpha", "lead")
+        params = TaskUpdateParams(task_id=task.id, expected_version=1, assignee="worker")
+        start.wait(timeout=5)
+        return asyncio.run(_as_operation("assign", _Refs(), lambda: tool.execute(params)))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, (0, 1)))
+    assert all(not result.is_error for result in results)
+    assert store.get(task.id).version == 2
+    assert len(mailbox.read("worker-1")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["send", "broadcast", "update", "create"])
+async def test_lost_commit_confirmation_is_unknown_and_retry_reads_receipt(tmp_path, monkeypatch, action):
+    from mewcode.tools.task_update import TaskUpdateParams, TaskUpdateTool
+
+    manager, store, mailbox = _team(tmp_path)
+    task = store.create(title="work")
+    if action == "create":
+        tool = TaskCreateTool(manager, "alpha", "lead")
+        params = TaskCreateParams(title="new task")
+    elif action == "update":
+        tool = TaskUpdateTool(manager, "alpha", "lead")
+        params = TaskUpdateParams(task_id=task.id, description="new", expected_version=1)
+    else:
+        tool = SendMessageTool(manager, "alpha", "lead", "lead")
+        params = SendMessageParams(
+            to="*" if action == "broadcast" else "worker", message="work", summary="s"
+        )
+
+    from mewcode.teams.database import CommitError, TeamDatabase
+    from contextlib import contextmanager
+
+    original = TeamDatabase.transaction
+    depth = 0
+
+    @contextmanager
+    def lose_confirmation(db, *, write=True):
+        nonlocal depth
+        depth += 1
+        try:
+            with original(db, write=write) as conn:
+                yield conn
+        finally:
+            depth -= 1
+        if write and not depth:
+            raise CommitError("lost confirmation")
+
+    refs = _Refs()
+    with monkeypatch.context() as patch:
+        patch.setattr(TeamDatabase, "transaction", lose_confirmation)
+        first = await _as_operation("key", refs, lambda: tool.execute_authorized(params))
+        assert first.is_error and first.outcome == "unknown"
+    recovered = await tool.recover_operation("key", refs.refs[0])
+    assert recovered and not recovered.is_error
+    retry = await _as_operation("key", refs, lambda: tool.execute_authorized(params))
+    assert not retry.is_error
+    if action == "create":
+        assert len(store.list_tasks()) == 2
+    elif action == "update":
+        assert store.get(task.id).version == 2
+    else:
+        assert len(mailbox.read("worker-1")) == 1

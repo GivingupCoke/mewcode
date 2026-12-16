@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -8,11 +9,15 @@ from pydantic import BaseModel, Field
 from mewcode.runtime.tool_journal import (
     JournalUnavailableError,
     RecoveredResult,
+    arguments_digest,
     current_idempotency_key,
+    current_retry_ref,
     record_effect_ref,
 )
-from mewcode.teams.shared_task import TaskConflict, describe_overlaps
+from mewcode.teams.database import CommitError
+from mewcode.teams.shared_task import SharedTask, SharedTaskStore, TaskConflict, describe_overlaps
 from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.team_tool import TeamBinding, matches_task_retry
 
 if TYPE_CHECKING:
     from mewcode.teams.manager import TeamManager
@@ -50,7 +55,7 @@ class TaskCreateParams(BaseModel):
     )
 
 
-class TaskCreateTool(Tool[TaskCreateParams]):
+class TaskCreateTool(TeamBinding, Tool[TaskCreateParams]):
     name = "TaskCreate"
     description = (
         "Create a shared task in the team's task board. "
@@ -59,17 +64,11 @@ class TaskCreateTool(Tool[TaskCreateParams]):
     params_model = TaskCreateParams
     category = "command"
     is_concurrency_safe = True
-
+    dispatch_hint = ""
 
     def __init__(self, team_manager: TeamManager, team_name: str, agent_name: str = "") -> None:
-        self._team_manager = team_manager
-        self._team_name = team_name
+        super().__init__(team_manager, team_name)
         self._agent_name = agent_name
-
-
-    def _team(self, params: BaseModel) -> str | ToolResult:
-        return self._team_name
-
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: TaskCreateParams = params  # type: ignore[assignment]
@@ -91,35 +90,62 @@ class TaskCreateTool(Tool[TaskCreateParams]):
             "write_scopes": p.write_scopes,
         }
         key = current_idempotency_key()
-        created = True
+        digest = arguments_digest([team_name, fields])
         try:
             if key:
-                # Which board to ask after a crash; the key lives on the task.
-                record_effect_ref({"team": team_name, "board": store.ensure_board_id()})
-                task, created = store.create_once(key, **fields)
-            else:
-                task = store.create(**fields)
-        except TaskConflict as exc:
+                board = store.current_board_id()
+                original = current_retry_ref()
+                if original and not matches_task_retry(original, team_name, board, digest):
+                    return ToolResult("Cannot verify the original task board or caller. No task created.", True, outcome="unknown")
+                if original == {} and store.find_by_operation(key) is None:
+                    return ToolResult("Cannot verify the original task board.", True, outcome="unknown")
+                record_effect_ref({"team": team_name, "board": board, "digest": digest})
+            with store.db.transaction():
+                if key:
+                    if store.current_board_id() != board:
+                        raise TaskConflict("Task board changed. Read it again with TaskList.")
+                    previous = store.db.result(self.name, key, digest)
+                    if previous is not None:
+                        return ToolResult("This operation had already created the task before; "
+                                          "no new task was added.\n" + previous)
+                    task, created = store.create_once(key, **fields)
+                    if not created:
+                        # The migrated task proves creation, but its current owner may
+                        # have changed. Never reconstruct a notification from it.
+                        return ToolResult(
+                            f"This operation had already created task [{task.id}]. "
+                            "The original result is unavailable. No notification was sent."
+                        )
+                else:
+                    task = store.create(**fields)
+                output = self._report_create(team_name, store, task, key or "")
+                if self.dispatch_hint and p.assignee and p.assignee != self._agent_name:
+                    output += "\n" + self.dispatch_hint
+                if key:
+                    store.db.record_result(self.name, key, digest, output)
+                return ToolResult(output)
+        except (TaskConflict, ValueError) as exc:
             return ToolResult(output=str(exc), is_error=True)
         except JournalUnavailableError as exc:
-            return ToolResult(
-                output=f"Task not created: MewCode could not journal it ({exc}).",
-                is_error=True,
-            )
+            return ToolResult(f"Task not created: MewCode could not journal it ({exc}).", True)
+        except CommitError as exc:
+            return ToolResult(f"Task creation could not be confirmed: {exc}", True, outcome="unknown")
+        except (OSError, sqlite3.Error) as exc:
+            return ToolResult(f"Task creation rolled back: {exc}", True)
+
+    def _report_create(
+        self, team_name: str, store: SharedTaskStore, task: SharedTask, key: str,
+    ) -> str:
         note = self._team_manager.notify_assignment(
             team_name, task, self._agent_name, operation_key=key or ""
         )
 
         output = (
-            "This operation had already created the task before; no new task "
-            "was added.\n"
-            if not created
-            else ""
-        ) + (
             f"Task created:\n"
             f"  ID: {task.id}\n"
             f"  Title: {task.title}\n"
             f"  Status: {task.status}\n"
+            f"  Version: {task.version}\n"
             f"  Assignee: {task.assignee or '(unassigned)'}"
         )
         if task.blocked_by:
@@ -136,7 +162,7 @@ class TaskCreateTool(Tool[TaskCreateParams]):
             )
         if note:
             output += f"\n  {note}"
-        return ToolResult(output=output)
+        return output
 
     async def recover_operation(
         self,
@@ -155,9 +181,17 @@ class TaskCreateTool(Tool[TaskCreateParams]):
         if not isinstance(team_name, str) or not isinstance(board, str) or not board:
             return None
         store = self._team_manager.get_task_store(team_name)
-        if store is None or store.current_board_id() != board:
+        if store is None:
             return None
-        task = store.find_by_operation(idempotency_key)
+        with store.db.transaction(write=False):
+            if store.current_board_id() != board:
+                return None
+            digest = effect_ref.get("digest")
+            if isinstance(digest, str):
+                output = store.db.result(self.name, idempotency_key, digest)
+                if output is not None:
+                    return RecoveredResult(output, False, "TaskCreate · 已恢复创建结果")
+            task = store.find_by_operation(idempotency_key)
         if task is None:
             return RecoveredResult(
                 content=(

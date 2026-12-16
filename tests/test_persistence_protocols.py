@@ -187,7 +187,7 @@ def test_mailbox_ignores_directories_with_message_suffix(tmp_path):
     mailbox = Mailbox(tmp_path / "mailbox")
     mailbox.write("b", create_message("a", "b", "work"))
     directory = tmp_path / "mailbox" / "b" / "bad.json"
-    directory.mkdir()
+    directory.mkdir(parents=True)
     with consume_messages(mailbox, "b") as batch:
         assert [message.content for message in batch] == ["work"]
     assert directory.is_dir()
@@ -209,7 +209,8 @@ def test_mailbox_claim_is_exclusive_and_failed_processing_requeues(tmp_path):
     with consume_messages(second, "b") as batch:
         assert len(batch) == 1
     assert first.read("b") == []
-    assert list((tmp_path / "mailbox" / "b").rglob("*.json")) == []
+    with first.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT count(*) FROM messages").fetchone() == (0,)
 
 
 def _hold_mailbox_claim(path, ready):
@@ -257,16 +258,17 @@ def test_failed_mailbox_claim_returns_previously_claimed_messages(tmp_path, monk
         message = module.create_message("a", "b", content)
         message.timestamp = timestamp
         mailbox.write("b", message)
-    original = module.secure_move
+    original = module.MailboxMessage.from_dict
 
-    def fail_second(source, destination, **kwargs):
-        if Path(source).name.startswith("2.000000_"):
+    def fail_second(data):
+        if data["content"] == "second":
             raise PermissionError("claim failed")
-        return original(source, destination, **kwargs)
+        return original(data)
 
-    monkeypatch.setattr(module, "secure_move", fail_second)
+    monkeypatch.setattr(module.MailboxMessage, "from_dict", staticmethod(fail_second))
     with pytest.raises(PermissionError, match="claim failed"):
         mailbox.consume("b")
+    monkeypatch.setattr(module.MailboxMessage, "from_dict", original)
     assert [message.content for message in mailbox.read("b")] == ["first", "second"]
 
 
@@ -326,7 +328,7 @@ def test_path_lock_survives_target_replacement(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 @pytest.mark.parametrize("kind", ["mcp", "tasks"])
-def test_existing_sidecar_permissions_are_repaired(tmp_path, kind):
+def test_existing_state_permissions_are_repaired(tmp_path, kind):
     if kind == "mcp":
         from mewcode.permissions.mcp_policy import MCPStateStore
         store = MCPStateStore(path=tmp_path / "state.yaml")
@@ -338,9 +340,9 @@ def test_existing_sidecar_permissions_are_repaired(tmp_path, kind):
     else:
         from mewcode.teams.shared_task import SharedTaskStore
         store = SharedTaskStore(tmp_path / "tasks.json")
-        store._lock_path.chmod(0o644)
+        store.db.path.chmod(0o644)
         store.list_tasks()
-        assert stat.S_IMODE(store._lock_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(store.db.path.stat().st_mode) == 0o600
 
 
 def _append_writer(path, home, value, start):

@@ -1747,10 +1747,9 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
         call_id = str(request.tool_call["id"])
         operation_id = str(prepared.get("internal_call_id") or call_id)
         arguments = dict(prepared.get("arguments", {}))
-        idempotency_key = (
-            _repeated_idempotency_key(self.permission_checker, tool, arguments)
-            or operation_id
-        )
+        repeated = _repeated_idempotency_key(self.permission_checker, tool, arguments)
+        idempotency_key = repeated or operation_id
+        retry_ref: Mapping[str, Any] | None = {} if repeated else None
         journal: ToolJournal | None = None
         if self.tool_journal_provider is not None:
             try:
@@ -1759,7 +1758,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
                 return self._journal_unavailable(request, exc)
         if journal is None:
             return _RunningOperation(
-                None, OperationContext(operation_id, idempotency_key, _ignore_ref)
+                None, OperationContext(operation_id, idempotency_key, _ignore_ref, retry_ref)
             )
         pre_state = None
         if effect == "file":
@@ -1776,6 +1775,8 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             idempotency_key=idempotency_key,
         )
         try:
+            if repeated and tool.name in {"TaskCreate", "TaskUpdate", "SendMessage"}:
+                retry_ref = journal.retry_reference(intent)
             existing = journal.begin(intent)
         except (JournalUnavailableError, OSError) as exc:
             return self._journal_unavailable(request, exc)
@@ -1802,7 +1803,7 @@ class MewCodeToolExecutionMiddleware(AgentMiddleware[MewCodeState, None]):
             journal.set_effect_ref(operation_id, ref)
 
         return _RunningOperation(
-            journal, OperationContext(operation_id, idempotency_key, record_ref)
+            journal, OperationContext(operation_id, idempotency_key, record_ref, retry_ref)
         )
 
     def _journal_unavailable(
@@ -2651,13 +2652,13 @@ class MewCodeSecureToolNode:
         operation = None
         key = None
         if effect_kind(prepared.tool) is not None:
-            key = (
-                _repeated_idempotency_key(
-                    self.permission_checker, prepared.tool, prepared.call.arguments
-                )
-                or prepared.call.tool_call_id
+            repeated = _repeated_idempotency_key(
+                self.permission_checker, prepared.tool, prepared.call.arguments
             )
-            operation = OperationContext(prepared.call.tool_call_id, key, _ignore_ref)
+            key = repeated or prepared.call.tool_call_id
+            operation = OperationContext(
+                prepared.call.tool_call_id, key, _ignore_ref, {} if repeated else None
+            )
         call_token = current_tool_call_id.set(prepared.call.tool_call_id)
         operation_token = current_operation.set(operation)
         try:

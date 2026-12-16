@@ -11,6 +11,7 @@ from mewcode.locking import DEFAULT_LOCK_TIMEOUT, SidecarLock, state_ownership_l
 
 from mewcode.path_security import ensure_no_link_components, ensure_secure_directory
 from mewcode.teams.backend_detect import detect_backend
+from mewcode.teams.database import DATABASE_NAME, TeamDatabase
 from mewcode.teams.mailbox import (
     Mailbox,
     MailboxMessage,
@@ -135,7 +136,7 @@ class TeamManager:
         self, slug: str, team_dir: Path, ownership: SidecarLock,
         lead_agent_id: str, description: str, backend: BackendType,
     ) -> AgentTeam:
-        ensure_secure_directory(team_dir, root=Path.home())
+        ensure_secure_directory(team_dir, root=Path.home(), durable=True)
 
         config_path = str(team_dir / "config.json")
         team = AgentTeam(
@@ -147,20 +148,18 @@ class TeamManager:
         )
         team.save()
 
-        task_store = SharedTaskStore(team_dir / "tasks.json")
-        task_store.init_empty()
-
-        mailbox_dir = team_dir / "mailbox"
-        ensure_secure_directory(mailbox_dir, root=Path.home())
-        mailbox = Mailbox(mailbox_dir)
-
+        db = TeamDatabase(team_dir / DATABASE_NAME)
         self._teams[slug] = team
-        self._task_stores[slug] = task_store
-        self._mailboxes[slug] = mailbox
+        self._task_stores[slug] = SharedTaskStore(db)
+        self._mailboxes[slug] = Mailbox(db)
         self._ownerships[slug] = ownership
 
         log.info("Created team '%s' at %s (backend=%s)", slug, team_dir, backend.value)
         return team
+
+    def loaded_team(self, name: str) -> AgentTeam | None:
+        """Look up a team without loading it or acquiring ownership."""
+        return self._teams.get(name)
 
     def get_team(
         self, name: str, *, recover_orphans: bool = True
@@ -178,6 +177,9 @@ class TeamManager:
                     raise TeamError(f"Team '{name}' is owned by another manager") from error
             try:
                 team = AgentTeam.load(str(config_path), ownership=ownership)
+                # Pin the storage generation when joining, even before the first tool call.
+                if name not in self._task_stores:
+                    self._open_storage(name)
             except BaseException:
                 if ownership is not None:
                     ownership.close()
@@ -211,27 +213,22 @@ class TeamManager:
         if team._ownership is not None:
             team._ownership.assert_owned()
 
+    def _open_storage(self, team_name: str) -> None:
+        root = resolve_team_dir(team_name)
+        if any((root / name).exists() for name in (DATABASE_NAME, "tasks.json", "mailbox")):
+            db = TeamDatabase(root / DATABASE_NAME)
+            self._task_stores[team_name] = SharedTaskStore(db)
+            self._mailboxes[team_name] = Mailbox(db)
+
     def get_task_store(self, team_name: str) -> SharedTaskStore | None:
-        if team_name in self._task_stores:
-            return self._task_stores[team_name]
-        team_dir = resolve_team_dir(team_name)
-        tasks_path = team_dir / "tasks.json"
-        if tasks_path.exists():
-            store = SharedTaskStore(tasks_path)
-            self._task_stores[team_name] = store
-            return store
-        return None
+        if team_name not in self._task_stores:
+            self._open_storage(team_name)
+        return self._task_stores.get(team_name)
 
     def get_mailbox(self, team_name: str) -> Mailbox | None:
-        if team_name in self._mailboxes:
-            return self._mailboxes[team_name]
-        team_dir = resolve_team_dir(team_name)
-        mailbox_dir = team_dir / "mailbox"
-        if mailbox_dir.exists():
-            mailbox = Mailbox(mailbox_dir)
-            self._mailboxes[team_name] = mailbox
-            return mailbox
-        return None
+        if team_name not in self._mailboxes:
+            self._open_storage(team_name)
+        return self._mailboxes.get(team_name)
 
     def resolve_recipient(self, team_name: str, name_or_id: str) -> str | None:
         """Resolve a recipient without consulting identities from other teams."""
@@ -315,11 +312,11 @@ class TeamManager:
                 operation_key=operation_key,
             ),
         )
-        self.wake_member(member.agent_id)
+        mailbox.db.after_commit(lambda: self.wake_member(member.agent_id))
         return f"已通知 {assignee}。"
 
     def notify_reassigned_away(
-        self, team_name: str, task: SharedTask, former: str, by: str
+        self, team_name: str, task: SharedTask, former: str, by: str, *, operation_key: str = ""
     ) -> str:
         """Tell the former owner of a running task that it was moved and to stop.
 
@@ -343,13 +340,18 @@ class TeamManager:
                     "如果已经改过文件，回复说明改了哪些。"
                 ),
                 summary=f"task {task.id} reassigned",
+                message_id=(
+                    operation_message_id(operation_key, "reassigned", member.agent_id)
+                    if operation_key else None
+                ),
+                operation_key=operation_key,
             ),
         )
-        self.wake_member(member.agent_id)
+        mailbox.db.after_commit(lambda: self.wake_member(member.agent_id))
         return f"已通知原负责人 {member.name} 停止该任务。"
 
     def release_dependents(
-        self, team_name: str, task_id: str, by: str
+        self, team_name: str, task_id: str, by: str, *, operation_key: str = ""
     ) -> list[tuple[SharedTask, str]]:
         """After ``task_id`` completes, wake the owners of tasks it unblocked.
 
@@ -359,7 +361,12 @@ class TeamManager:
         if store is None:
             return []
         return [
-            (task, self.notify_assignment(team_name, task, by))
+            (task, self.notify_assignment(
+                team_name, task, by,
+                # One completion can release several tasks for the same recipient.
+                operation_key=operation_message_id(operation_key, "release", task.id)
+                if operation_key else "",
+            ))
             for task in store.released_by(task_id)
         ]
 
@@ -766,6 +773,8 @@ class TeamManager:
             ownership.close()
         self._ownerships.clear()
         self._teams.clear()
+        self._task_stores.clear()
+        self._mailboxes.clear()
 
     def get_team_for_teammate(self, agent_id: str) -> str | None:
         if agent_id in self._teammate_team_map:

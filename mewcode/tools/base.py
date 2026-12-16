@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel
 
+from mewcode.path_security import UnconfirmedWriteError
+
 if TYPE_CHECKING:
     from mewcode.runtime.tool_journal import RecoveredResult
     from mewcode.sandbox import SandboxPolicy
@@ -287,7 +289,14 @@ class Tool(ABC, Generic[ParamsT]):
         context: ToolExecutionContext | None = None,
     ) -> ToolResult:
         del context
-        return await self.execute(params)
+        try:
+            return await self.execute(params)
+        except UnconfirmedWriteError as exc:
+            # A failed durability confirmation can follow a visible write.
+            return ToolResult(
+                f"Tool result could not be confirmed: {exc}", is_error=True,
+                outcome=None if self.is_read_only else "unknown",
+            )
 
     async def recover_operation(
         self,

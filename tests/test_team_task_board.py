@@ -352,3 +352,57 @@ def test_reassigning_a_running_task_tells_the_former_owner_to_stop(tmp_path: Pat
     assert not result.is_error
     messages = mailbox.read("worker-1")
     assert any("停止" in m.content and "[1]" in m.content for m in messages)
+
+
+def test_legacy_board_versions_track_claims_updates_and_failures(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.json"
+    path.write_text('{"next_id": 2, "tasks": [{"id": "1", "title": "old"}]}', encoding="utf-8")
+    store = SharedTaskStore(path)
+    assert store.get("1").version == 1
+    assert store.claim("1", "worker").version == 2
+    assert store.claim("1", "worker").version == 2
+    assert store.fail_assigned({"worker"}, "timeout")[0].version == 3
+    assert store.update("1", description="edited").version == 4
+    assert SharedTaskStore(path).get("1").version == 4
+
+
+def test_update_rejects_stale_version_but_keeps_old_calls_working(tmp_path: Path) -> None:
+    store, manager = _tools(tmp_path, "lead")
+    task = store.create(title="shared")
+    tool = TaskUpdateTool(manager, "alpha", "lead")
+    shown = asyncio.run(TaskGetTool(manager, "alpha").execute(TaskGetParams(task_id=task.id)))
+    listed = asyncio.run(TaskListTool(manager, "alpha").execute(TaskListParams()))
+    assert "Version:" in shown.output and "version 1" in listed.output
+    store.update(task.id, description="newer")
+    stale = asyncio.run(tool.execute(TaskUpdateParams(
+        task_id=task.id, expected_version=1, description="stale",
+    )))
+    assert stale.is_error and "TaskGet" in stale.output
+    assert store.get(task.id).description == "newer"
+    assert not asyncio.run(tool.execute(TaskUpdateParams(
+        task_id=task.id, expected_version=2, description="fresh",
+    ))).is_error
+    assert not asyncio.run(tool.execute(TaskUpdateParams(task_id=task.id, status="pending"))).is_error
+
+
+def test_two_writers_using_one_version_have_one_winner(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "tasks.json"
+    store = SharedTaskStore(path)
+    task = store.create(title="shared")
+    start = Barrier(2)
+
+    def write(value):
+        other = SharedTaskStore(path)
+        start.wait(timeout=5)
+        try:
+            other.update(task.id, description=value, expected_version=1)
+        except TaskConflict:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(write, ("one", "two"))) == [False, True]
+    assert store.get(task.id).version == 2

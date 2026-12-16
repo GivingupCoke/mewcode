@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from mewcode.teams.shared_task import TaskConflict
 from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.team_tool import TeamBinding
 
 if TYPE_CHECKING:
     from mewcode.teams.manager import TeamManager
@@ -15,7 +16,7 @@ class TaskClaimParams(BaseModel):
     task_id: str = Field(description="ID of the shared task to take on.")
 
 
-class TaskClaimTool(Tool[TaskClaimParams]):
+class TaskClaimTool(TeamBinding, Tool[TaskClaimParams]):
     name = "TaskClaim"
     description = (
         "Claim a shared task for yourself before working on it: it becomes "
@@ -32,22 +33,24 @@ class TaskClaimTool(Tool[TaskClaimParams]):
     is_concurrency_safe = True
 
     def __init__(self, team_manager: TeamManager, team_name: str, agent_name: str) -> None:
-        self._team_manager = team_manager
-        self._team_name = team_name
+        super().__init__(team_manager, team_name)
         self._agent_name = agent_name
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: TaskClaimParams = params  # type: ignore[assignment]
-        store = self._team_manager.get_task_store(self._team_name)
+        team_name = self._team(p)
+        if isinstance(team_name, ToolResult):
+            return team_name
+        store = self._team_manager.get_task_store(team_name)
         if store is None:
-            return ToolResult(output=f"Task store not found for team '{self._team_name}'", is_error=True)
+            return ToolResult(output=f"Task store not found for team '{team_name}'", is_error=True)
         try:
             task = store.claim(p.task_id, self._agent_name)
-        except TaskConflict as exc:
+        except (TaskConflict, OSError) as exc:
             return ToolResult(output=str(exc), is_error=True)
         if task is None:
             return ToolResult(output=f"Task '{p.task_id}' not found", is_error=True)
-        output = f"Task {task.id} claimed: {task.title} (in_progress, assignee {task.assignee})"
+        output = f"Task {task.id} claimed: {task.title} (in_progress, assignee {task.assignee}) (version {task.version})"
         if task.handoff_from:
             output += (
                 f"\n这个任务之前由 {task.handoff_from} 负责，失败原因：{task.handoff_error or '（未写明）'}。"

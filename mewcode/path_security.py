@@ -83,7 +83,7 @@ def ensure_no_link_components(
     return anchor / relative
 
 
-def _open_directory_fd(path: Path, root: Path) -> int:
+def open_directory_fd(path: Path, root: Path) -> int:
     """Open *path* beneath *root*, rejecting links in every component."""
 
     anchor, relative = _relative_path(path, root)
@@ -115,18 +115,54 @@ def _open_directory_fd(path: Path, root: Path) -> int:
         raise
 
 
+class UnconfirmedWriteError(OSError):
+    """A durable write may have taken effect before confirmation failed."""
+
+
+class DirectorySyncError(UnconfirmedWriteError):
+    """A directory entry may be visible even though its durability is unknown."""
+
+
+def _sync_directory_fd(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        # Do not let callers mistake a sync error for a failed lookup or rename.
+        raise DirectorySyncError(f"could not persist directory changes: {exc}") from exc
+
+
+def sync_directory(path: str | Path, *, root: str | Path) -> None:
+    """Confirm a previously published entry before relying on it during recovery."""
+    if os.name == "nt":
+        return
+    try:
+        fd = open_directory_fd(absolute_path(path), absolute_path(root))
+    except OSError as exc:
+        raise DirectorySyncError(f"could not reopen directory for sync: {exc}") from exc
+    try:
+        _sync_directory_fd(fd)
+    finally:
+        os.close(fd)
+
+
 def ensure_secure_directory(
     path: str | Path,
     *,
     root: str | Path,
     mode: int = 0o700,
+    durable: bool = False,
 ) -> Path:
-    """Create a managed directory while rejecting link-like components."""
+    """Create managed directories, optionally syncing each new POSIX entry."""
 
     anchor, relative = _relative_path(path, root)
     if is_link_like(anchor):
         _raise_link(anchor)
-    anchor.mkdir(parents=True, exist_ok=True)
+    if durable and os.name != "nt" and not anchor.exists():
+        # A standalone board or mailbox may also need to create its root.
+        existing = next(parent for parent in anchor.parents if parent.exists())
+        ensure_secure_directory(anchor, root=existing, durable=True)
+    else:
+        anchor.mkdir(parents=True, exist_ok=True)
 
     if os.name == "nt":
         current = anchor
@@ -147,6 +183,9 @@ def ensure_secure_directory(
                 os.mkdir(part, mode=mode, dir_fd=current_fd)
             except FileExistsError:
                 pass
+            else:
+                if durable:
+                    _sync_directory_fd(current_fd)
             try:
                 next_fd = os.open(
                     part,
@@ -187,7 +226,7 @@ def secure_read_bytes(
     if os.name == "nt":
         descriptor = os.open(candidate, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     else:
-        parent_fd = _open_directory_fd(candidate.parent, anchor)
+        parent_fd = open_directory_fd(candidate.parent, anchor)
         try:
             descriptor = os.open(
                 candidate.name,
@@ -242,14 +281,15 @@ def secure_atomic_write_text(
     root: str | Path,
     mode: int = 0o600,
     overwrite: bool = True,
+    durable: bool = False,
 ) -> None:
-    """Publish a complete managed file, optionally refusing existing names."""
+    """Publish a complete file. Durable POSIX writes also sync the parent entry."""
 
     anchor, relative = _relative_path(path, root)
     if not relative.parts:
         raise IsADirectoryError(anchor)
     candidate = anchor / relative
-    ensure_secure_directory(candidate.parent, root=anchor)
+    ensure_secure_directory(candidate.parent, root=anchor, durable=durable)
     if is_link_like(candidate):
         _raise_link(candidate)
 
@@ -291,15 +331,26 @@ def secure_atomic_write_text(
             temporary.unlink(missing_ok=True)
         return
 
-    parent_fd = _open_directory_fd(candidate.parent, anchor)
-    temporary_name = f".{candidate.name}.{secrets.token_hex(8)}.tmp"
+    parent_fd = open_directory_fd(candidate.parent, anchor)
     try:
-        descriptor = os.open(
-            temporary_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            mode,
-            dir_fd=parent_fd,
-        )
+        _publish_text(parent_fd, candidate, anchor, content, mode, overwrite)
+        if durable:
+            _sync_directory_fd(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _publish_text(
+    parent_fd: int, candidate: Path, anchor: Path, content: str, mode: int, overwrite: bool
+) -> None:
+    temporary_name = f".{candidate.name}.{secrets.token_hex(8)}.tmp"
+    descriptor = os.open(
+        temporary_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        mode,
+        dir_fd=parent_fd,
+    )
+    try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
@@ -329,7 +380,6 @@ def secure_atomic_write_text(
             os.unlink(temporary_name, dir_fd=parent_fd)
         except FileNotFoundError:
             pass
-        os.close(parent_fd)
 
 
 def secure_append_text(
@@ -366,7 +416,7 @@ def _secure_append_text(
     if os.name == "nt":
         descriptor = os.open(candidate, flags, mode)
     else:
-        parent_fd = _open_directory_fd(candidate.parent, anchor)
+        parent_fd = open_directory_fd(candidate.parent, anchor)
         try:
             descriptor = os.open(candidate.name, flags, mode, dir_fd=parent_fd)
         finally:
@@ -414,7 +464,7 @@ def secure_open_append_text(
     if os.name == "nt":
         descriptor = os.open(candidate, flags, mode)
     else:
-        parent_fd = _open_directory_fd(candidate.parent, anchor)
+        parent_fd = open_directory_fd(candidate.parent, anchor)
         try:
             descriptor = os.open(candidate.name, flags, mode, dir_fd=parent_fd)
         finally:
@@ -439,7 +489,7 @@ def secure_open_append_text(
 
 def secure_move(
     source: str | Path, destination: str | Path, *, root: str | Path,
-    exclusive: bool = False,
+    exclusive: bool = False, durable: bool = False,
 ) -> None:
     """Move within a managed root; exclusive publication never replaces a name.
 
@@ -455,23 +505,33 @@ def secure_move(
     if os.name == "nt":
         os.rename(origin, target)
         return
-    source_fd = _open_directory_fd(origin.parent, anchor)
+    source_fd = open_directory_fd(origin.parent, anchor)
     try:
-        target_fd = _open_directory_fd(target.parent, anchor)
+        target_fd = open_directory_fd(target.parent, anchor)
         try:
             if exclusive:
                 os.link(origin.name, target.name, src_dir_fd=source_fd,
                         dst_dir_fd=target_fd, follow_symlinks=False)
+                # Preserve the old name until the new one is durable. Recovery
+                # handles both names existing after an interrupted return.
+                if durable:
+                    _sync_directory_fd(target_fd)
                 os.unlink(origin.name, dir_fd=source_fd)
             else:
                 os.rename(origin.name, target.name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+                if durable and origin.parent != target.parent:
+                    _sync_directory_fd(target_fd)
+            if durable:
+                _sync_directory_fd(source_fd)
         finally:
             os.close(target_fd)
     finally:
         os.close(source_fd)
 
 
-def secure_unlink(path: str | Path, *, root: str | Path) -> bool:
+def secure_unlink(
+    path: str | Path, *, root: str | Path, durable: bool = False
+) -> bool:
     """Unlink one managed entry using its verified parent directory."""
 
     anchor, relative = _relative_path(path, root)
@@ -485,12 +545,14 @@ def secure_unlink(path: str | Path, *, root: str | Path) -> bool:
         except FileNotFoundError:
             return False
         return True
-    parent_fd = _open_directory_fd(candidate.parent, anchor)
+    parent_fd = open_directory_fd(candidate.parent, anchor)
     try:
         try:
             os.unlink(candidate.name, dir_fd=parent_fd)
         except FileNotFoundError:
             return False
+        if durable:
+            _sync_directory_fd(parent_fd)
         return True
     finally:
         os.close(parent_fd)

@@ -97,6 +97,9 @@ class OperationContext:
     # JournalUnavailableError when that cannot be recorded, and the tool must
     # then not make the change.
     record_ref: Callable[[Mapping[str, Any]], None]
+    # None for a fresh call. An empty mapping marks a confirmed retry for
+    # which the original destination could not be established.
+    retry_ref: Mapping[str, Any] | None = None
 
 
 current_operation: ContextVar[OperationContext | None] = ContextVar(
@@ -107,6 +110,11 @@ current_operation: ContextVar[OperationContext | None] = ContextVar(
 def current_idempotency_key() -> str | None:
     operation = current_operation.get()
     return operation.idempotency_key if operation is not None else None
+
+
+def current_retry_ref() -> Mapping[str, Any] | None:
+    operation = current_operation.get()
+    return operation.retry_ref if operation is not None else None
 
 
 def record_effect_ref(ref: Mapping[str, Any]) -> None:
@@ -463,6 +471,18 @@ class ToolJournal:
             ).fetchone()
         return _record(row) if row else None
 
+    def retry_reference(self, intent: OperationIntent) -> Mapping[str, Any]:
+        """Recover the first destination, never a later retry's resolved targets."""
+        try:
+            original = self.get(intent.idempotency_key)
+        except sqlite3.Error as exc:
+            raise JournalUnavailableError(str(exc)) from exc
+        if (original is None or original.tool_name != intent.tool_name
+                or original.arguments_digest != intent.arguments_digest
+                or original.key != intent.idempotency_key):
+            return {}
+        return original.effect_ref or {}
+
     def latest_for_call(self, tool_call_id: str) -> JournalRecord | None:
         with self._lock:
             row = self._connection.execute(
@@ -663,6 +683,7 @@ __all__ = [
     "capture_file_state",
     "current_idempotency_key",
     "current_operation",
+    "current_retry_ref",
     "derived_id",
     "effect_kind",
     "not_run_result",

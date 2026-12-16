@@ -1,23 +1,26 @@
 from __future__ import annotations
 
-import logging
+import sqlite3
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from mewcode.teams.database import CommitError
 from mewcode.runtime.tool_journal import (
     JournalUnavailableError,
     RecoveredResult,
+    arguments_digest,
     current_idempotency_key,
+    current_retry_ref,
     record_effect_ref,
 )
 from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.team_tool import TeamBinding
 
 if TYPE_CHECKING:
+    from mewcode.teams.mailbox import Mailbox, MailboxMessage
     from mewcode.teams.manager import TeamManager
-
-log = logging.getLogger(__name__)
 
 
 class SendMessageParams(BaseModel):
@@ -53,7 +56,7 @@ class SendMessageParams(BaseModel):
 VALID_MESSAGE_TYPES = {"text", "shutdown_request", "shutdown_response"}
 
 
-class SendMessageTool(Tool[SendMessageParams]):
+class SendMessageTool(TeamBinding, Tool[SendMessageParams]):
     name = "SendMessage"
     description = (
         "Send a message to a teammate by name or agent ID. "
@@ -65,7 +68,6 @@ class SendMessageTool(Tool[SendMessageParams]):
     category = "command"
     is_concurrency_safe = True
 
-
     def __init__(
         self,
         team_manager: TeamManager,
@@ -73,18 +75,12 @@ class SendMessageTool(Tool[SendMessageParams]):
         from_agent_id: str,
         from_agent_name: str = "",
     ) -> None:
-        self._team_manager = team_manager
-        self._team_name = team_name
+        super().__init__(team_manager, team_name)
         self._from_agent_id = from_agent_id
         self._from_agent_name = from_agent_name
 
-
-    def _team(self, params: BaseModel) -> str | ToolResult:
-        return self._team_name
-
     def _sender(self, team: Any) -> tuple[str, str]:
         return self._from_agent_id, self._from_agent_name
-
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: SendMessageParams = params  # type: ignore[assignment]
@@ -104,9 +100,13 @@ class SendMessageTool(Tool[SendMessageParams]):
         manager = getattr(self, "_task_manager", None)
         background = manager.resolve(p.to) if manager is not None else None
         selected_team = self._team(p)
+        if self._team_name and isinstance(selected_team, ToolResult):
+            return selected_team
         teammate = (self._team_manager.resolve_recipient(selected_team, p.to)
                     if isinstance(selected_team, str) else None)
         if background is not None and not background.agent.team_name and teammate is None:
+            if current_retry_ref() is not None:
+                return _uncertain_delivery()
             if p.message_type != "text":
                 return ToolResult("Background agents accept text messages; use TaskStop to interrupt.", is_error=True)
             try:
@@ -117,7 +117,7 @@ class SendMessageTool(Tool[SendMessageParams]):
 
         from mewcode.teams.mailbox import create_message
 
-        team_name = self._team(p)
+        team_name = selected_team
         if isinstance(team_name, ToolResult):
             return team_name
         team = self._team_manager.get_team(team_name)
@@ -143,6 +143,9 @@ class SendMessageTool(Tool[SendMessageParams]):
             operation_key=key or "",
         )
 
+        # A completed operation remains successful if the recipient later went
+        # offline. Check the receipt before rejecting a new delivery.
+        unavailable = ""
         if p.to == "*":
             member_ids = [
                 m.agent_id for m in team.members
@@ -150,74 +153,93 @@ class SendMessageTool(Tool[SendMessageParams]):
             ]
             if team.lead_agent_id != from_agent_id:
                 member_ids.append(team.lead_agent_id)
-            failed = self._record_deliveries(team_name, msg, member_ids)
-            if failed is not None:
-                return failed
-            fresh = [aid for aid in member_ids if mailbox.write(aid, msg)]
-            self._wake_pane_members(team, member_ids)
-            return ToolResult(
-                output=f"Message broadcast to {len(member_ids)} teammates."
-                + _repeat_note(len(member_ids) - len(fresh))
-            )
+        else:
+            target_id = self._team_manager.resolve_recipient(team_name, p.to)
+            member_ids = [target_id] if target_id is not None else []
+            if target_id is None:
+                unavailable = f"Cannot resolve recipient '{p.to}'. Check the name or agent ID."
+            else:
+                member = team.get_member(target_id)
+                if member is not None and not member.is_reachable:
+                    unavailable = f"Cannot send message to '{p.to}': teammate is {member.state.value}."
 
-        target_id = self._team_manager.resolve_recipient(team_name, p.to)
-        if target_id is None:
-            return ToolResult(
-                output=f"Cannot resolve recipient '{p.to}'. Check the name or agent ID.",
-                is_error=True,
-            )
-
-        member = team.get_member(target_id)
-        if member is not None and not member.is_reachable:
-            return ToolResult(
-                output=(
-                    f"Cannot send message to '{p.to}': teammate is "
-                    f"{member.state.value}."
-                ),
-                is_error=True,
-            )
-
-        failed = self._record_deliveries(team_name, msg, [target_id])
-        if failed is not None:
-            return failed
-        fresh = mailbox.write(target_id, msg)
-        self._wake_pane(target_id)
-
-        return ToolResult(
-            output=f"Message sent to '{p.to}'." + _repeat_note(0 if fresh else 1)
-        )
-
-    def _record_deliveries(
-        self, team_name: str, message: Any, recipients: list[str]
-    ) -> ToolResult | None:
-        """Journal where an operation message goes before any copy is written."""
-
-        if not message.operation_key:
-            return None
+        digest = arguments_digest([team_name, from_agent_id, p.model_dump()])
         try:
-            record_effect_ref(
-                {"team": team_name, "message": message.id, "recipients": recipients}
-            )
+            with mailbox.db.transaction():
+                if key:
+                    targets = self._delivery_targets(mailbox, team_name, msg, digest, member_ids, unavailable)
+                    if isinstance(targets, ToolResult):
+                        return targets
+                    member_ids = targets
+                elif unavailable:
+                    return ToolResult(unavailable, True)
+                sent = [recipient for recipient in member_ids if mailbox.write(recipient, msg)]
+                output = (
+                    f"Message broadcast to {len(member_ids)} teammates."
+                    if p.to == "*" else f"Message sent to '{p.to}'."
+                ) + _repeat_note(len(member_ids) - len(sent))
+                if key:
+                    mailbox.db.record_result(self.name, key, digest, output)
+                for recipient in sent:
+                    mailbox.db.after_commit(lambda agent=recipient: self._team_manager.wake_member(agent))
         except JournalUnavailableError as exc:
-            return ToolResult(
-                output=f"Message not sent: MewCode could not journal it ({exc}).",
-                is_error=True,
-            )
-        return None
+            return ToolResult(f"Message not sent: MewCode could not journal it ({exc}).", True)
+        except CommitError as exc:
+            return ToolResult(f"Message delivery not confirmed: {exc}", True, outcome="unknown")
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return ToolResult(f"Message delivery failed: {exc}", True)
+        return ToolResult(output)
+
+    def _delivery_targets(
+        self, mailbox: Mailbox, team_name: str, msg: MailboxMessage,
+        digest: str, member_ids: list[str], unavailable: str,
+    ) -> list[str] | ToolResult:
+        """Resolve the original recipients within the same transaction as delivery."""
+        board = mailbox.db.board_id()
+        original = current_retry_ref()
+        delivered = mailbox.delivery_recipients(msg.id)
+        if original:
+            if (original.get("team") != team_name
+                    or original.get("message") != msg.id
+                    or original.get("board", board) != board
+                    or original.get("digest", digest) != digest):
+                return _uncertain_delivery()
+            targets = original.get("recipients")
+            if not isinstance(targets, list) or not all(isinstance(r, str) for r in targets):
+                return _uncertain_delivery()
+        elif delivered or original is not None:
+            # Individual receipts prove only a lower bound on the original roster.
+            targets = sorted(delivered)
+        else:
+            targets = member_ids
+        record_effect_ref({
+            "team": team_name, "message": msg.id, "recipients": targets,
+            "board": board, "digest": digest,
+            "prior_delivery": bool(delivered or original is not None),
+        })
+        previous = mailbox.db.result(self.name, msg.operation_key, digest)
+        if previous is not None:
+            return ToolResult(previous + " Earlier recipients did not get it twice.")
+        if original is not None or delivered:
+            if not original or not delivered.issubset(targets):
+                return _uncertain_delivery()
+            # Pre-SQLite senders recorded no board. Require evidence
+            # linking their message to this team before filling gaps.
+            if "board" not in original and not delivered:
+                return _uncertain_delivery()
+            missing = set(targets) - delivered
+            if missing and (unavailable or not missing.issubset(member_ids)):
+                return _uncertain_delivery()
+            return targets
+        return ToolResult(unavailable, True) if unavailable else member_ids
 
     async def recover_operation(
         self,
         idempotency_key: str,
         effect_ref: Mapping[str, Any] | None,
     ) -> RecoveredResult | None:
-        """Check each recipient's mailbox for the interrupted call's message.
+        """Read a committed result, or check each delivery for a legacy call."""
 
-        The recipients were journaled before the first copy was written, and a
-        mailbox keeps a record of consumed operation messages, so each copy
-        is either found or provably missing.
-        """
-
-        del idempotency_key
         if not effect_ref:
             return None
         team_name = effect_ref.get("team")
@@ -233,6 +255,19 @@ class SendMessageTool(Tool[SendMessageParams]):
         mailbox = self._team_manager.get_mailbox(team_name)
         if mailbox is None:
             return None
+        board, digest = effect_ref.get("board"), effect_ref.get("digest")
+        if isinstance(board, str) and isinstance(digest, str):
+            with mailbox.db.transaction(write=False):
+                if mailbox.db.board_id() != board:
+                    return None
+                output = mailbox.db.result(self.name, idempotency_key, digest)
+                if output is not None:
+                    return RecoveredResult(output, False, "SendMessage · 已恢复投递结果")
+                if effect_ref.get("prior_delivery"):
+                    return None
+                return RecoveredResult("Message delivery did not commit. It was not sent again.",
+                                       True, "SendMessage · 未提交，未重试")
+        # Legacy senders could publish only part of a broadcast.
         found: dict[str, bool | None] = {}
         for recipient in recipients:
             try:
@@ -283,19 +318,12 @@ class SendMessageTool(Tool[SendMessageParams]):
         )
 
 
-    def _wake_pane(self, agent_id: str) -> None:
-        pane_id = self._team_manager.get_pane_id(agent_id)
-        if pane_id is None:
-            return
-        try:
-            from mewcode.teams.spawn_tmux import send_keys_to_pane
-            send_keys_to_pane(pane_id, "")
-        except Exception:
-            pass
-
-    def _wake_pane_members(self, team: Any, agent_ids: list[str]) -> None:
-        for aid in agent_ids:
-            self._wake_pane(aid)
+def _uncertain_delivery() -> ToolResult:
+    return ToolResult(
+        "Cannot verify the original recipients. No new messages were sent. "
+        "Check the original delivery before sending again.",
+        True, outcome="unknown",
+    )
 
 
 def _repeat_note(already: int) -> str:

@@ -1,12 +1,27 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import sqlite3
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from mewcode.runtime.tool_journal import (
+    JournalUnavailableError,
+    RecoveredResult,
+    arguments_digest,
+    current_idempotency_key,
+    current_retry_ref,
+    record_effect_ref,
+)
 from mewcode.runtime.turn_evidence import current_turn_evidence
-from mewcode.teams.shared_task import LEAD_ACTOR, VALID_STATUSES, TaskConflict, evidence_label
+from mewcode.teams.database import CommitError
+from mewcode.teams.shared_task import (
+    LEAD_ACTOR, VALID_STATUSES, SharedTask, TaskConflict, UpdateOperation, UpdateReceipt,
+    evidence_label,
+)
 from mewcode.tools.base import Tool, ToolResult
+from mewcode.tools.team_tool import TeamBinding, matches_task_retry
 
 if TYPE_CHECKING:
     from mewcode.teams.manager import TeamManager
@@ -14,6 +29,13 @@ if TYPE_CHECKING:
 
 class TaskUpdateParams(BaseModel):
     task_id: str = Field(description="ID of the shared task to update.")
+    expected_version: int | None = Field(
+        default=None, ge=1, strict=True,
+        description=(
+            "Pass the version last read from TaskGet, TaskList, TaskClaim or TaskCreate "
+            "to reject stale updates. Omit only for an unconditional update."
+        ),
+    )
     status: str | None = Field(
         default=None,
         description=(
@@ -60,7 +82,7 @@ class TaskUpdateParams(BaseModel):
     )
 
 
-class TaskUpdateTool(Tool[TaskUpdateParams]):
+class TaskUpdateTool(TeamBinding, Tool[TaskUpdateParams]):
     name = "TaskUpdate"
     description = (
         "Update a shared task's status, assignee, description, or dependencies. "
@@ -73,17 +95,11 @@ class TaskUpdateTool(Tool[TaskUpdateParams]):
     params_model = TaskUpdateParams
     category = "command"
     is_concurrency_safe = True
-
+    dispatch_hint = ""
 
     def __init__(self, team_manager: TeamManager, team_name: str, agent_name: str = "") -> None:
-        self._team_manager = team_manager
-        self._team_name = team_name
+        super().__init__(team_manager, team_name)
         self._agent_name = agent_name
-
-
-    def _team(self, params: BaseModel) -> str | ToolResult:
-        return self._team_name
-
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: TaskUpdateParams = params  # type: ignore[assignment]
@@ -101,9 +117,23 @@ class TaskUpdateTool(Tool[TaskUpdateParams]):
         if store is None:
             return ToolResult(output=f"Task store not found for team '{team_name}'", is_error=True)
 
-        # Read before the write only to know whom to tell about a reassignment;
-        # who may change the task is decided inside ``update`` under its lock.
-        before = store.get(p.task_id) if p.assignee is not None else None
+        key = current_idempotency_key()
+        operation = None
+        if key:
+            digest = arguments_digest([self._agent_name, team_name, p.model_dump()])
+            try:
+                operation = UpdateOperation(key, store.ensure_board_id(), digest)
+                original = current_retry_ref()
+                if original and not matches_task_retry(original, team_name, operation.board, digest):
+                    return ToolResult("Cannot verify the original task board or caller. Task not updated.", True, outcome="unknown")
+                if original == {} and store.update_receipt(operation) is None:
+                    return ToolResult("Cannot verify the original task board.", True, outcome="unknown")
+                record_effect_ref({"team": team_name, "board": operation.board, "digest": digest})
+            except (OSError, sqlite3.Error, TaskConflict) as exc:
+                return ToolResult(f"Task not updated: {exc}", True)
+            except JournalUnavailableError as exc:
+                return ToolResult(f"Task not updated: could not journal it ({exc}).", True)
+
         evidence_status = evidence_summary = None
         recorder = current_turn_evidence.get()
         if p.status == "completed" and recorder is not None and self._agent_name != LEAD_ACTOR:
@@ -111,25 +141,83 @@ class TaskUpdateTool(Tool[TaskUpdateParams]):
             evidence = await recorder.current()
             evidence_status, evidence_summary = evidence.status, evidence.summary()
         try:
-            task = store.update(
-                task_id=p.task_id,
-                status=p.status,
-                assignee=p.assignee,
-                description=p.description,
-                add_blocks=p.add_blocks,
-                add_blocked_by=p.add_blocked_by,
-                error=p.error,
-                actor=self._agent_name,
-                write_scopes=p.write_scopes,
-                evidence_status=evidence_status,
-                evidence_summary=evidence_summary,
-            )
+            with store.db.transaction():
+                result = store.apply_update(
+                    operation=operation,
+                    expected_version=p.expected_version,
+                    task_id=p.task_id,
+                    status=p.status,
+                    assignee=p.assignee,
+                    description=p.description,
+                    add_blocks=p.add_blocks,
+                    add_blocked_by=p.add_blocked_by,
+                    error=p.error,
+                    actor=self._agent_name,
+                    write_scopes=p.write_scopes,
+                    evidence_status=evidence_status,
+                    evidence_summary=evidence_summary,
+                )
+                if result is None:
+                    return ToolResult(output=f"Task '{p.task_id}' not found", is_error=True)
+                if isinstance(result, UpdateReceipt):
+                    return ToolResult(self._recorded_output(result))
+
+                task, former = result
+                output = self._report_update(team_name, p, task, former, key or "")
+                if self.dispatch_hint and p.assignee and p.assignee != self._agent_name:
+                    output += "\n" + self.dispatch_hint
+                if operation is not None:
+                    store.finish_update(operation, output)
+                return ToolResult(output)
         except TaskConflict as exc:
             return ToolResult(output=str(exc), is_error=True)
+        except CommitError as exc:
+            return ToolResult(f"Task update could not be confirmed: {exc}", True, outcome="unknown")
+        except (OSError, sqlite3.Error) as exc:
+            return ToolResult(f"Task update rolled back: {exc}", True)
 
-        if task is None:
-            return ToolResult(output=f"Task '{p.task_id}' not found", is_error=True)
+    @staticmethod
+    def _recorded_output(receipt: UpdateReceipt) -> str:
+        if receipt.output is not None:
+            return receipt.output
+        return (
+            f"Task {receipt.task_id} updated (version {receipt.version}). "
+            "Final result and any follow-up notifications not confirmed. "
+            "Check the task and mailbox before "
+            "sending any missing notifications. The update was not repeated."
+        )
 
+    async def recover_operation(
+        self, idempotency_key: str, effect_ref: Mapping[str, Any] | None,
+    ) -> RecoveredResult | None:
+        if not effect_ref:
+            return None
+        team = effect_ref.get("team")
+        board = effect_ref.get("board")
+        digest = effect_ref.get("digest")
+        if not isinstance(team, str) or not isinstance(board, str) or not isinstance(digest, str):
+            return None
+        store = self._team_manager.get_task_store(team)
+        if store is None:
+            return None
+        try:
+            receipt = store.update_receipt(UpdateOperation(idempotency_key, board, digest))
+        except TaskConflict:
+            # A replaced board cannot prove anything about the original operation.
+            return None
+        if receipt is None:
+            return RecoveredResult(
+                "TaskUpdate did not commit on this board. It was not run again.",
+                True, "TaskUpdate · 更新未提交，未重试",
+            )
+        notice = f"TaskUpdate · 任务 [{receipt.task_id}] 已更新至版本 {receipt.version}"
+        if receipt.output is None:
+            notice += "，后续通知需核实"
+        return RecoveredResult(self._recorded_output(receipt), False, notice)
+
+    def _report_update(
+        self, team_name: str, p: TaskUpdateParams, task: SharedTask, former: str, key: str,
+    ) -> str:
         changes: list[str] = []
         if p.status:
             changes.append(f"status → {p.status}")
@@ -149,22 +237,18 @@ class TaskUpdateTool(Tool[TaskUpdateParams]):
             changes.append(f"writes → {', '.join(task.write_scopes) or '(none)'}")
 
         notes: list[str] = []
-        if (
-            before is not None
-            and before.status == "in_progress"
-            and before.assignee not in ("", task.assignee, self._agent_name)
-        ):
+        if p.assignee is not None and former not in ("", task.assignee, self._agent_name):
             note = self._team_manager.notify_reassigned_away(
-                team_name, task, before.assignee, self._agent_name
+                team_name, task, former, self._agent_name, operation_key=key
             )
             if note:
                 notes.append(note)
         if p.assignee:
-            note = self._team_manager.notify_assignment(team_name, task, self._agent_name)
+            note = self._team_manager.notify_assignment(team_name, task, self._agent_name, operation_key=key)
             if note:
                 notes.append(note)
         if p.status == "completed":
-            released = self._team_manager.release_dependents(team_name, task.id, self._agent_name)
+            released = self._team_manager.release_dependents(team_name, task.id, self._agent_name, operation_key=key)
             if released:
                 notes.append(
                     "现在可以开始："
@@ -174,7 +258,7 @@ class TaskUpdateTool(Tool[TaskUpdateParams]):
                     )
                 )
 
-        output = f"Task {task.id} updated: {'; '.join(changes) if changes else 'no changes'}"
+        output = f"Task {task.id} updated: {'; '.join(changes) if changes else 'no changes'} (version {task.version})"
         if notes:
             output += "\n" + "\n".join(notes)
-        return ToolResult(output=output)
+        return output

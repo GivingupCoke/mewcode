@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from pydantic import BaseModel, Field
 
 from mewcode.teams.shared_task import describe_overlaps, evidence_label
 from mewcode.tools.base import Tool, ToolResult
-
-if TYPE_CHECKING:
-    from mewcode.teams.manager import TeamManager
+from mewcode.tools.team_tool import TeamBinding
 
 
 class TaskListParams(BaseModel):
@@ -25,7 +21,7 @@ class TaskListParams(BaseModel):
     )
 
 
-class TaskListTool(Tool[TaskListParams]):
+class TaskListTool(TeamBinding, Tool[TaskListParams]):
     name = "TaskList"
     description = (
         "List the shared tasks on the team's task board and the team members "
@@ -35,16 +31,6 @@ class TaskListTool(Tool[TaskListParams]):
     params_model = TaskListParams
     category = "read"
     is_concurrency_safe = True
-
-
-    def __init__(self, team_manager: TeamManager, team_name: str) -> None:
-        self._team_manager = team_manager
-        self._team_name = team_name
-
-
-    def _team(self, params: BaseModel) -> str | ToolResult:
-        return self._team_name
-
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: TaskListParams = params  # type: ignore[assignment]
@@ -84,7 +70,7 @@ class TaskListTool(Tool[TaskListParams]):
                 failure = f" — failed: {t.error}" if t.status == "failed" and t.error else ""
                 writes = f" (writes: {', '.join(t.write_scopes)})" if t.write_scopes else ""
                 proof = f" — 证据：{evidence_label(t)}" if t.status == "completed" else ""
-                lines.append(f"  {icon} [{t.id}] {t.title}{assignee}{writes}{deps}{failure}{proof}")
+                lines.append(f"  {icon} [{t.id}] {t.title}{assignee}{writes}{deps}{failure}{proof} (version {t.version})")
             overlaps = describe_overlaps(store.write_overlaps())
             if overlaps:
                 lines.append("改动范围重叠（可能同时进行）：")
