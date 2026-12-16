@@ -559,17 +559,17 @@ def _team_tools(tmp_path: Path) -> tuple[SharedTaskStore, TeamManager]:
 async def test_completing_a_task_records_the_teammates_evidence(tmp_path: Path) -> None:
     store, manager = _team_tools(tmp_path)
     checked, unchecked = store.create(title="checked"), store.create(title="unchecked")
-    store.claim(checked.id, "A")
-    store.claim(unchecked.id, "A")
+    checked = store.claim(checked.id, "A")
+    unchecked = store.claim(unchecked.id, "A")
     update = TaskUpdateTool(manager, "alpha", "A")
 
     recorder = _recorder(tmp_path)
     token = current_turn_evidence.set(recorder)
     try:
         await _edit(recorder, "1", "a.py")
-        await update.execute(TaskUpdateParams(task_id=unchecked.id, status="completed"))
+        await update.execute(TaskUpdateParams(task_id=unchecked.id, expected_version=unchecked.version, status="completed"))
         await _shell(recorder, "2", "pytest", exit_code=0)
-        result = await update.execute(TaskUpdateParams(task_id=checked.id, status="completed"))
+        result = await update.execute(TaskUpdateParams(task_id=checked.id, expected_version=checked.version, status="completed"))
     finally:
         current_turn_evidence.reset(token)
 

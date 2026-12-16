@@ -111,8 +111,8 @@ class LeadTaskUpdateTool(_LeadTeam, TaskUpdateTool):
         "Change a task on your team's board: assign or reassign it (the "
         "teammate is notified once the task can start), rewrite its "
         "description, add dependencies, or set status 'cancelled' when the "
-        "plan no longer needs it. Call it once per task; several calls in one "
-        "turn hand out several tasks at once."
+        "plan no longer needs it. Pass each task's last observed version as "
+        "expected_version. You can assign several tasks in one turn, one call per task."
     )
     params_model = LeadTaskUpdateParams
 

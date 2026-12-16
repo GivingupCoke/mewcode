@@ -903,7 +903,7 @@ async def test_interrupted_update_rolls_back_even_after_enqueuing_dependents(tmp
     manager, store, mailbox = _team(tmp_path)
     task = store.create(title="prerequisite")
     store.create(title="dependent", blocked_by=[task.id], assignee="worker")
-    params = TaskUpdateParams(task_id=task.id, status="completed")
+    params = TaskUpdateParams(task_id=task.id, expected_version=task.version, status="completed")
     tool = TaskUpdateTool(manager, "alpha", "lead")
     refs = _Refs()
     original = manager.release_dependents
@@ -942,7 +942,7 @@ async def test_task_update_refuses_unjournaled_effect(tmp_path):
 
     token = current_operation.set(OperationContext("c", "k", refuse))
     try:
-        result = await tool.execute(TaskUpdateParams(task_id=task.id, assignee="worker"))
+        result = await tool.execute(TaskUpdateParams(task_id=task.id, expected_version=task.version, assignee="worker"))
     finally:
         current_operation.reset(token)
     assert result.is_error and store.get(task.id).assignee == ""
@@ -958,7 +958,7 @@ async def test_completing_one_task_notifies_same_worker_for_each_dependent_once(
     for title in ("one", "two"):
         store.create(title=title, blocked_by=[parent.id], assignee="worker")
     tool = TaskUpdateTool(manager, "alpha", "lead")
-    params = TaskUpdateParams(task_id=parent.id, status="completed")
+    params = TaskUpdateParams(task_id=parent.id, expected_version=parent.version, status="completed")
     for _ in range(2):
         result = await _as_operation("finish", _Refs(), lambda: tool.execute(params))
         assert not result.is_error

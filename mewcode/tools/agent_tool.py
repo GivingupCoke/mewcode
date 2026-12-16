@@ -126,7 +126,8 @@ TEAMMATE_ADDENDUM = (
     "only see what you send them with the SendMessage tool.\n"
     "Your work is coordinated through the team task board: when a task is\n"
     "assigned to you, TaskClaim it, do it, then TaskUpdate it to 'completed',\n"
-    "or to 'failed' with the reason in error. Check TaskList for other tasks\n"
+    "or to 'failed' with the reason in error. Pass the version returned by\n"
+    "TaskClaim or a later read or update as expected_version. Check TaskList for other tasks\n"
     "assigned to you before going idle."
 )
 

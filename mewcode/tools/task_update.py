@@ -29,11 +29,11 @@ if TYPE_CHECKING:
 
 class TaskUpdateParams(BaseModel):
     task_id: str = Field(description="ID of the shared task to update.")
-    expected_version: int | None = Field(
-        default=None, ge=1, strict=True,
+    expected_version: int = Field(
+        ge=1, strict=True,
         description=(
-            "Pass the version last read from TaskGet, TaskList, TaskClaim or TaskCreate "
-            "to reject stale updates. Omit only for an unconditional update."
+            "Use the last version you saw for this task, including any update or claim. "
+            "If unknown or stale, read TaskGet and review the task before updating."
         ),
     )
     status: str | None = Field(

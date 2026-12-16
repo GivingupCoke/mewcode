@@ -111,7 +111,7 @@ def test_lead_is_told_to_end_its_turn_instead_of_sleeping_after_dispatch(tmp_pat
     tools = _lead_tools(manager)
     store.create(title="first")
 
-    assigned = _run(tools["TaskUpdate"], task_id="1", assignee="worker").output
+    assigned = _run(tools["TaskUpdate"], task_id="1", expected_version=1, assignee="worker").output
     created = _run(tools["TaskCreate"], title="second", assignee="helper").output
     unassigned = _run(tools["TaskCreate"], title="third").output
 

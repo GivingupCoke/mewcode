@@ -129,7 +129,7 @@ def test_exception_after_enqueue_rolls_back_everything(tmp_path, monkeypatch, ac
         params = TaskCreateParams(title="second", assignee="one")
     elif action == "update":
         tool = TaskUpdateTool(manager, "alpha", "lead")
-        params = TaskUpdateParams(task_id="1", assignee="one")
+        params = TaskUpdateParams(task_id="1", expected_version=1, assignee="one")
     else:
         tool = SendMessageTool(manager, "alpha", "lead")
         params = SendMessageParams(to="*", message="hello", summary="s")
@@ -156,7 +156,7 @@ def _crash(root, committed):
         manager.wake_member = lambda _: os._exit(62)
     else:
         box.write = interrupt
-    _run(TaskUpdateTool(manager, "alpha", "lead"), TaskUpdateParams(task_id="1", assignee="one"))
+    _run(TaskUpdateTool(manager, "alpha", "lead"), TaskUpdateParams(task_id="1", expected_version=1, assignee="one"))
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -278,7 +278,7 @@ def test_lead_recovery_keeps_the_complete_tool_output(tmp_path, action):
     else:
         store.create("task")
         tool = LeadTaskUpdateTool(manager)
-        params = tool.params_model(task_id="1", assignee="one")
+        params = tool.params_model(task_id="1", expected_version=1, assignee="one")
     first, ref = _run(tool, params)
     recovered = asyncio.run(tool.recover_operation("op", ref))
     assert not first.is_error and "TaskList" in first.output
@@ -487,7 +487,7 @@ def test_original_journal_cannot_target_replacement_board(tmp_path, action):
         params = TaskCreateParams(title="old")
     else:
         tool = TaskUpdateTool(manager, "alpha", "lead")
-        params = TaskUpdateParams(task_id="1", status="completed")
+        params = TaskUpdateParams(task_id="1", expected_version=1, status="completed")
     result, _ = _confirmed_retry(tmp_path, tool, params, ref)
     assert result.is_error and result.outcome == "unknown"
     assert not box.read("one") and len(store.list_tasks()) == 1 and store.get("1").version == 1
@@ -507,7 +507,7 @@ def test_old_teammate_tools_cannot_follow_manager_to_new_team(tmp_path, monkeypa
             (TaskGetTool(manager, "alpha"), TaskGetParams(task_id="1")),
             (TaskListTool(manager, "alpha"), TaskListParams()),
             (TaskClaimTool(manager, "alpha", "worker"), TaskClaimParams(task_id="1")),
-            (TaskUpdateTool(manager, "alpha", "worker"), TaskUpdateParams(task_id="1", description="old")),
+            (TaskUpdateTool(manager, "alpha", "worker"), TaskUpdateParams(task_id="1", expected_version=1, description="old")),
             (TaskCreateTool(manager, "alpha", "worker"), TaskCreateParams(title="old")),
             (SendMessageTool(manager, "alpha", "worker"), SendMessageParams(to="lead", message="old", summary="s")),
         ]
@@ -561,7 +561,7 @@ def test_retry_checks_original_actor_even_before_first_commit(tmp_path, action):
         ref["digest"] = arguments_digest(["alpha", {**params.model_dump(), "created_by": "one"}])
     else:
         tool = TaskUpdateTool(manager, "alpha", "two")
-        params = TaskUpdateParams(task_id="1", description="old")
+        params = TaskUpdateParams(task_id="1", expected_version=1, description="old")
         ref["digest"] = arguments_digest(["one", "alpha", params.model_dump()])
     result, _ = _confirmed_retry(tmp_path, tool, params, ref)
     assert result.is_error and result.outcome == "unknown"

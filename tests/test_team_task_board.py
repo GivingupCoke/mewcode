@@ -12,11 +12,13 @@ import multiprocessing
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from mewcode.teams.mailbox import Mailbox, create_message
 from mewcode.teams.manager import TeamManager
 from mewcode.teams.models import AgentTeam, TeammateInfo, TeammateState
 from mewcode.teams.shared_task import SharedTaskStore, TaskConflict
+from mewcode.tools.lead_team_tools import LeadTaskUpdateTool
 from mewcode.tools.task_claim import TaskClaimParams, TaskClaimTool
 from mewcode.tools.task_get import TaskGetParams, TaskGetTool
 from mewcode.tools.task_list import TaskListParams, TaskListTool
@@ -121,15 +123,17 @@ def test_claim_tool_reports_the_current_owner(tmp_path: Path) -> None:
 def test_assigning_yourself_through_update_is_checked_like_a_claim(tmp_path: Path) -> None:
     store, manager = _tools(tmp_path, "B")
     task = store.create(title="t")
-    store.claim(task.id, "A")
+    task = store.claim(task.id, "A")
     tool = TaskUpdateTool(manager, "alpha", "B")
 
-    taken = asyncio.run(tool.execute(TaskUpdateParams(task_id=task.id, assignee="B", status="in_progress")))
+    taken = asyncio.run(tool.execute(TaskUpdateParams(
+        task_id=task.id, expected_version=task.version, assignee="B", status="in_progress",
+    )))
     assert taken.is_error and "A" in taken.output
     assert store.get(task.id).assignee == "A"
 
     # Assigning someone else (reassignment) is still allowed.
-    moved = asyncio.run(tool.execute(TaskUpdateParams(task_id=task.id, assignee="C")))
+    moved = asyncio.run(tool.execute(TaskUpdateParams(task_id=task.id, expected_version=task.version, assignee="C")))
     assert not moved.is_error
     assert store.get(task.id).assignee == "C"
 
@@ -139,7 +143,9 @@ def test_failed_status_carries_an_error_that_list_and_get_show(tmp_path: Path) -
     task = store.create(title="t", assignee="A")
     update = TaskUpdateTool(manager, "alpha", "A")
 
-    result = asyncio.run(update.execute(TaskUpdateParams(task_id=task.id, status="failed", error="依赖装不上")))
+    result = asyncio.run(update.execute(TaskUpdateParams(
+        task_id=task.id, expected_version=task.version, status="failed", error="依赖装不上",
+    )))
     assert not result.is_error
     listed = asyncio.run(TaskListTool(manager, "alpha").execute(TaskListParams()))
     shown = asyncio.run(TaskGetTool(manager, "alpha").execute(TaskGetParams(task_id=task.id)))
@@ -147,7 +153,7 @@ def test_failed_status_carries_an_error_that_list_and_get_show(tmp_path: Path) -
     assert "依赖装不上" in shown.output
 
     # Leaving the failed state clears the stale reason.
-    asyncio.run(update.execute(TaskUpdateParams(task_id=task.id, status="pending")))
+    asyncio.run(update.execute(TaskUpdateParams(task_id=task.id, expected_version=2, status="pending")))
     assert store.get(task.id).error == ""
 
 
@@ -291,10 +297,12 @@ def test_stale_owner_gets_a_clear_message_from_the_update_tool(tmp_path: Path) -
     store, manager = _tools(tmp_path, "A")
     task = store.create(title="t")
     store.claim(task.id, "A")
-    store.update(task.id, assignee="B", actor="lead")
+    task = store.update(task.id, assignee="B", actor="lead")
 
     result = asyncio.run(
-        TaskUpdateTool(manager, "alpha", "A").execute(TaskUpdateParams(task_id=task.id, status="completed"))
+        TaskUpdateTool(manager, "alpha", "A").execute(TaskUpdateParams(
+            task_id=task.id, expected_version=task.version, status="completed",
+        ))
     )
 
     assert result.is_error
@@ -342,11 +350,13 @@ def test_reassigning_a_running_task_tells_the_former_owner_to_stop(tmp_path: Pat
     )
     team.save()
     task = store.create(title="login api")
-    store.claim(task.id, "worker")
+    task = store.claim(task.id, "worker")
     mailbox.read("worker-1")
 
     result = asyncio.run(
-        TaskUpdateTool(manager, "alpha", "lead").execute(TaskUpdateParams(task_id=task.id, assignee="other"))
+        TaskUpdateTool(manager, "alpha", "lead").execute(TaskUpdateParams(
+            task_id=task.id, expected_version=task.version, assignee="other",
+        ))
     )
 
     assert not result.is_error
@@ -366,7 +376,25 @@ def test_legacy_board_versions_track_claims_updates_and_failures(tmp_path: Path)
     assert SharedTaskStore(path).get("1").version == 4
 
 
-def test_update_rejects_stale_version_but_keeps_old_calls_working(tmp_path: Path) -> None:
+@pytest.mark.parametrize("role", ["lead", "teammate"])
+def test_update_requires_a_positive_integer_version(tmp_path: Path, role: str) -> None:
+    _, manager = _tools(tmp_path, role)
+    tool = LeadTaskUpdateTool(manager) if role == "lead" else TaskUpdateTool(manager, "alpha", role)
+    invalid_inputs = [
+        {},
+        {"expected_version": None},
+        {"expected_version": 0},
+        {"expected_version": True},
+        {"expected_version": "1"},
+    ]
+    for fields in invalid_inputs:
+        with pytest.raises(ValidationError) as exc:
+            tool.params_model.model_validate({"task_id": "1", "description": "edit", **fields})
+        assert exc.value.errors()[0]["loc"] == ("expected_version",)
+    assert "expected_version" in tool.get_schema()["input_schema"]["required"]
+
+
+def test_update_rejects_stale_version_and_accepts_current_version(tmp_path: Path) -> None:
     store, manager = _tools(tmp_path, "lead")
     task = store.create(title="shared")
     tool = TaskUpdateTool(manager, "alpha", "lead")
@@ -382,7 +410,7 @@ def test_update_rejects_stale_version_but_keeps_old_calls_working(tmp_path: Path
     assert not asyncio.run(tool.execute(TaskUpdateParams(
         task_id=task.id, expected_version=2, description="fresh",
     ))).is_error
-    assert not asyncio.run(tool.execute(TaskUpdateParams(task_id=task.id, status="pending"))).is_error
+    assert store.get(task.id).description == "fresh"
 
 
 def test_two_writers_using_one_version_have_one_winner(tmp_path: Path) -> None:

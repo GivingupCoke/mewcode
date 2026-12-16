@@ -300,8 +300,9 @@ class TeamManager:
                 to_agent=member.agent_id,
                 content=(
                     f"{by or 'lead'} 把任务 [{task.id}] {task.title} 分配给了你。"
-                    "用 TaskGet 看详情，用 TaskClaim 认领后开始做；做完用 TaskUpdate 标为 "
-                    "completed，做不了就标为 failed 并在 error 里写明原因。"
+                    "用 TaskGet 看详情，用 TaskClaim 认领后开始做。用 TaskUpdate 时，"
+                    "把认领或后续读写返回的最新版本填入 expected_version。"
+                    "做完标为 completed，做不了就标为 failed 并在 error 里写明原因。"
                 ),
                 summary=f"task {task.id} assigned",
                 message_id=(
@@ -482,7 +483,7 @@ class TeamManager:
             return self._review_prompt(plan)
 
         def tasks(items: list[SharedTask]) -> str:
-            return "、".join(f"[{t.id}] {t.title}" for t in items) or "无"
+            return "、".join(f"[{t.id}] {t.title}（版本 {t.version}）" for t in items) or "无"
 
         lines = [
             f"任务板快照——可派发：{tasks(dispatchable)}",
@@ -526,7 +527,7 @@ class TeamManager:
         if dispatchable:
             lines.append(
                 "请在这一轮把可派发任务一次分给合适的空闲队友（每个任务调用一次 TaskUpdate 设置 "
-                "assignee）；没有合适的队友就用 Agent 新开一个。"
+                "assignee，expected_version 填该任务的版本）。没有合适的队友就用 Agent 新开一个。"
             )
         if dispatchable or running or reserved:
             lines.append(LEAD_WAIT_HINT)

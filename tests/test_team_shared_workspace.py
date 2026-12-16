@@ -286,7 +286,7 @@ def test_write_scopes_show_on_the_board_and_in_the_lead_snapshot(tmp_path: Path)
     assert "改动范围重叠" in note and "[1] slugify" in note and "[2] word_count" in note
 
     # Replacing the scope clears the warning.
-    run("TaskUpdate", task_id="2", write_scopes=["tests/test_textkit.py"])
+    run("TaskUpdate", task_id="2", expected_version=1, write_scopes=["tests/test_textkit.py"])
     assert "重叠" not in run("TaskList").output
 
 

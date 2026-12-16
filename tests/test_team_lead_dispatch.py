@@ -132,10 +132,10 @@ def test_assigning_a_ready_task_wakes_the_assignee(tmp_path: Path) -> None:
 
     _run(tools["TaskCreate"], title="实现登录接口", assignee="worker")
     later = store.create(title="写测试")
-    _run(tools["TaskUpdate"], task_id=later.id, assignee="tester")
+    _run(tools["TaskUpdate"], task_id=later.id, expected_version=later.version, assignee="tester")
 
     [to_worker] = _inbox(manager, "alpha", "worker-id")
-    assert "[1] 实现登录接口" in to_worker and "TaskClaim" in to_worker
+    assert "[1] 实现登录接口" in to_worker and "TaskClaim" in to_worker and "expected_version" in to_worker
     [to_tester] = _inbox(manager, "alpha", "tester-id")
     assert "[2] 写测试" in to_tester
 
@@ -155,7 +155,7 @@ def test_a_waiting_task_wakes_its_assignee_only_when_the_prerequisite_completes(
         .list_tools()
     }
     _run(worker_tools["TaskClaim"], task_id=first.id)
-    _run(worker_tools["TaskUpdate"], task_id=first.id, status="completed")
+    _run(worker_tools["TaskUpdate"], task_id=first.id, expected_version=store.get(first.id).version, status="completed")
 
     [message] = _inbox(manager, "alpha", "tester-id")
     assert "[2] 写测试" in message
@@ -240,7 +240,8 @@ def test_lead_notification_lists_dispatchable_tasks_and_idle_teammates(tmp_path:
     )
     running = store.create(title="running")
     store.claim(running.id, "worker")
-    store.create(title="ready")
+    ready = store.create(title="ready")
+    ready = store.update(ready.id, description="updated")
     store.create(title="waiting", blocked_by=[running.id])
     broken = store.create(title="broken")
     store.update(broken.id, status="failed", error="boom")
@@ -251,7 +252,8 @@ def test_lead_notification_lists_dispatchable_tasks_and_idle_teammates(tmp_path:
     manager.on_teammate_turn_completed("scout-id", "看完了")
     [note] = manager.drain_lead_mailbox()
 
-    assert "可派发" in note and "[2] ready" in note
+    assert "可派发" in note and f"[2] ready（版本 {ready.version}）" in note
+    assert "expected_version" in note
     assert "[3] waiting" not in note.split("可派发")[1].split("\n")[0]
     assert "空闲队友" in note and "scout (Explore)" in note
     # queued already has a ready task waiting for it, worker is busy.
@@ -271,8 +273,8 @@ def test_parallel_plan_runs_two_tasks_at_once_and_releases_the_join(tmp_path: Pa
     _run(lead["TaskCreate"], title="integrate", blocked_by=["1", "2"])
 
     # One lead turn hands out both independent tasks.
-    _run(lead["TaskUpdate"], task_id="1", assignee="a")
-    _run(lead["TaskUpdate"], task_id="2", assignee="b")
+    _run(lead["TaskUpdate"], task_id="1", expected_version=store.get("1").version, assignee="a")
+    _run(lead["TaskUpdate"], task_id="2", expected_version=store.get("2").version, assignee="b")
     assert len(_inbox(manager, "alpha", "a-id")) == 1
     assert len(_inbox(manager, "alpha", "b-id")) == 1
 
@@ -283,12 +285,12 @@ def test_parallel_plan_runs_two_tasks_at_once_and_releases_the_join(tmp_path: Pa
     a, b = teammate("a"), teammate("b")
     _run(a["TaskClaim"], task_id="1")
     _run(b["TaskClaim"], task_id="2")
-    _run(a["TaskUpdate"], task_id="1", status="completed")
+    _run(a["TaskUpdate"], task_id="1", expected_version=store.get("1").version, status="completed")
     manager.on_teammate_turn_completed("a-id", "backend done")
     [first] = manager.drain_lead_mailbox()
     assert "[3] integrate" not in first.split("可派发")[-1]
 
-    _run(b["TaskUpdate"], task_id="2", status="completed")
+    _run(b["TaskUpdate"], task_id="2", expected_version=store.get("2").version, status="completed")
     manager.on_teammate_turn_completed("b-id", "frontend done")
     [second] = manager.drain_lead_mailbox()
     dispatch_line = next(line for line in second.splitlines() if "可派发" in line)
